@@ -1,0 +1,19 @@
+# ==============================================================================
+# ngrok Traffic Policy: Google OAuth Edge Guard (Recommended for Public Tunnels)
+# Replace `your_account@gmail.com` with your own email before launching ngrok:
+#   ngrok http 8765 --traffic-policy-file tunnels/ngrok_oauth_policy.yml
+# ==============================================================================
+on_http_request:
+  - expressions:
+      - "!(req.url.path.startsWith('/healthz'))"
+    actions:
+      - type: oauth
+        config:
+          provider: google
+  - expressions:
+      - "!(req.url.path.startsWith('/healthz')) && actions.ngrok.oauth.identity.email != 'your_account@gmail.com'"
+    actions:
+      - type: custom-response
+        config:
+          status_code: 403
+          content: "Forbidden: unauthorized identity"

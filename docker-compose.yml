@@ -1,0 +1,27 @@
+# ==============================================================================
+# Dockerized Workspace Sandbox for Local Coding Harness MCP
+# Isolates terminal commands and file edits strictly to ${HARNESS_WORKSPACE}
+# while keeping host ~/.ssh, browser profiles, and OS directories unreachable.
+# ==============================================================================
+services:
+  coding-harness-mcp:
+    image: python:3.12-slim
+    working_dir: /app
+    command: >
+      sh -c "apt-get update && apt-get install -y --no-install-recommends git ripgrep bash &&
+             pip install --no-cache-dir 'fastmcp>=2.6.0,<5.0.0' 'uvicorn>=0.30.0' &&
+             python3 /app/src/harness_server.py
+             --workspace /workspace
+             --mode ${HARNESS_MODE:-code_writer}
+             --transport http
+             --host 0.0.0.0
+             --port 8765"
+    environment:
+      HARNESS_AUTH_TOKEN: "${HARNESS_AUTH_TOKEN:-}"
+      HARNESS_URL_SECRET: "${HARNESS_URL_SECRET:-}"
+    ports:
+      - "127.0.0.1:${HARNESS_PORT:-8765}:8765"
+    volumes:
+      - ./src:/app/src:ro
+      - ${HARNESS_WORKSPACE:-.}:/workspace
+    restart: unless-stopped

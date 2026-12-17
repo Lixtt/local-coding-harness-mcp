@@ -1,0 +1,33 @@
+# Python / local environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Secrets and machine-local configuration (never commit)
+.env
+.env.*
+!.env.example
+gemini-access/ngrok.yml
+gemini-access/relay.json
+gemini-access/current-url.txt
+gemini-access/keys/
+
+# Runtime logs and temporary files
+*.log
+logs/
+.harness/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tmp
+
+# Downloaded tunnel binaries
+tools/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
