@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.6.0")
+        self.assertEqual(HARNESS_VERSION, "0.6.1")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.6.0")
+        self.assertEqual(info_a["version"], "0.6.1")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -847,6 +847,204 @@ diff --git a/src/service.py b/src/service.py
         with self.assertRaises(HarnessError) as ctx:
             self.engine.edit_file("architecture_deck.pptx", old_text="Roadmap", new_text="Plan")
         self.assertIn("Cannot text-edit binary document", str(ctx.exception))
+
+    def test_12_v061_zero_vps_tunnel_providers_client_config_and_secret_redaction(self) -> None:
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        def load_ra_mod(name: str, filename: str):
+            path = REPO_ROOT / "remote-access" / filename
+            spec = importlib.util.spec_from_file_location(name, path)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        bootstrap = load_ra_mod("ra_boot_061", "bootstrap.py")
+        harness_ctl = load_ra_mod("ra_ctl_061", "harness_ctl.py")
+        tunnel_runner = load_ra_mod("ra_tun_061", "tunnel_runner.py")
+
+        env_f = self.base / "user_no_vps.env"
+        tun_f = self.base / "tunnel.json"
+        rel_f = self.base / "relay.json"
+        url_f = self.base / "current-url.txt"
+
+        # 1. Bootstrap with zero-VPS Cloudflare Quick Tunnel
+        out_boot = io.StringIO()
+        with redirect_stdout(out_boot):
+            rc = bootstrap.main(
+                [
+                    "--workspace",
+                    str(self.ws_a),
+                    "--tunnel",
+                    "cloudflare-quick",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        tcfg = json.loads(tun_f.read_text(encoding="utf-8"))
+        self.assertEqual(tcfg["provider"], "cloudflare-quick")
+        self.assertFalse(rel_f.exists())
+
+        env_map = harness_ctl.parse_env_file(env_f)
+        sec = env_map["HARNESS_URL_SECRET"]
+        self.assertNotIn(sec, out_boot.getvalue())
+
+        # 2. Verify URL parsers & secret-free argv construction in `tunnel_runner.py`
+        cf_line = "2026-12-18T00:00:00Z INF |  https://bright-otter-42.trycloudflare.com  |"
+        self.assertEqual(
+            tunnel_runner.extract_cloudflare_quick_url(cf_line),
+            "https://bright-otter-42.trycloudflare.com",
+        )
+        self.assertIsNone(
+            tunnel_runner.extract_cloudflare_quick_url("https://api.trycloudflare.com")
+        )
+        ng_line = json.dumps({"msg": "started tunnel", "url": "https://my-free-dev.ngrok-free.app"})
+        self.assertEqual(
+            tunnel_runner.extract_ngrok_url(ng_line),
+            "https://my-free-dev.ngrok-free.app",
+        )
+        ts_json = json.dumps({"Self": {"DNSName": "workstation.tail9988.ts.net."}})
+        self.assertEqual(
+            tunnel_runner.parse_tailscale_dns_url(ts_json),
+            "https://workstation.tail9988.ts.net",
+        )
+
+        # Tokens (`CLOUDFLARE_TUNNEL_TOKEN`, `NGROK_AUTHTOKEN`) must NEVER appear in CLI argv!
+        with mock.patch.object(tunnel_runner, "find_binary", side_effect=lambda name, **kw: f"/usr/bin/{name}"):
+            cf_argv, cf_env, cf_static = tunnel_runner.build_provider_command(
+                "cloudflare-named",
+                {"public_base_url": "https://mcp.userdomain.dev"},
+                {"HARNESS_PORT": "8765", "CLOUDFLARE_TUNNEL_TOKEN": "cf_secret_tok_123456789"},
+            )
+            self.assertNotIn("cf_secret_tok_123456789", " ".join(cf_argv))
+            self.assertEqual(cf_env["TUNNEL_TOKEN"], "cf_secret_tok_123456789")
+            self.assertEqual(cf_static, "https://mcp.userdomain.dev")
+
+            ng_argv, ng_env, ng_static = tunnel_runner.build_provider_command(
+                "ngrok",
+                {"public_base_url": "https://my-static.ngrok-free.app"},
+                {
+                    "HARNESS_PORT": "8765",
+                    "NGROK_AUTHTOKEN": "ng_secret_tok_987654321",
+                    "HTTPS_PROXY": "http://127.0.0.1:7890",
+                },
+                ngrok_yml=self.base / "nonexistent_ngrok.yml",
+            )
+            self.assertNotIn("ng_secret_tok_987654321", " ".join(ng_argv))
+            self.assertEqual(ng_env["NGROK_AUTHTOKEN"], "ng_secret_tok_987654321")
+            self.assertNotIn("HTTPS_PROXY", ng_env)
+            self.assertIn("--url=https://my-static.ngrok-free.app", ng_argv)
+            self.assertEqual(ng_static, "https://my-static.ngrok-free.app")
+
+        # 3. `harness_ctl.py use-tunnel` switches cleanly to ngrok static domain & saves token privately
+        with redirect_stdout(io.StringIO()):
+            rc_sw = harness_ctl.main(
+                [
+                    "use-tunnel",
+                    "--provider",
+                    "ngrok",
+                    "--public-base-url",
+                    "https://alice-dev.ngrok-free.app",
+                    "--ngrok-authtoken",
+                    "ng_tok_super_secret",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        self.assertEqual(rc_sw, 0)
+        self.assertEqual(harness_ctl.parse_env_file(env_f)["HARNESS_URL_SECRET"], sec)
+        self.assertEqual(harness_ctl.parse_env_file(env_f)["NGROK_AUTHTOKEN"], "ng_tok_super_secret")
+
+        # 4. `harness_ctl.py client-config` redacts secrets by default & reveals only with `--reveal`
+        cc_masked = io.StringIO()
+        with redirect_stdout(cc_masked):
+            harness_ctl.main(
+                [
+                    "client-config",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        masked_txt = cc_masked.getvalue()
+        self.assertNotIn(sec, masked_txt)
+        self.assertIn("https://alice-dev.ngrok-free.app/<HARNESS_URL_SECRET>/mcp", masked_txt)
+        self.assertIn("claude mcp add local-coding-harness", masked_txt)
+        self.assertIn("[mcp_servers.local_coding_harness]", masked_txt)
+
+        cc_rev = io.StringIO()
+        with redirect_stdout(cc_rev):
+            harness_ctl.main(
+                [
+                    "client-config",
+                    "--client",
+                    "web",
+                    "--reveal",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        self.assertIn(f"https://alice-dev.ngrok-free.app/{sec}/mcp", cc_rev.getvalue())
+
+        # 5. Switch back to `--provider none` (pure local mode) and verify `status`
+        with redirect_stdout(io.StringIO()):
+            harness_ctl.main(
+                [
+                    "use-tunnel",
+                    "--provider",
+                    "none",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        self.assertFalse(tun_f.exists())
+        st_out = io.StringIO()
+        with redirect_stdout(st_out), redirect_stderr(io.StringIO()):
+            harness_ctl.main(
+                [
+                    "status",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tun_f),
+                    "--relay-file",
+                    str(rel_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        self.assertIn("local-only", st_out.getvalue())
+        self.assertNotIn(sec, st_out.getvalue())
+        self.assertNotIn("ng_tok_super_secret", st_out.getvalue())
 
 
 if __name__ == "__main__":

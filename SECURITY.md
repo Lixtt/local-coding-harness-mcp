@@ -16,7 +16,7 @@ Built-in defense-in-depth layers include:
 
 ## Mandatory Operational Checklist
 
-- **Never commit or share local secrets**: `.env`, `remote-access/relay.json`, `remote-access/ngrok.yml`, `remote-access/current-url.txt`, and `remote-access/keys/` are gitignored and excluded from `hatchling` wheel/sdist builds. Every user must generate their own `.env` via `python3 remote-access/bootstrap.py`.
+- **Never commit or share local secrets**: `.env`, `remote-access/tunnel.json`, `remote-access/relay.json`, `remote-access/ngrok.yml`, `remote-access/current-url.txt`, and `remote-access/keys/` are gitignored and excluded from `hatchling` wheel/sdist builds. Every user must generate their own `.env` via `python3 remote-access/bootstrap.py`.
 - **Keep bind ports loopback-only**: Always bind `HARNESS_HOST=127.0.0.1` locally and `127.0.0.1:<remote_port>` on your relay VPS. Terminate TLS via Caddy (`flush_interval -1`) or ngrok/Cloudflare Tunnel.
 - **Isolate high-sensitivity hosts**: Run the relay SSH tunnel under a dedicated non-`sudo` VPS user, and run `local-coding-harness-mcp` inside Docker (`docker compose up --build -d`), a VM, or a dedicated OS user if your main account holds production SSH keys or cloud credentials.
 - **Rotate immediately on suspected exposure**:

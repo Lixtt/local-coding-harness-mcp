@@ -4,6 +4,8 @@
 Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py status
     python3 remote-access/harness_ctl.py show-url [--reveal]
+    python3 remote-access/harness_ctl.py client-config [--client all|web|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+    python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
     python3 remote-access/harness_ctl.py doctor
 """
@@ -29,11 +31,30 @@ RUN_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = RUN_DIR.parent
 DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_RELAY_FILE = RUN_DIR / "relay.json"
+DEFAULT_TUNNEL_FILE = RUN_DIR / "tunnel.json"
 DEFAULT_URL_FILE = RUN_DIR / "current-url.txt"
 DEFAULT_LOG_DIR = RUN_DIR / "logs"
 
 MODES = ("architect", "code_writer", "full")
 ANNOTATION_PROFILES = ("standard", "trusted")
+TUNNEL_PROVIDERS = (
+    "none",
+    "cloudflare-quick",
+    "cloudflare-named",
+    "ngrok",
+    "tailscale",
+    "tailscale-funnel",
+    "vps-ssh",
+)
+CLIENT_TARGETS = (
+    "all",
+    "web",
+    "claude-code",
+    "gemini-cli",
+    "codex",
+    "cursor",
+    "claude-desktop",
+)
 PLACEHOLDER_SECRETS = {
     "sec_replace_with_random_path_key",
     "replace_with_32_byte_hex_token",
@@ -63,6 +84,49 @@ def parse_env_file(env_path: Path) -> dict[str, str]:
             if k:
                 data[k] = v
     return data
+
+
+def _collect_known_secrets(env: dict[str, str]) -> list[str]:
+    keys = (
+        "HARNESS_URL_SECRET",
+        "HARNESS_AUTH_TOKEN",
+        "CLOUDFLARE_TUNNEL_TOKEN",
+        "NGROK_AUTHTOKEN",
+    )
+    return [(env.get(k) or "").strip() for k in keys if (env.get(k) or "").strip()]
+
+
+def _normalize_tunnel_provider(raw: str) -> str:
+    cleaned = (raw or "").strip().lower()
+    if cleaned == "tailscale":
+        return "tailscale-funnel"
+    return cleaned
+
+
+def resolve_active_tunnel_config(tunnel_file: Path, relay_file: Path) -> dict[str, Any] | None:
+    if tunnel_file.is_file():
+        try:
+            cfg = json.loads(tunnel_file.read_text(encoding="utf-8-sig"))
+            prov = _normalize_tunnel_provider(str(cfg.get("provider") or ""))
+            if prov and prov != "none":
+                return {**cfg, "provider": prov, "_source": tunnel_file.name}
+        except Exception as exc:
+            return {"provider": "invalid", "_error": str(exc), "_source": tunnel_file.name}
+    if relay_file.is_file():
+        try:
+            rcfg = json.loads(relay_file.read_text(encoding="utf-8-sig"))
+            return {
+                "provider": "vps-ssh",
+                "ssh_target": rcfg.get("ssh_target", ""),
+                "bind_host": rcfg.get("bind_host", "127.0.0.1"),
+                "remote_port": rcfg.get("remote_port", 18765),
+                "public_base_url": str(rcfg.get("public_base_url") or "").strip().rstrip("/"),
+                "publish_url": bool(rcfg.get("publish_url", True)),
+                "_source": relay_file.name,
+            }
+        except Exception as exc:
+            return {"provider": "invalid", "_error": str(exc), "_source": relay_file.name}
+    return None
 
 
 def redact_secrets(text: str, known_secrets: list[str]) -> str:
@@ -175,7 +239,20 @@ def find_ssh_binary() -> str | None:
     return None
 
 
-def resolve_public_base_url(relay_file: Path, url_file: Path, url_secret: str) -> str | None:
+def resolve_public_base_url(
+    relay_file: Path,
+    url_file: Path,
+    url_secret: str,
+    tunnel_file: Path | None = None,
+) -> str | None:
+    if tunnel_file is not None and tunnel_file.is_file():
+        try:
+            tcfg = json.loads(tunnel_file.read_text(encoding="utf-8-sig"))
+            pub_t = str(tcfg.get("public_base_url") or "").strip().rstrip("/")
+            if pub_t:
+                return pub_t
+        except Exception:
+            pass
     if relay_file.is_file():
         try:
             cfg = json.loads(relay_file.read_text(encoding="utf-8-sig"))
@@ -199,13 +276,14 @@ def resolve_public_base_url(relay_file: Path, url_file: Path, url_secret: str) -
 def cmd_status(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     relay_path = Path(args.relay_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
     url_path = Path(args.url_file).resolve()
     log_dir = Path(args.log_dir).resolve()
 
     env = parse_env_file(env_path)
     secret = (env.get("HARNESS_URL_SECRET") or "").strip().strip("/")
     token = (env.get("HARNESS_AUTH_TOKEN") or "").strip()
-    known_secrets = [s for s in (secret, token) if s]
+    known_secrets = _collect_known_secrets(env)
 
     port = int(env.get("HARNESS_PORT") or "8765")
     host = env.get("HARNESS_HOST") or "127.0.0.1"
@@ -233,6 +311,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     for label, fname in (
         ("Server Runner", "server.pid"),
+        ("Tunnel Runner", "tunnel.pid"),
         ("Relay Runner ", "relay.pid"),
         ("Ngrok Runner ", "ngrok.pid"),
     ):
@@ -253,16 +332,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         detail = redact_secrets(err or f"HTTP {code}", known_secrets)
         print(f"Local /healthz  : unavailable ({detail})")
 
-    if relay_path.is_file():
-        try:
-            rcfg = json.loads(relay_path.read_text(encoding="utf-8-sig"))
-            print(
-                f"VPS Relay       : {rcfg.get('ssh_target')} -> "
-                f"{rcfg.get('bind_host', '127.0.0.1')}:{rcfg.get('remote_port', 18765)} "
-                f"({rcfg.get('public_base_url', '')})"
-            )
-        except Exception as exc:
-            print(f"VPS Relay       : invalid relay.json ({exc})")
+    tcfg = resolve_active_tunnel_config(tunnel_path, relay_path)
+    if tcfg is None:
+        print("Tunnel Mode     : local-only (stdio / 127.0.0.1 — no VPS or public tunnel configured)")
+    elif tcfg.get("provider") == "invalid":
+        print(f"Tunnel Mode     : invalid {tcfg.get('_source')} ({tcfg.get('_error')})")
+    elif tcfg.get("provider") == "vps-ssh":
+        print(
+            f"Tunnel Mode     : vps-ssh ({tcfg.get('ssh_target')} -> "
+            f"{tcfg.get('bind_host', '127.0.0.1')}:{tcfg.get('remote_port', 18765)} | "
+            f"{tcfg.get('public_base_url', '')})"
+        )
+    else:
+        pub_hint = tcfg.get("public_base_url") or "dynamic HTTPS URL"
+        print(f"Tunnel Mode     : {tcfg.get('provider')} ({pub_hint}, zero-VPS)")
 
     if url_path.is_file():
         raw_url = url_path.read_text(encoding="utf-8-sig").strip()
@@ -270,17 +353,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"Connector URL   : {mask_connector_url(raw_url, secret)}")
             print("                  (pass `show-url --reveal` to display full secret URL)")
             return 0
-    pub_base = resolve_public_base_url(relay_path, url_path, secret)
+    pub_base = resolve_public_base_url(relay_path, url_path, secret, tunnel_path)
     if pub_base and secret:
         print(f"Connector URL   : {pub_base}/<secret>/mcp (expected; current-url.txt not written yet)")
     else:
-        print("Connector URL   : unavailable")
+        print(f"Local HTTP URL  : http://127.0.0.1:{port}/<secret>/mcp (pass `client-config` for setup snippets)")
     return 0
 
 
 def cmd_show_url(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     relay_path = Path(args.relay_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
     url_path = Path(args.url_file).resolve()
     env = parse_env_file(env_path)
     secret = (env.get("HARNESS_URL_SECRET") or "").strip().strip("/")
@@ -290,7 +374,7 @@ def cmd_show_url(args: argparse.Namespace) -> int:
     if url_path.is_file():
         full_url = url_path.read_text(encoding="utf-8-sig").strip()
     if not full_url:
-        pub_base = resolve_public_base_url(relay_path, url_path, secret)
+        pub_base = resolve_public_base_url(relay_path, url_path, secret, tunnel_path)
         if pub_base and secret:
             full_url = f"{pub_base}/{secret}/mcp"
         elif secret:
@@ -304,6 +388,179 @@ def cmd_show_url(args: argparse.Namespace) -> int:
         print(full_url)
     else:
         print(mask_connector_url(full_url, secret))
+    return 0
+
+
+def _upsert_single_env_key(env_path: Path, key: str, value: str) -> None:
+    if not env_path.is_file():
+        env_path.write_text(f"{key}={value}\n", encoding="utf-8")
+        _chmod_private(env_path)
+        return
+    lines = env_path.read_text(encoding="utf-8-sig").splitlines()
+    out: list[str] = []
+    found = False
+    for ln in lines:
+        if ln.strip().startswith(f"{key}="):
+            out.append(f"{key}={value}")
+            found = True
+        else:
+            out.append(ln)
+    if not found:
+        out.append(f"{key}={value}")
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _chmod_private(env_path)
+
+
+def cmd_use_tunnel(args: argparse.Namespace) -> int:
+    env_path = Path(args.env_file).resolve()
+    relay_path = Path(args.relay_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
+    url_path = Path(args.url_file).resolve()
+
+    prov = _normalize_tunnel_provider(args.provider)
+    pub_base = (args.public_base_url or "").strip().rstrip("/")
+
+    if prov == "cloudflare-named" and not pub_base:
+        print("Error: --provider cloudflare-named requires --public-base-url (e.g. https://mcp.yourdomain.com).", file=sys.stderr)
+        return 2
+    if prov == "vps-ssh" and not (args.ssh_target and pub_base):
+        print("Error: --provider vps-ssh requires both --ssh-target and --public-base-url.", file=sys.stderr)
+        return 2
+
+    if args.cf_tunnel_token and args.cf_tunnel_token.strip():
+        _upsert_single_env_key(env_path, "CLOUDFLARE_TUNNEL_TOKEN", args.cf_tunnel_token.strip())
+    if args.ngrok_authtoken and args.ngrok_authtoken.strip():
+        _upsert_single_env_key(env_path, "NGROK_AUTHTOKEN", args.ngrok_authtoken.strip())
+
+    if prov == "none":
+        tunnel_path.unlink(missing_ok=True)
+        relay_path.unlink(missing_ok=True)
+        url_path.unlink(missing_ok=True)
+        print("Switched to local-only mode (removed public tunnel configs; .env secrets preserved).")
+        return 0
+
+    tunnel_path.parent.mkdir(parents=True, exist_ok=True)
+    if prov == "vps-ssh":
+        rcfg = {
+            "ssh_target": args.ssh_target.strip(),
+            "bind_host": "127.0.0.1",
+            "remote_port": int(args.remote_port or 18765),
+            "public_base_url": pub_base,
+            "publish_url": True,
+        }
+        relay_path.write_text(json.dumps(rcfg, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(relay_path)
+        tcfg: dict[str, Any] = {"provider": "vps-ssh", **rcfg}
+    else:
+        tcfg = {
+            "provider": prov,
+            "public_base_url": pub_base,
+            "publish_url": True,
+        }
+    tunnel_path.write_text(json.dumps(tcfg, indent=2) + "\n", encoding="utf-8")
+    _chmod_private(tunnel_path)
+    url_path.unlink(missing_ok=True)
+    print(f"Configured tunnel provider '{prov}' in {tunnel_path}. Start with `python3 remote-access/tunnel_runner.py`.")
+    return 0
+
+
+def cmd_client_config(args: argparse.Namespace) -> int:
+    env_path = Path(args.env_file).resolve()
+    relay_path = Path(args.relay_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
+    url_path = Path(args.url_file).resolve()
+    env = parse_env_file(env_path)
+
+    secret = (env.get("HARNESS_URL_SECRET") or "").strip().strip("/")
+    port = int(env.get("HARNESS_PORT") or "8765")
+    ws = env.get("HARNESS_WORKSPACE") or str(Path.cwd())
+    mode = env.get("HARNESS_MODE") or "code_writer"
+    node_name = env.get("HARNESS_NODE_NAME") or platform.node() or "local-harness"
+    ann_profile = (env.get("HARNESS_ANNOTATION_PROFILE") or "standard").strip().lower()
+
+    if os.name == "nt":
+        venv_py = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_py = PROJECT_ROOT / ".venv" / "bin" / "python"
+    py_cmd = str(venv_py if venv_py.is_file() else Path(sys.executable))
+    server_script = str(PROJECT_ROOT / "src" / "harness_server.py")
+
+    shown_secret = secret if (args.reveal and secret) else "<HARNESS_URL_SECRET>"
+    local_http_url = f"http://127.0.0.1:{port}/{shown_secret}/mcp"
+
+    remote_url = ""
+    if url_path.is_file():
+        raw_u = url_path.read_text(encoding="utf-8-sig").strip()
+        if raw_u:
+            remote_url = raw_u if args.reveal else mask_connector_url(raw_u, secret)
+    if not remote_url:
+        pub_base = resolve_public_base_url(relay_path, url_path, secret, tunnel_path)
+        if pub_base:
+            remote_url = f"{pub_base}/{shown_secret}/mcp"
+
+    stdio_args = [
+        server_script,
+        "--transport",
+        "stdio",
+        "--workspace",
+        ws,
+        "--mode",
+        mode,
+        "--node-name",
+        node_name,
+        "--annotation-profile",
+        ann_profile,
+    ]
+    mcp_json_obj = {
+        "mcpServers": {
+            "local-coding-harness": {
+                "command": py_cmd,
+                "args": stdio_args,
+            }
+        }
+    }
+    target = args.client
+
+    sections: list[str] = []
+    if target in ("all", "web"):
+        url_to_show = remote_url or f"<start cloudflare-quick / ngrok / tailscale tunnel first; local URL is {local_http_url}>"
+        sections.append(
+            "=== [Web / Cloud Connectors: Gemini Web, Claude Web, ChatGPT Web] ===\n"
+            f"Streamable HTTP URL: {url_to_show}\n"
+            + ("(Pass `--reveal` to print the unmasked secret URL for copy-pasting.)" if not args.reveal else "")
+        )
+    if target in ("all", "claude-code"):
+        quoted_args = " ".join(f'"{a}"' if " " in a else a for a in stdio_args)
+        sections.append(
+            "=== [Claude Code CLI — Zero-VPS Local stdio] ===\n"
+            f'claude mcp add local-coding-harness -- "{py_cmd}" {quoted_args}'
+        )
+    if target in ("all", "gemini-cli"):
+        sections.append(
+            "=== [Gemini CLI (~/.gemini/settings.json) — Zero-VPS Local stdio] ===\n"
+            + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
+        )
+    if target in ("all", "codex"):
+        toml_args = ", ".join(json.dumps(a) for a in stdio_args)
+        sections.append(
+            "=== [OpenAI Codex CLI (~/.codex/config.toml) — Zero-VPS Local stdio] ===\n"
+            "[mcp_servers.local_coding_harness]\n"
+            f"command = {json.dumps(py_cmd)}\n"
+            f"args = [{toml_args}]"
+        )
+    if target in ("all", "cursor"):
+        sections.append(
+            "=== [Cursor / Windsurf / VS Code (.cursor/mcp.json) — Zero-VPS Local stdio] ===\n"
+            + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
+            + f"\n# Or connect to local background HTTP daemon (great for Windows IDE -> WSL2): {local_http_url}"
+        )
+    if target in ("all", "claude-desktop"):
+        sections.append(
+            "=== [Claude Desktop (claude_desktop_config.json) — Zero-VPS Local stdio] ===\n"
+            + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
+        )
+
+    print("\n\n".join(s.strip() for s in sections))
     return 0
 
 
@@ -398,13 +655,14 @@ def cmd_configure(args: argparse.Namespace) -> int:
 def cmd_doctor(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     relay_path = Path(args.relay_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
     url_path = Path(args.url_file).resolve()
 
     failures = 0
     env = parse_env_file(env_path)
     secret = (env.get("HARNESS_URL_SECRET") or "").strip().strip("/")
     token = (env.get("HARNESS_AUTH_TOKEN") or "").strip()
-    known_secrets = [s for s in (secret, token) if s]
+    known_secrets = _collect_known_secrets(env)
 
     def emit(tag: str, step: str, detail: str) -> None:
         safe_detail = redact_secrets(detail, known_secrets)
@@ -501,70 +759,105 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
         return 0 if failures == 0 else 1
 
-    # Step 3: SSH connectivity when relay.json exists
-    relay_cfg: dict[str, Any] | None = None
-    if relay_path.is_file():
-        try:
-            relay_cfg = json.loads(relay_path.read_text(encoding="utf-8-sig"))
-        except Exception as exc:
+    # Step 3: Active tunnel provider prerequisites (zero-VPS or VPS SSH)
+    active_tcfg = resolve_active_tunnel_config(tunnel_path, relay_path)
+    if active_tcfg is None:
+        emit("SKIP", "3. Tunnel provider check", "Local-only mode (no tunnel.json or relay.json configured)")
+    elif active_tcfg.get("provider") == "invalid":
+        failures += 1
+        emit("FAIL", "3. Tunnel provider check", f"Invalid {active_tcfg.get('_source')}: {active_tcfg.get('_error')}")
+    elif active_tcfg.get("provider") in ("cloudflare-quick", "cloudflare-named"):
+        prov = active_tcfg["provider"]
+        cf_bin = shutil.which("cloudflared") or (
+            str(PROJECT_ROOT / "tools" / ("cloudflared.exe" if os.name == "nt" else "cloudflared"))
+            if (PROJECT_ROOT / "tools" / ("cloudflared.exe" if os.name == "nt" else "cloudflared")).is_file()
+            else None
+        )
+        if not cf_bin:
             failures += 1
-            emit("FAIL", "3. SSH relay connectivity", f"Failed to parse {relay_path}: {exc}")
-
-        if relay_cfg is not None:
-            ssh_target = str(relay_cfg.get("ssh_target") or "").strip()
-            remote_port = relay_cfg.get("remote_port", 18765)
-            ssh_bin = find_ssh_binary()
-            if not ssh_target:
-                failures += 1
-                emit("FAIL", "3. SSH relay connectivity", "relay.json is missing `ssh_target`.")
-            elif not ssh_bin:
-                failures += 1
-                emit("FAIL", "3. SSH relay connectivity", "OpenSSH client (`ssh`) not found on PATH.")
-            else:
-                try:
-                    proc = subprocess.run(
-                        [
-                            ssh_bin,
-                            "-n",
-                            "-T",
-                            "-o",
-                            "BatchMode=yes",
-                            "-o",
-                            "ConnectTimeout=15",
-                            ssh_target,
-                            "true",
-                        ],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=20,
-                        check=False,
+            emit("FAIL", "3. Tunnel provider check", f"Provider '{prov}' requires `cloudflared` in PATH or tools/.")
+        elif prov == "cloudflare-named" and not (env.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip():
+            failures += 1
+            emit("FAIL", "3. Tunnel provider check", "Provider 'cloudflare-named' requires CLOUDFLARE_TUNNEL_TOKEN in .env.")
+        else:
+            emit("PASS", "3. Tunnel provider check", f"Zero-VPS provider '{prov}' ready (`cloudflared` found)")
+    elif active_tcfg.get("provider") == "ngrok":
+        ng_bin = shutil.which("ngrok") or (
+            str(PROJECT_ROOT / "tools" / ("ngrok.exe" if os.name == "nt" else "ngrok"))
+            if (PROJECT_ROOT / "tools" / ("ngrok.exe" if os.name == "nt" else "ngrok")).is_file()
+            else None
+        )
+        if not ng_bin:
+            failures += 1
+            emit("FAIL", "3. Tunnel provider check", "Provider 'ngrok' requires `ngrok` in PATH or tools/.")
+        else:
+            emit("PASS", "3. Tunnel provider check", "Zero-VPS provider 'ngrok' ready (`ngrok` found)")
+    elif active_tcfg.get("provider") == "tailscale-funnel":
+        ts_bin = shutil.which("tailscale") or (
+            r"C:\Program Files\Tailscale\tailscale.exe"
+            if os.name == "nt" and Path(r"C:\Program Files\Tailscale\tailscale.exe").is_file()
+            else None
+        )
+        if not ts_bin:
+            failures += 1
+            emit("FAIL", "3. Tunnel provider check", "Provider 'tailscale-funnel' requires `tailscale` installed.")
+        else:
+            emit("PASS", "3. Tunnel provider check", "Zero-VPS provider 'tailscale-funnel' ready (`tailscale` found)")
+    elif active_tcfg.get("provider") == "vps-ssh":
+        ssh_target = str(active_tcfg.get("ssh_target") or "").strip()
+        remote_port = active_tcfg.get("remote_port", 18765)
+        ssh_bin = find_ssh_binary()
+        if not ssh_target:
+            failures += 1
+            emit("FAIL", "3. SSH relay connectivity", "Tunnel config is missing `ssh_target`.")
+        elif not ssh_bin:
+            failures += 1
+            emit("FAIL", "3. SSH relay connectivity", "OpenSSH client (`ssh`) not found on PATH.")
+        else:
+            try:
+                proc = subprocess.run(
+                    [
+                        ssh_bin,
+                        "-n",
+                        "-T",
+                        "-o",
+                        "BatchMode=yes",
+                        "-o",
+                        "ConnectTimeout=15",
+                        ssh_target,
+                        "true",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    emit(
+                        "PASS",
+                        "3. SSH relay connectivity",
+                        f"`ssh {ssh_target} true` succeeded (configured remote_port={remote_port})",
                     )
-                    if proc.returncode == 0:
-                        emit(
-                            "PASS",
-                            "3. SSH relay connectivity",
-                            f"`ssh {ssh_target} true` succeeded (configured remote_port={remote_port})",
-                        )
-                    else:
-                        failures += 1
-                        stderr_msg = (proc.stderr or proc.stdout or "").strip().splitlines()
-                        short_err = stderr_msg[-1] if stderr_msg else f"exit code {proc.returncode}"
-                        emit(
-                            "FAIL",
-                            "3. SSH relay connectivity",
-                            f"`ssh {ssh_target} true` failed ({short_err})",
-                        )
-                except subprocess.TimeoutExpired:
+                else:
                     failures += 1
-                    emit("FAIL", "3. SSH relay connectivity", f"`ssh {ssh_target} true` timed out after 15s")
+                    stderr_msg = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    short_err = stderr_msg[-1] if stderr_msg else f"exit code {proc.returncode}"
+                    emit(
+                        "FAIL",
+                        "3. SSH relay connectivity",
+                        f"`ssh {ssh_target} true` failed ({short_err})",
+                    )
+            except subprocess.TimeoutExpired:
+                failures += 1
+                emit("FAIL", "3. SSH relay connectivity", f"`ssh {ssh_target} true` timed out after 15s")
     else:
-        emit("SKIP", "3. SSH relay connectivity", f"No {relay_path.name} present (local or ngrok mode)")
+        emit("SKIP", "3. Tunnel provider check", "No tunnel configured")
 
     # Step 4 & 5: Public /healthz and unauthenticated /mcp -> 401
-    public_base = resolve_public_base_url(relay_path, url_path, secret)
+    public_base = resolve_public_base_url(relay_path, url_path, secret, tunnel_path)
     if not public_base:
         emit("SKIP", "4. Public /healthz reachability", "No public_base_url or active current-url.txt configured")
         m_code, _, m_err = fetch_json_or_status(
@@ -627,6 +920,7 @@ def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--env-file", default=str(DEFAULT_ENV_FILE), help=argparse.SUPPRESS)
     common.add_argument("--relay-file", default=str(DEFAULT_RELAY_FILE), help=argparse.SUPPRESS)
+    common.add_argument("--tunnel-file", default=str(DEFAULT_TUNNEL_FILE), help=argparse.SUPPRESS)
     common.add_argument("--url-file", default=str(DEFAULT_URL_FILE), help=argparse.SUPPRESS)
     common.add_argument("--log-dir", default=str(DEFAULT_LOG_DIR), help=argparse.SUPPRESS)
 
@@ -641,6 +935,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_url = sub.add_parser("show-url", parents=[common], help="print MCP connector URL (redacted unless --reveal)")
     p_url.add_argument("--reveal", action="store_true", help="reveal the full plaintext HARNESS_URL_SECRET in URL")
+
+    p_cc = sub.add_parser(
+        "client-config",
+        parents=[common],
+        help="print ready-to-paste client configs (Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
+    )
+    p_cc.add_argument("--client", choices=CLIENT_TARGETS, default="all", help="target client (default: all)")
+    p_cc.add_argument("--reveal", action="store_true", help="reveal full HARNESS_URL_SECRET in HTTP URLs")
+
+    p_tun = sub.add_parser(
+        "use-tunnel",
+        parents=[common],
+        help="switch between local-only, zero-VPS (cloudflare-quick, ngrok, cloudflare-named, tailscale), or vps-ssh",
+    )
+    p_tun.add_argument("--provider", required=True, choices=TUNNEL_PROVIDERS, help="tunnel provider to activate")
+    p_tun.add_argument("--public-base-url", help="optional static public HTTPS origin (e.g. https://name.ngrok-free.app)")
+    p_tun.add_argument("--ssh-target", help="SSH alias when --provider vps-ssh")
+    p_tun.add_argument("--remote-port", type=int, default=18765, help="VPS loopback port when --provider vps-ssh")
+    p_tun.add_argument("--cf-tunnel-token", help="Cloudflare Named Tunnel token (saved privately to .env)")
+    p_tun.add_argument("--ngrok-authtoken", help="ngrok authtoken (saved privately to .env)")
 
     p_cfg = sub.add_parser("configure", parents=[common], help="update .env settings while preserving secrets")
     p_cfg.add_argument("--workspace", help="new default HARNESS_WORKSPACE directory")
@@ -672,6 +986,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if cmd == "show-url":
         return cmd_show_url(args)
+    if cmd == "client-config":
+        return cmd_client_config(args)
+    if cmd == "use-tunnel":
+        return cmd_use_tunnel(args)
     if cmd == "configure":
         return cmd_configure(args)
     if cmd == "doctor":

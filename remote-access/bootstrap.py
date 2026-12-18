@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Create or update machine-local .env and optional relay.json for Local Coding Harness MCP (stdlib only).
+"""Create or update machine-local .env and optional zero-VPS tunnel.json / VPS relay.json (stdlib only).
 
-Run after cloning on a new machine:
-    python3 remote-access/bootstrap.py --workspace /path/to/project --node-name mac-studio
-or on Windows:
-    .venv\\Scripts\\python.exe remote-access\\bootstrap.py --workspace D:\\Projects\\demo --node-name win-workstation
+Examples for external users WITHOUT a VPS:
+  1) Local IDE / CLI only (Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop — no public tunnel):
+       python3 remote-access/bootstrap.py --workspace ~/projects/demo
+  2) Instant zero-signup HTTPS URL via Cloudflare Quick Tunnel (`*.trycloudflare.com`):
+       python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudflare-quick
+  3) Free permanent static domain via ngrok (no VPS, no purchased domain):
+       python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel ngrok --public-base-url https://your-name.ngrok-free.app
+  4) Permanent custom domain via Cloudflare Named Tunnel (no VPS):
+       python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudflare-named --public-base-url https://mcp.yourdomain.com --cf-tunnel-token <TOKEN>
+  5) Tailscale Funnel permanent `*.ts.net` URL (no VPS):
+       python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel tailscale
 
-Multi-machine shared VPS relay example (Machine B using remote_port 18766):
-    python3 remote-access/bootstrap.py --workspace ~/code \\
-        --node-name linux-box-b \\
-        --ssh-target my-relay-vps \\
-        --remote-port 18766 \\
-        --public-base-url https://box-b.mcp.example.com
+Self-hosted VPS SSH relay example:
+    python3 remote-access/bootstrap.py --workspace ~/code --ssh-target my-relay-vps --remote-port 18765 --public-base-url https://mcp.example.com
 
 An existing .env secret is never overwritten unless --force is explicitly passed.
 """
@@ -29,8 +32,18 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV = PROJECT_ROOT / ".env"
 DEFAULT_RELAY = PROJECT_ROOT / "remote-access" / "relay.json"
+DEFAULT_TUNNEL = PROJECT_ROOT / "remote-access" / "tunnel.json"
 MODES = ("architect", "code_writer", "full")
 ANNOTATION_PROFILES = ("standard", "trusted")
+TUNNEL_CHOICES = (
+    "none",
+    "cloudflare-quick",
+    "cloudflare-named",
+    "ngrok",
+    "tailscale",
+    "tailscale-funnel",
+    "vps-ssh",
+)
 
 
 def _default_node_name() -> str:
@@ -112,6 +125,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="replace an existing .env and generate a brand-new HARNESS_URL_SECRET",
     )
     parser.add_argument(
+        "--tunnel",
+        choices=TUNNEL_CHOICES,
+        default=None,
+        help="optional zero-VPS or VPS tunnel mode: none | cloudflare-quick | ngrok | cloudflare-named | tailscale | vps-ssh",
+    )
+    parser.add_argument(
+        "--cf-tunnel-token",
+        default=None,
+        help="optional Cloudflare Named Tunnel token (stored privately in .env as CLOUDFLARE_TUNNEL_TOKEN)",
+    )
+    parser.add_argument(
+        "--ngrok-authtoken",
+        default=None,
+        help="optional ngrok authtoken (stored privately in .env as NGROK_AUTHTOKEN)",
+    )
+    parser.add_argument(
         "--ssh-target",
         help="optional SSH alias of a relay VPS, e.g. my-relay-vps",
     )
@@ -128,6 +157,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--relay-file",
         default=str(DEFAULT_RELAY),
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--tunnel-file",
+        default=str(DEFAULT_TUNNEL),
         help=argparse.SUPPRESS,
     )
     return parser
@@ -148,6 +182,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--port must be between 1 and 65535 (got {args.port})")
     if not (1 <= args.remote_port <= 65535):
         parser.error(f"--remote-port must be between 1 and 65535 (got {args.remote_port})")
+
+    tunnel_mode = args.tunnel
+    if tunnel_mode == "tailscale":
+        tunnel_mode = "tailscale-funnel"
+    if tunnel_mode == "cloudflare-named" and not args.public_base_url:
+        parser.error("--tunnel cloudflare-named requires --public-base-url (e.g. https://mcp.yourdomain.com)")
+    if tunnel_mode == "vps-ssh" and not (args.ssh_target and args.public_base_url):
+        parser.error("--tunnel vps-ssh requires both --ssh-target and --public-base-url")
+    if tunnel_mode is None and (bool(args.ssh_target) ^ bool(args.public_base_url)):
+        parser.error("pass both --ssh-target and --public-base-url (or specify --tunnel ngrok/cloudflare-named)")
 
     node_name = (args.node_name or "").strip() or _default_node_name()
 
@@ -183,8 +227,31 @@ def main(argv: list[str] | None = None) -> int:
         )
         print("A new HARNESS_URL_SECRET was generated and is stored only in that file.")
 
+    if args.cf_tunnel_token and args.cf_tunnel_token.strip():
+        _upsert_env_key(env_path, "CLOUDFLARE_TUNNEL_TOKEN", args.cf_tunnel_token.strip())
+        print("Saved CLOUDFLARE_TUNNEL_TOKEN to .env (redacted).")
+    if args.ngrok_authtoken and args.ngrok_authtoken.strip():
+        _upsert_env_key(env_path, "NGROK_AUTHTOKEN", args.ngrok_authtoken.strip())
+        print("Saved NGROK_AUTHTOKEN to .env (redacted).")
+
+    tunnel_path = Path(args.tunnel_file).expanduser().resolve()
+    relay_path = Path(args.relay_file).expanduser().resolve()
+
+    if tunnel_mode == "none":
+        tunnel_path.unlink(missing_ok=True)
+        print("Configured local-only mode (no public tunnel).")
+    elif tunnel_mode in ("cloudflare-quick", "cloudflare-named", "ngrok", "tailscale-funnel"):
+        tcfg: dict[str, object] = {
+            "provider": tunnel_mode,
+            "public_base_url": (args.public_base_url or "").strip().rstrip("/"),
+            "publish_url": True,
+        }
+        tunnel_path.parent.mkdir(parents=True, exist_ok=True)
+        tunnel_path.write_text(json.dumps(tcfg, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(tunnel_path)
+        print(f"Wrote zero-VPS tunnel configuration: {tunnel_path} (provider={tunnel_mode})")
+
     if args.ssh_target and args.public_base_url:
-        relay_path = Path(args.relay_file).expanduser().resolve()
         relay = {
             "ssh_target": args.ssh_target.strip(),
             "bind_host": "127.0.0.1",
@@ -195,11 +262,15 @@ def main(argv: list[str] | None = None) -> int:
         relay_path.parent.mkdir(parents=True, exist_ok=True)
         relay_path.write_text(json.dumps(relay, indent=2) + "\n", encoding="utf-8")
         _chmod_private(relay_path)
+        if tunnel_mode == "vps-ssh":
+            tcfg_ssh = {"provider": "vps-ssh", **relay}
+            tunnel_path.write_text(json.dumps(tcfg_ssh, indent=2) + "\n", encoding="utf-8")
+            _chmod_private(tunnel_path)
         print(
             f"Wrote relay configuration: {relay_path} (remote_port={args.remote_port}, target={args.ssh_target})"
         )
-    elif args.ssh_target or args.public_base_url:
-        parser.error("pass both --ssh-target and --public-base-url to write relay.json")
+
+    print("Tip: Run `python3 remote-access/harness_ctl.py client-config` to print ready-to-paste client configs.")
     return 0
 
 

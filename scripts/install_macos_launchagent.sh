@@ -7,7 +7,7 @@
 #   whenever `remote-access/relay.json` exists or `--with-relay` is passed.
 #
 # Usage:
-#   ./scripts/install_macos_launchagent.sh [/path/to/workspace] [port] [--with-relay] [--node-name NAME]
+#   ./scripts/install_macos_launchagent.sh [/path/to/workspace] [port] [--tunnel PROVIDER] [--with-relay] [--node-name NAME]
 #   ./scripts/install_macos_launchagent.sh --uninstall
 # ==============================================================================
 set -euo pipefail
@@ -17,6 +17,7 @@ export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${REPO_ROOT}/.env"
 RELAY_CONFIG="${REPO_ROOT}/remote-access/relay.json"
+TUNNEL_CONFIG="${REPO_ROOT}/remote-access/tunnel.json"
 
 SERVER_LABEL="com.local.coding-harness-mcp"
 RELAY_LABEL="com.local.harness-relay"
@@ -31,6 +32,7 @@ UID_VAL="$(id -u)"
 UNINSTALL=0
 WITH_RELAY=0
 NODE_NAME=""
+TUNNEL_PROVIDER=""
 POS_WORKSPACE=""
 POS_PORT=""
 
@@ -46,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --node-name)
       NODE_NAME="${2:-}"
+      shift 2
+      ;;
+    --tunnel)
+      TUNNEL_PROVIDER="${2:-}"
       shift 2
       ;;
     *)
@@ -101,6 +107,10 @@ else
   fi
 fi
 
+if [[ -n "${TUNNEL_PROVIDER}" ]]; then
+  "${PYTHON_BIN}" "${REPO_ROOT}/remote-access/harness_ctl.py" use-tunnel --provider "${TUNNEL_PROVIDER}"
+fi
+
 mkdir -p "${AGENTS_DIR}" "${LOG_DIR}"
 
 cat > "${SERVER_PLIST}" <<EOF
@@ -143,7 +153,11 @@ fi
 echo "[macOS launchd] Installed and started ${SERVER_LABEL}"
 
 INSTALL_RELAY="${WITH_RELAY}"
-if [[ -f "${RELAY_CONFIG}" ]]; then
+RUNNER_SCRIPT="${REPO_ROOT}/remote-access/relay_runner.py"
+if [[ -f "${TUNNEL_CONFIG}" ]]; then
+  INSTALL_RELAY=1
+  RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
+elif [[ -f "${RELAY_CONFIG}" ]]; then
   INSTALL_RELAY=1
 fi
 
@@ -158,7 +172,7 @@ if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
   <key>ProgramArguments</key>
   <array>
     <string>${PYTHON_BIN}</string>
-    <string>${REPO_ROOT}/remote-access/relay_runner.py</string>
+    <string>${RUNNER_SCRIPT}</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${REPO_ROOT}/remote-access</string>

@@ -2,11 +2,12 @@
 # ==============================================================================
 # Install or Remove Per-User systemd Services on Linux or WSL2
 # - Reuses existing `.env` (calls `remote-access/bootstrap.py` once if absent; never rotates secrets)
-# - Automatically installs `local-harness-relay.service` alongside `local-harness-mcp.service`
-#   whenever `remote-access/relay.json` exists or `--with-relay` is passed.
+# - Automatically installs `local-harness-relay.service` (running `tunnel_runner.py` for zero-VPS
+#   Cloudflare/ngrok/Tailscale tunnels when `remote-access/tunnel.json` exists, or `relay_runner.py`
+#   when `remote-access/relay.json` exists).
 #
 # Usage:
-#   ./scripts/install_systemd_user_service.sh [/path/to/workspace] [port] [--with-relay] [--node-name NAME]
+#   ./scripts/install_systemd_user_service.sh [/path/to/workspace] [port] [--tunnel PROVIDER] [--with-relay] [--node-name NAME]
 #   ./scripts/install_systemd_user_service.sh --uninstall
 # ==============================================================================
 set -euo pipefail
@@ -14,6 +15,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="${REPO_ROOT}/.env"
 RELAY_CONFIG="${REPO_ROOT}/remote-access/relay.json"
+TUNNEL_CONFIG="${REPO_ROOT}/remote-access/tunnel.json"
 SERVICE_DIR="${HOME}/.config/systemd/user"
 MCP_SERVICE="local-harness-mcp.service"
 RELAY_SERVICE="local-harness-relay.service"
@@ -24,6 +26,7 @@ UNINSTALL=0
 WITH_RELAY=0
 NO_START=0
 NODE_NAME=""
+TUNNEL_PROVIDER=""
 POSITIONAL=()
 
 while [[ $# -gt 0 ]]; do
@@ -42,6 +45,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --node-name)
       NODE_NAME="${2:-}"
+      shift 2
+      ;;
+    --tunnel)
+      TUNNEL_PROVIDER="${2:-}"
       shift 2
       ;;
     *)
@@ -94,6 +101,10 @@ else
   fi
 fi
 
+if [[ -n "${TUNNEL_PROVIDER}" ]]; then
+  "${PYTHON_BIN}" "${REPO_ROOT}/remote-access/harness_ctl.py" use-tunnel --provider "${TUNNEL_PROVIDER}"
+fi
+
 mkdir -p "${SERVICE_DIR}"
 
 cat > "${MCP_UNIT}" <<EOF
@@ -114,14 +125,18 @@ WantedBy=default.target
 EOF
 
 INSTALL_RELAY="${WITH_RELAY}"
-if [[ -f "${RELAY_CONFIG}" ]]; then
+RUNNER_SCRIPT="${REPO_ROOT}/remote-access/relay_runner.py"
+if [[ -f "${TUNNEL_CONFIG}" ]]; then
+  INSTALL_RELAY=1
+  RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
+elif [[ -f "${RELAY_CONFIG}" ]]; then
   INSTALL_RELAY=1
 fi
 
 if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
   cat > "${RELAY_UNIT}" <<EOF
 [Unit]
-Description=Local Coding Harness Reverse SSH Relay Supervisor
+Description=Local Coding Harness HTTPS Tunnel / Relay Supervisor
 After=network-online.target ${MCP_SERVICE}
 Wants=network-online.target
 
@@ -129,7 +144,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${REPO_ROOT}/remote-access
 Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=${PYTHON_BIN} ${REPO_ROOT}/remote-access/relay_runner.py
+ExecStart=${PYTHON_BIN} ${RUNNER_SCRIPT}
 Restart=always
 RestartSec=5
 

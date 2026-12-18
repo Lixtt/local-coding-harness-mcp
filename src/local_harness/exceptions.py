@@ -9,7 +9,7 @@ from typing import Literal
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
-HARNESS_VERSION = "0.6.0"
+HARNESS_VERSION = "0.6.1"
 MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024
 MAX_SPILL_LOG_FILES = 24
 

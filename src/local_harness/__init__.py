@@ -1,4 +1,4 @@
-"""Local Coding Harness MCP (v0.6.0) — Modular cross-platform coding agent harness package."""
+"""Local Coding Harness MCP (v0.6.1) — Modular cross-platform coding agent harness package."""
 
 from __future__ import annotations
 

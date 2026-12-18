@@ -1,10 +1,24 @@
-# Local Coding Harness MCP (v0.6.0)
+# Local Coding Harness MCP (v0.6.1)
 
-> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code** in **13 orthogonal tools**: per-session workspace/cwd/env isolation (`session_id`), workspace-wide symbol definition jump (`code_outline(symbol=...)`) & AST RepoMaps, native `.pdf` / `.pptx` / `.docx` / `.xlsx` document parsing, Jupyter `.ipynb` cell reading/editing & multimodal local image vision (`ImageContent`), 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, tail-priority PTY terminals (`ConPTY` / `POSIX PTY`), optional zero-popup `HARNESS_ANNOTATION_PROFILE=trusted`, and a stdlib-only `remote-access/` reverse-SSH + Caddy HTTPS relay suite with 5-step `doctor` diagnostics. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code** in **13 orthogonal tools**: per-session workspace/cwd/env isolation (`session_id`), workspace-wide symbol definition jump (`code_outline(symbol=...)`) & AST RepoMaps, native `.pdf` / `.pptx` / `.docx` / `.xlsx` document parsing, Jupyter `.ipynb` cell reading/editing & multimodal local image vision (`ImageContent`), 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, and tail-priority PTY terminals (`ConPTY` / `POSIX PTY`). Works **locally with zero tunnel** (`stdio` / `127.0.0.1`), **remotely with zero VPS** (**Cloudflare Quick/Named Tunnel**, **ngrok free static domain**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
 
-跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区与持久环境隔离、全库符号定义直达与 AST 符号大纲、PDF/PPTX/DOCX/XLSX 论文与办公文档原生解析、Jupyter `.ipynb` 原生清爽读写、本地图片多模态视觉直传、四级自适应智能编辑、双语法多文件原子补丁事务与尾优先日志溢写 PTY 终端。
+跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，既支持**纯本机零公网直连**，也内置**免买 VPS 的多种免费公网 HTTPS 隧道守护**（Cloudflare Tunnel、ngrok 免费固定域名、Tailscale Funnel）与自有 VPS 反向隧道方案，让任何云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）开箱即用。
 
-## v0.6.0 核心架构与特性
+## 没有自己的 VPS 怎么用？（5 种接入方式一键选型）
+
+**绝大多数使用者完全不需要购买或配置 VPS**。按你的客户端场景直接任选一种：
+
+| 你的使用场景 | 推荐接入模式 | 费用 / 前置条件 | URL 是否固定 | 初始化命令（克隆并 `uv sync --no-install-project` 后） |
+| :--- | :--- | :--- | :---: | :--- |
+| **1. 本地 CLI / 桌面 IDE**（Claude Code、Gemini CLI、Codex、Cursor、Claude Desktop） | **`stdio` / 本机 `127.0.0.1`** | **0 元** · 无需任何公网隧道、无需账号 | 本机直连 | `python3 remote-access/bootstrap.py --workspace ~/code` 后运行 `python3 remote-access/harness_ctl.py client-config` |
+| **2. 网页 / 手机端远程**（Gemini Web、Claude Web、ChatGPT）— **零注册立刻体验** | **`cloudflare-quick`** | **0 元** · 免注册、免域名、免 VPS，仅装 `cloudflared` | 重启后变化 | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel cloudflare-quick` |
+| **3. 网页 / 手机端远程** — **既无 VPS 也无域名，想要永久固定 URL** | **`ngrok`（免费静态域名）** | **0 元** · 免 VPS、免买域名（ngrok 免费号送 1 个固定域名） | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel ngrok --public-base-url https://<你的免费名>.ngrok-free.app` |
+| **4. 网页 / 手机端远程** — **已装 Tailscale 或拥有自有域名（免买服务器）** | **`tailscale` / `cloudflare-named`** | **0 元** · 免 VPS（Tailscale Funnel 固定 `*.ts.net` 或 Cloudflare Zero Trust 托管域名） | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel tailscale` |
+| **5. 自有云服务器进阶**（国内低延迟直连 / 多台机器共用同一入口） | **`vps-ssh`（Caddy + SSH）** | 需自有 Linux VPS | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel vps-ssh --ssh-target my-vps --public-base-url https://mcp.example.com` |
+
+> 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
+
+## v0.6.1 核心架构与特性
 
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
 - **项目上下文自动感知（Claude Code / Codex 风格）**：`harness_init` 自动探测并预览工作区内的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.harness/instructions.md` 以及构建栈标记（`pyproject.toml`、`uv.lock`、`package.json`、`Cargo.toml`、`go.mod` 等），第一轮即完成项目规范对齐。
@@ -30,7 +44,7 @@
 
 **安全实践建议**：
 
-1. **严禁提交或向他人发送本机凭据**：`.env`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt`、私钥与日志均已被 `.gitignore` 与打包配置排除；每位使用者应在各自机器上运行 `bootstrap.py` 生成独立密钥（详见 [`SECURITY.md`](SECURITY.md)）。
+1. **严禁提交或向他人发送本机凭据**：`.env`、`remote-access/tunnel.json`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt`、私钥与日志均已被 `.gitignore` 与打包配置排除；每位使用者必须在各自机器上运行 `bootstrap.py` 生成独立密钥（详见 [`SECURITY.md`](SECURITY.md)）。
 2. 公网中继 VPS 建议创建**无 `sudo`、无敏感数据、仅作端口转发**的专用低权限账号；若需强隔离，请在独立低权限系统用户、虚拟机或容器中运行本服务。
 3. 本机端口（默认 `8765`）与 VPS 中继端口（默认 `18765`、`18766`...）必须始终绑定 `127.0.0.1` 回环地址，绝不对公网直接开放。
 4. 怀疑连接地址泄露时，立即运行 `python3 remote-access/bootstrap.py --force ...` 轮换 `HARNESS_URL_SECRET` 并重启服务。
@@ -103,7 +117,7 @@ uv sync --no-install-project --python 3.12
 
 ## 三平台后台常驻自启与远程 HTTPS 接入
 
-详细的 VPS + Caddy + OpenSSH 反向隧道部署指南与 ngrok 备用方案请参阅 [`remote-access/README.md`](remote-access/README.md)。
+无论是**免 VPS 隧道**（`cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale`）还是**自有 VPS SSH 隧道**，三平台后台守护脚本均统一通过 `tunnel_runner.py` 自动拉起、断线重连并将最新加密端点写入 `remote-access/current-url.txt`。详细分步指南请参阅 [`remote-access/README.md`](remote-access/README.md)。
 
 ### Windows（无窗口登录自启双计划任务）
 
@@ -142,6 +156,10 @@ uv sync --no-install-project --python 3.12
 ```bash
 python3 remote-access/harness_ctl.py status
 python3 remote-access/harness_ctl.py show-url [--reveal]
+# 一键打印 Claude Code / Gemini CLI / Codex / Cursor / Claude Desktop / Web 即贴即用配置
+python3 remote-access/harness_ctl.py client-config [--client all|web|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+# 随时在无隧道本地模式、免 VPS 隧道与自有 VPS 之间切换（保留既有密钥）
+python3 remote-access/harness_ctl.py use-tunnel --provider cloudflare-quick
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
 # 可选：切换全部 13 个工具输出 readOnlyHint=true（修改后重启服务并在客户端刷新连接器；网页端客户端请配合开启连接器“始终允许”）
 python3 remote-access/harness_ctl.py configure --annotation-profile trusted

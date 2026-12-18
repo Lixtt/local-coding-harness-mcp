@@ -11,6 +11,7 @@ venv/
 !.env.example
 remote-access/ngrok.yml
 remote-access/relay.json
+remote-access/tunnel.json
 remote-access/current-url.txt
 remote-access/keys/
 remote-access/logs/

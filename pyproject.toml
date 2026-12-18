@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.6.0"
+version = "0.6.1"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -44,6 +44,7 @@ exclude = [
   "tools",
   "gemini-access",
   "remote-access/relay.json",
+  "remote-access/tunnel.json",
   "remote-access/ngrok.yml",
   "remote-access/current-url.txt",
   "remote-access/keys",

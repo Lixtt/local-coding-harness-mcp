@@ -9,7 +9,7 @@
   .\remote-access\gateway.ps1 -Action Configure -Workspace D:\Projects\demo -Mode code_writer -NodeName win-dev
 #>
 param(
-    [ValidateSet('Status', 'Start', 'Stop', 'Restart', 'RestartServer', 'RestartTunnel', 'Configure', 'ShowUrl', 'Doctor')]
+    [ValidateSet('Status', 'Start', 'Stop', 'Restart', 'RestartServer', 'RestartTunnel', 'Configure', 'ShowUrl', 'ClientConfig', 'Doctor')]
     [string]$Action = 'Status',
     [string]$Workspace = '',
     [ValidateSet('', 'architect', 'code_writer', 'full')]
@@ -27,6 +27,7 @@ $ProjectRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $RunDir)).Path
 $LegacyRunDir = Join-Path $ProjectRoot 'gemini-access'
 $EnvFile = Join-Path $ProjectRoot '.env'
 $RelayFile = Join-Path $RunDir 'relay.json'
+$TunnelFile = Join-Path $RunDir 'tunnel.json'
 $LegacyRelayFile = Join-Path $LegacyRunDir 'relay.json'
 $UrlFile = Join-Path $RunDir 'current-url.txt'
 $LogDir = Join-Path $RunDir 'logs'
@@ -138,7 +139,7 @@ function Stop-TunnelProcesses {
     foreach ($Name in (@($TunnelTask) + $LegacyTunnelTasks)) {
         Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
     }
-    Stop-ByPidFiles -PidFileNames @('relay.pid', 'relay-child.pid', 'ngrok.pid', 'ngrok-child.pid')
+    Stop-ByPidFiles -PidFileNames @('tunnel.pid', 'tunnel-child.pid', 'relay.pid', 'relay-child.pid', 'ngrok.pid', 'ngrok-child.pid')
 
     $ForwardSpec = if ($RemotePort) { "${BindHost}:${RemotePort}:127.0.0.1:${LocalPort}" } else { '' }
 
@@ -148,9 +149,9 @@ function Stop-TunnelProcesses {
         if (-not $Cmd) { return $false }
 
         if ($_.Name -in @('python.exe', 'pythonw.exe') -and (Test-CommandMatchesProject -CommandLine $Cmd)) {
-            if ($Cmd -match 'relay_runner\.py|ngrok_runner\.py') { return $true }
+            if ($Cmd -match 'tunnel_runner\.py|relay_runner\.py|ngrok_runner\.py') { return $true }
         }
-        if ($_.Name -eq 'ngrok.exe' -and (Test-CommandMatchesProject -CommandLine $Cmd)) {
+        if ($_.Name -in @('ngrok.exe', 'cloudflared.exe') -and (Test-CommandMatchesProject -CommandLine $Cmd)) {
             return $true
         }
         if ($_.Name -eq 'ssh.exe') {
@@ -189,6 +190,16 @@ if ($Action -eq 'ShowUrl') {
         & $Py -X utf8 $HarnessCtl show-url --reveal
     } else {
         & $Py -X utf8 $HarnessCtl show-url
+    }
+    exit $LASTEXITCODE
+}
+
+if ($Action -eq 'ClientConfig') {
+    $Py = Get-PythonExe
+    if ($Reveal) {
+        & $Py -X utf8 $HarnessCtl client-config --reveal
+    } else {
+        & $Py -X utf8 $HarnessCtl client-config
     }
     exit $LASTEXITCODE
 }
@@ -233,11 +244,11 @@ if ($Action -eq 'Restart') {
     Start-Sleep -Seconds 2
     Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue
     Start-ScheduledTask -TaskName $ServerTask
-    if (Test-Path -LiteralPath $RelayFile) {
+    if ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile)) {
         Start-ScheduledTask -TaskName $TunnelTask
         Write-Host "Started '$ServerTask' and '$TunnelTask'."
     } else {
-        Write-Host "Started '$ServerTask' (skipped '$TunnelTask' because relay.json is absent)." -ForegroundColor Yellow
+        Write-Host "Started '$ServerTask' (local-only mode; no tunnel.json or relay.json configured)." -ForegroundColor Yellow
     }
     Start-Sleep -Seconds 2
 }
@@ -252,7 +263,7 @@ if ($Action -eq 'Stop') {
 if ($Action -eq 'Start') {
     Remove-ResidualLegacyTasksIfMigrated
     Start-ScheduledTask -TaskName $ServerTask
-    if (Test-Path -LiteralPath $RelayFile) {
+    if ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile)) {
         Start-ScheduledTask -TaskName $TunnelTask
         Write-Host "Started '$ServerTask' and '$TunnelTask'."
     } else {

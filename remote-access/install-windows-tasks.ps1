@@ -46,8 +46,10 @@ if ($Uninstall) {
 $Pythonw = Join-Path $ProjectRoot '.venv\Scripts\pythonw.exe'
 $ServerRunner = Join-Path $RunDir 'server_runner.py'
 $RelayRunner = Join-Path $RunDir 'relay_runner.py'
+$TunnelRunner = Join-Path $RunDir 'tunnel_runner.py'
 $EnvFile = Join-Path $ProjectRoot '.env'
 $RelayFile = Join-Path $RunDir 'relay.json'
+$TunnelFile = Join-Path $RunDir 'tunnel.json'
 
 if (-not (Test-Path -LiteralPath $Pythonw)) {
     throw "Missing $Pythonw. Create the venv with: uv sync --no-install-project --python 3.12"
@@ -72,8 +74,9 @@ foreach ($RuntimeItem in @('relay.json', 'ngrok.yml', 'current-url.txt')) {
 # Smoothly stop and unregister legacy `LocalCodingHarnessGemini*` tasks before registering universal tasks
 Remove-LegacyTasks
 
-if (-not (Test-Path -LiteralPath $RelayFile)) {
-    Write-Host 'Note: remote-access\relay.json is absent; LocalCodingHarnessServer will work locally, while LocalCodingHarnessRelay requires relay.json.' -ForegroundColor Yellow
+$ActiveTunnelScript = if (Test-Path -LiteralPath $TunnelFile) { $TunnelRunner } elseif (Test-Path -LiteralPath $RelayFile) { $RelayRunner } else { $TunnelRunner }
+if (-not ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile))) {
+    Write-Host 'Note: Neither tunnel.json nor relay.json is present (local-only mode). Run `harness_ctl.py use-tunnel` anytime to enable Cloudflare/ngrok/Tailscale/VPS.' -ForegroundColor Yellow
 }
 
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
@@ -82,7 +85,7 @@ $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable -Hidden
 
 $ServerAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "-X utf8 `"$ServerRunner`"" -WorkingDirectory $RunDir
-$RelayAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "-X utf8 `"$RelayRunner`"" -WorkingDirectory $RunDir
+$RelayAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "-X utf8 `"$ActiveTunnelScript`"" -WorkingDirectory $RunDir
 
 Register-ScheduledTask -TaskName $ServerTask -Action $ServerAction -Trigger $Trigger -Settings $Settings -Force | Out-Null
 Register-ScheduledTask -TaskName $RelayTask -Action $RelayAction -Trigger $Trigger -Settings $Settings -Force | Out-Null

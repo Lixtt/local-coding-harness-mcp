@@ -1,24 +1,100 @@
-# 远程 HTTPS 接入与多机守护套件（`remote-access/`）
+# 本地客户端与免 VPS / 自有 VPS 远程 HTTPS 接入套件（`remote-access/`）
 
-本目录提供与平台无关的远程 MCP HTTPS 接入、后台常驻守护及一键健康体检工具，使仅监听本机回环 `127.0.0.1:<HARNESS_PORT>` 的 Local Coding Harness MCP 可安全接入任何支持 **Streamable HTTP MCP** 的远程或桌面客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）。
+本目录提供纯 Python 标准库编写的跨平台客户端配置生成器、**免 VPS 公网 HTTPS 隧道守护器**（Cloudflare Quick / Named Tunnel、ngrok 免费固定域名、Tailscale Funnel）、自有 VPS OpenSSH 反向隧道守护器及五步健康体检工具。
 
-> **安全边界提示**：暴露启用了 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于授予持有 URL 密钥者本机当前系统账户的远程执行权限。请务必阅读根目录 [`README.md`](../README.md) 的“安全边界”章节：不要公开或提交 `.env`、`relay.json`、`ngrok.yml`、`current-url.txt`；若需强隔离，请使用无敏感凭据的专用低权限系统账户、容器或独立虚拟机运行。
+> **安全边界提示**：暴露启用了 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于授予持有 URL 密钥者本机当前系统账户的远程执行权限。请务必阅读根目录 [`README.md`](../README.md) 的“安全边界”章节：不要公开或提交 `.env`、`tunnel.json`、`relay.json`、`ngrok.yml`、`current-url.txt`。
 
 ## 1. 组件一览
 
 | 文件 | 作用 |
 | --- | --- |
-| `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`、写入 `HARNESS_NODE_NAME`）并可选生成 `relay.json`（支持 `--remote-port` 多机端口分配） |
-| `harness_ctl.py` | 跨平台统一运维与体检 CLI（纯标准库，支持 `status`、`show-url`、`configure`、`doctor`） |
+| `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`）并可选一步写入免 VPS `tunnel.json` 或 VPS `relay.json` |
+| `harness_ctl.py` | 跨平台统一运维与体检 CLI（`status`、`show-url`、`client-config`、`use-tunnel`、`configure`、`doctor`） |
 | `server_runner.py` | 跨平台本地 HTTP MCP 服务守护进程（5 MB 日志自动轮转、`logs/server.pid` 维护、`.env` 全量透传） |
-| `relay_runner.py` | 跨平台 OpenSSH 反向隧道守护进程（自动重连、5 MB 日志轮转、`logs/relay.pid` 维护、自动发布 `current-url.txt`） |
-| `ngrok_runner.py` | 跨平台 ngrok 备用隧道守护进程（自动解析公网地址、5 MB 日志轮转、`logs/ngrok.pid` 维护） |
+| `tunnel_runner.py` | **统一隧道守护进程**：原生支持 `cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale-funnel` 四种免 VPS 模式及 `vps-ssh` 模式（密钥均走环境变量不进进程命令行、自动发布 `current-url.txt`） |
+| `relay_runner.py` / `ngrok_runner.py` | 独立 OpenSSH / ngrok 单一用途守护脚本（与 `tunnel_runner.py` 并存） |
 | `install-windows-tasks.ps1` | Windows 无窗口登录自启计划任务注册/卸载（`LocalCodingHarnessServer` + `LocalCodingHarnessRelay`，自动平滑迁移并清理旧版 `LocalCodingHarnessGemini*` 任务） |
 | `switch-to-wsl.ps1` | 一键停用 Windows 端计划任务并移交至 WSL2 `systemd --user` 双守护，同时注册无窗口 `LocalCodingHarnessWslBoot` 登录自唤醒触发器 |
 | `gateway.ps1` | Windows 一站式服务控制（动态读取 `.env` 与 `relay.json`，基于 PID 树与项目路径精准启停，集成 `-Action Doctor`） |
-| `Caddyfile.example` / `relay.example.json` | VPS Caddy 反代配置模板（含单机、多机子域名、多机单域名路径前缀三种写法）与中继配置模板 |
+| `tunnel.example.json` / `Caddyfile.example` / `relay.example.json` | 免 VPS 隧道配置模板、VPS Caddy 反代配置模板与 SSH 中继模板 |
 
-## 2. 新机器初始化（`bootstrap.py`）
+## 2. 没有 VPS 的用户怎么用？（4 种零服务器方案）
+
+### 方式 0：仅在本地使用（Claude Code / Gemini CLI / Codex / Cursor / Claude Desktop）
+
+**完全不需要开启任何公网隧道**。初始化 `.env` 后直接生成对应客户端的 `stdio` 配置：
+
+```bash
+python3 remote-access/bootstrap.py --workspace ~/projects/demo
+python3 remote-access/harness_ctl.py client-config
+```
+
+按终端打印出的命令（如 `claude mcp add ...`）或 JSON 片段粘贴到客户端即可使用。
+
+### 方式 1：Cloudflare Quick Tunnel（0 元 · 免注册 · 免域名 · 免 VPS，最快体验网页端 AI）
+
+只需本机安装 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（macOS: `brew install cloudflared`；Windows: `winget install Cloudflare.cloudflared`；Ubuntu/WSL2: 官方 deb 包或直接放入本仓库 `tools/cloudflared`）：
+
+```bash
+# 1. 初始化并选择 cloudflare-quick
+python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudflare-quick
+
+# 2. 注册开机后台守护（Linux/WSL2 用 install_systemd_user_service.sh；macOS 用 install_macos_launchagent.sh；Windows 用 install-windows-tasks.ps1 + gateway.ps1 -Action Restart）
+./scripts/install_systemd_user_service.sh
+
+# 3. 等待 3~5 秒隧道建立后，打印完整 HTTPS 连接地址粘贴到 Gemini / Claude / ChatGPT 网页端
+python3 remote-access/harness_ctl.py show-url --reveal
+```
+
+> 注：Quick Tunnel 无需注册账号，但每次重启隧道进程后 `https://<随机名>.trycloudflare.com` 域名会变化；若想重启后 URL 永不改变且依然不买 VPS，请用下方方式 2、3 或 4。
+
+### 方式 2：ngrok 免费固定域名（0 元 · 免 VPS · 免买域名 · URL 永久固定）
+
+ngrok 免费账号在后台（Domains 页面）直接免费提供 **1 个永久固定的静态子域名**（形如 `https://your-static-name.ngrok-free.app`）：
+
+```bash
+# 1. 安装 ngrok，并在初始化时保存 authtoken 与免费静态域名（token 仅保存在本机 0600 权限 .env 中）
+python3 remote-access/bootstrap.py \
+  --workspace ~/projects/demo \
+  --tunnel ngrok \
+  --public-base-url https://your-static-name.ngrok-free.app \
+  --ngrok-authtoken <YOUR_NGROK_AUTHTOKEN>
+
+# 2. 启动后台双服务（Linux/WSL2 示例；Windows 执行 .\remote-access\install-windows-tasks.ps1 && .\remote-access\gateway.ps1 -Action Restart）
+./scripts/install_systemd_user_service.sh
+
+# 3. 查看永久固定的客户端 MCP 连接 URL 并体检
+python3 remote-access/harness_ctl.py show-url --reveal
+python3 remote-access/harness_ctl.py doctor
+```
+
+### 方式 3：Tailscale Funnel（0 元 · 免 VPS · 免买域名 · `*.ts.net` 永久固定 URL）
+
+如果你已经在用免费的 Tailscale，在 Tailscale 管理台开启 Funnel 权限后：
+
+```bash
+python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel tailscale
+./scripts/install_systemd_user_service.sh
+python3 remote-access/harness_ctl.py show-url --reveal
+```
+
+`tunnel_runner.py` 会自动通过 `tailscale status --json` 识别本机 `https://<machine>.<tailnet>.ts.net` 域名并发布加密连接地址。
+
+### 方式 4：Cloudflare Named Tunnel（0 元免买 VPS · 自有域名永久固定 URL）
+
+如果你有一个托管在免费 Cloudflare DNS 下的域名（无需买任何 VPS 服务器），在 Cloudflare Zero Trust → Networks → Tunnels 创建一个 Tunnel，将 Public Hostname（如 `mcp.yourdomain.com`）指向 `http://127.0.0.1:8765`，复制 Tunnel Token：
+
+```bash
+python3 remote-access/bootstrap.py \
+  --workspace ~/projects/demo \
+  --tunnel cloudflare-named \
+  --public-base-url https://mcp.yourdomain.com \
+  --cf-tunnel-token <YOUR_CLOUDFLARE_TUNNEL_TOKEN>
+./scripts/install_systemd_user_service.sh
+python3 remote-access/harness_ctl.py doctor
+```
+
+## 3. 自有 VPS 进阶方案：VPS + Caddy + SSH 反向隧道
 
 ```powershell
 # Windows（在仓库根目录执行）

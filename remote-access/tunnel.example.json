@@ -1,0 +1,6 @@
+{
+  "_comment": "Choose ONE provider via `python3 remote-access/harness_ctl.py use-tunnel --provider <name>`",
+  "provider": "cloudflare-quick",
+  "public_base_url": "",
+  "publish_url": true
+}
