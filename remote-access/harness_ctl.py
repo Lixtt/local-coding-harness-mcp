@@ -575,11 +575,15 @@ def cmd_configure(args: argparse.Namespace) -> int:
     updates: dict[str, str] = {}
 
     if args.workspace:
-        ws = Path(args.workspace).expanduser().resolve()
-        if not ws.is_dir():
-            print(f"Error: workspace directory does not exist: {ws}", file=sys.stderr)
-            return 2
-        updates["HARNESS_WORKSPACE"] = str(ws)
+        raw_ws = str(args.workspace).strip()
+        if raw_ws.lower().startswith("ssh://"):
+            updates["HARNESS_WORKSPACE"] = raw_ws
+        else:
+            ws = Path(raw_ws).expanduser().resolve()
+            if not ws.is_dir():
+                print(f"Error: workspace directory does not exist: {ws}", file=sys.stderr)
+                return 2
+            updates["HARNESS_WORKSPACE"] = str(ws)
     if args.mode:
         updates["HARNESS_MODE"] = args.mode
     if args.port is not None:
@@ -707,7 +711,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "HARNESS_URL_SECRET / HARNESS_AUTH_TOKEN is missing, too short (<16 chars), or still set to a placeholder.",
         )
         failures += 1
-    elif not ws_str or not Path(ws_str).expanduser().is_dir():
+    elif not ws_str or (not ws_str.lower().startswith("ssh://") and not Path(ws_str).expanduser().is_dir()):
         emit(
             "FAIL",
             "1. .env & secret integrity",

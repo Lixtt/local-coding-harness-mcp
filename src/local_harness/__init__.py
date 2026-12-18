@@ -1,7 +1,8 @@
-"""Local Coding Harness MCP (v0.6.2) — Modular cross-platform coding agent harness package."""
+"""Local Coding Harness MCP (v0.7.0) — Modular Local & Remote-SSH coding agent IDE harness package."""
 
 from __future__ import annotations
 
+from .diagnostics import SUPPORTED_LINTERS, check_buffer_syntax, run_local_diagnostics
 from .documents import (
     ALL_DOCUMENT_EXTENSIONS,
     DOCUMENT_EXTENSIONS,
@@ -77,7 +78,13 @@ from .security import (
     copy_uvicorn_log_config_with_redaction,
     install_uvicorn_secret_redaction,
 )
-from .session import FileReadRecord, WorkspaceSession, discover_project_context
+from .session import (
+    CheckpointFileEntry,
+    EditCheckpoint,
+    FileReadRecord,
+    WorkspaceSession,
+    discover_project_context,
+)
 from .skills import (
     GLOBAL_SKILL_SUBDIRS,
     WORKSPACE_SKILL_SUBDIRS,
@@ -86,6 +93,14 @@ from .skills import (
     invalidate_skill_cache,
     parse_skill_frontmatter,
     resolve_skill_virtual_path,
+)
+from .ssh_remote import (
+    SshEndpoint,
+    SshRemoteClient,
+    discover_ssh_host_aliases,
+    parse_ssh_workspace_uri,
+    run_agent_in_local_subprocess,
+    validate_ssh_target,
 )
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess
 
@@ -110,8 +125,19 @@ __all__ = [
     "decode_text_bytes",
     "encode_text_bytes",
     "FileReadRecord",
+    "CheckpointFileEntry",
+    "EditCheckpoint",
     "WorkspaceSession",
     "discover_project_context",
+    "SUPPORTED_LINTERS",
+    "check_buffer_syntax",
+    "run_local_diagnostics",
+    "SshEndpoint",
+    "SshRemoteClient",
+    "validate_ssh_target",
+    "parse_ssh_workspace_uri",
+    "discover_ssh_host_aliases",
+    "run_agent_in_local_subprocess",
     "GLOBAL_SKILL_SUBDIRS",
     "WORKSPACE_SKILL_SUBDIRS",
     "get_user_skill_roots",

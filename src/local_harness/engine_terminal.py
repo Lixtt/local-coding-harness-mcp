@@ -17,6 +17,7 @@ from typing import Any, Literal
 from .exceptions import CATASTROPHIC_PATTERNS, CONTROL_SEQUENCES, MAX_SPILL_LOG_FILES, HarnessError, ShellName
 from .platform_utils import build_shell_invocation, format_posix_relpath
 from .session import WorkspaceSession
+from .ssh_remote import SshEndpoint, join_remote_posix_path, parse_ssh_workspace_uri, validate_ssh_target
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess, pty, termios
 
 
@@ -42,6 +43,8 @@ class TerminalAndTaskMixin:
                         old_f.unlink(missing_ok=True)
                     except OSError:
                         pass
+            if sess.is_remote:
+                return str(spill_file)
             return format_posix_relpath(spill_file, sess.workspace_root)
         except OSError:
             return None
@@ -55,6 +58,7 @@ class TerminalAndTaskMixin:
         env_overrides: dict[str, str] | None = None,
         strip_ansi: bool = True,
         max_output_chars: int = 24_000,
+        ssh_target: str | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
@@ -72,41 +76,76 @@ class TerminalAndTaskMixin:
                     f"Blocked potentially catastrophic command matching safety filter: {pat.pattern}"
                 )
 
-        run_cwd = (
-            self.resolve_path(cwd, for_write=False, session_id=session_id)
-            if cwd
-            else sess.current_cwd
-        )
-        if not run_cwd.is_dir():
-            raise HarnessError(f"Working directory does not exist: {run_cwd}")
-
-        argv, shell_label = build_shell_invocation(
-            command=command,
-            shell_choice=shell,
-            available_shells=self.available_shells,
-            default_shell_path=self.default_shell,
-            is_windows_host=self.is_windows,
-            is_wsl_host=self.is_wsl,
-            run_cwd=run_cwd,
-            prefer_default_shell=self._explicit_default_shell,
-        )
-
         wait_ms = max(100, min(int(wait_ms_before_async), 30_000))
         cap_chars = max(2000, min(int(max_output_chars), 120_000))
+        remote_env_overrides: dict[str, str] = {}
+        for k, v in sess.persistent_env.items():
+            remote_env_overrides[str(k)] = str(v)
+        if env_overrides:
+            for k, v in env_overrides.items():
+                remote_env_overrides[str(k)] = str(v)
+
+        use_remote_ssh = bool(ssh_target and ssh_target.strip()) or sess.is_remote
+        if use_remote_ssh:
+            if ssh_target and ssh_target.strip():
+                raw_t = ssh_target.strip()
+                parsed_ep = parse_ssh_workspace_uri(raw_t)
+                if parsed_ep is not None:
+                    ep = parsed_ep
+                    target_rcwd = join_remote_posix_path(ep.remote_path, cwd) if cwd else ep.remote_path
+                else:
+                    port_val: int | None = None
+                    host_part = raw_t
+                    if ":" in raw_t and raw_t.rsplit(":", 1)[1].isdigit():
+                        host_part, p_s = raw_t.rsplit(":", 1)
+                        port_val = int(p_s)
+                    ep = SshEndpoint(target=validate_ssh_target(host_part), port=port_val, remote_path="~")
+                    target_rcwd = cwd.strip() if (cwd and cwd.strip()) else "~"
+            else:
+                assert sess.ssh_endpoint is not None and sess.remote_workspace_root is not None
+                ep = sess.ssh_endpoint
+                base_rcwd = sess.remote_cwd or sess.remote_workspace_root
+                target_rcwd = join_remote_posix_path(base_rcwd, cwd) if cwd else base_rcwd
+
+            run_cwd = sess.workspace_root if sess.workspace_root.is_dir() else Path.home()
+            rel_cwd = ep.format_uri(target_rcwd)
+            argv, shell_label = self.ssh_client.build_remote_shell_argv(
+                ep,
+                remote_cwd=target_rcwd,
+                command=command,
+                env_map=remote_env_overrides,
+                shell_choice=shell,
+                allocate_pty=not self.prefer_pipe_backend,
+            )
+        else:
+            run_cwd = (
+                self.resolve_path(cwd, for_write=False, session_id=session_id)
+                if cwd
+                else sess.current_cwd
+            )
+            if not run_cwd.is_dir():
+                raise HarnessError(f"Working directory does not exist: {run_cwd}")
+            rel_cwd = self._rel(run_cwd, session_id=session_id)
+            argv, shell_label = build_shell_invocation(
+                command=command,
+                shell_choice=shell,
+                available_shells=self.available_shells,
+                default_shell_path=self.default_shell,
+                is_windows_host=self.is_windows,
+                is_wsl_host=self.is_wsl,
+                run_cwd=run_cwd,
+                prefer_default_shell=self._explicit_default_shell,
+            )
+
         env = os.environ.copy()
         env.setdefault("TERM", "xterm-256color")
         env.setdefault("PAGER", "cat")
         env.setdefault("GIT_PAGER", "cat")
         env.setdefault("PYTHONUTF8", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
-        for k, v in sess.persistent_env.items():
-            env[str(k)] = str(v)
-        if env_overrides:
-            for k, v in env_overrides.items():
-                env[str(k)] = str(v)
+        env.update(remote_env_overrides)
 
         task_id = f"task_{uuid.uuid4().hex[:8]}"
-        rel_cwd = self._rel(run_cwd, session_id=session_id)
         bg_task = self._spawn_backend_task(
             task_id=task_id,
             command=command,

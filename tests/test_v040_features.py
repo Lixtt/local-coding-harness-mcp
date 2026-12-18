@@ -295,6 +295,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
             "view_file",
             "read_files",
             "code_outline",
+            "code_diagnostics",
             "grep_search",
             "find_files",
             "git_inspect",

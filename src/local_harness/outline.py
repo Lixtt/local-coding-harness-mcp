@@ -388,7 +388,7 @@ def flatten_matching_symbols(
             score = 0
         elif name_low == q_low or qual_low == q_low:
             score = 1
-        elif q_low in qual_low:
+        elif ("." in q and q_low in qual_low) or ("." not in q and q_low in name_low):
             score = 2
 
         if score is not None:
@@ -435,9 +435,10 @@ def extract_file_outline(
     *,
     max_depth: int = 2,
     include_private: bool = True,
+    raw_bytes: bytes | None = None,
 ) -> dict[str, Any]:
-    raw = path.read_bytes()
-    ext = path.suffix.lower()
+    raw = raw_bytes if raw_bytes is not None else path.read_bytes()
+    ext = Path(rel_path).suffix.lower() if raw_bytes is not None else path.suffix.lower()
     if ext == ".ipynb":
         nb = parse_ipynb_bytes(raw)
         if nb is not None:

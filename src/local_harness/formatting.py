@@ -30,6 +30,8 @@ def format_tool_result(
         return _fmt_read_files(res)
     if tool_name == "code_outline":
         return _fmt_code_outline(res)
+    if tool_name == "code_diagnostics":
+        return _fmt_code_diagnostics(res)
     if tool_name == "grep_search":
         return _fmt_grep_search(res)
     if tool_name == "find_files":
@@ -39,10 +41,13 @@ def format_tool_result(
     if tool_name == "apply_patch":
         return _fmt_apply_patch(res)
     if tool_name == "write_file":
-        return (
+        cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
+        hdr = (
             f"[WRITE OK: {res.get('path')} | {res.get('bytes_written')} bytes | "
-            f"{res.get('total_lines')} lines | {res.get('line_ending')} | sha256:{res.get('sha256')}]"
+            f"{res.get('total_lines')} lines | {res.get('line_ending')} | sha256:{res.get('sha256')}{cp_tag}]"
         )
+        syn = _fmt_syntax_warnings(res.get("syntax_diagnostics"))
+        return f"{hdr}\n{syn}" if syn else hdr
     if tool_name == "fs_manage":
         return _fmt_fs_manage(res)
     if tool_name == "execute_bash":
@@ -79,12 +84,17 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         f"workspace : {res.get('workspace_root')} (cwd={res.get('current_cwd')})",
         f"runtime   : {res.get('runtime_environment')} | {res.get('platform')} | backend={res.get('terminal_backend')}",
         f"shells    : {shells} (default={res.get('default_shell')}) | rg={res.get('ripgrep_available')}",
-        f"git & env : {git_str} | stack=[{stack}] | sessions=[{sessions}] | bg_tasks={res.get('active_background_tasks', 0)}",
+        f"git & env : {git_str} | stack=[{stack}] | sessions=[{sessions}] | bg_tasks={res.get('active_background_tasks', 0)} | checkpoints={res.get('checkpoints_count', 0)}",
     ]
     penv = res.get("persistent_env") or {}
     if penv:
         env_pairs = ", ".join(f"{k}={v}" for k, v in sorted(penv.items()))
         lines.append(f"session_env: {env_pairs}")
+    ssh_hosts = pctx.get("ssh_hosts") or []
+    if ssh_hosts:
+        lines.append(
+            f"ssh_hosts : {', '.join(ssh_hosts)} (connect via harness_init(workspace='ssh://<host>/<path>') or execute_bash(..., ssh_target='<host>'))"
+        )
 
     for doc in pctx.get("instruction_files") or []:
         trunc_tag = " (truncated)" if doc.get("truncated") else ""
@@ -196,12 +206,18 @@ def _fmt_read_files(res: dict[str, Any]) -> str:
 
 def _fmt_code_outline(res: dict[str, Any]) -> str:
     if res.get("mode") == "symbol_search":
+        ref_tag = (
+            f" | references={res.get('reference_count', 0)}"
+            if "reference_count" in res
+            else ""
+        )
         hdr = (
             f"[SYMBOL SEARCH: {res.get('symbol_query')!r} | {res.get('count')} matches across "
-            f"{res.get('files_scanned')} files | truncated={str(res.get('truncated', False)).lower()}]"
+            f"{res.get('files_scanned')} files{ref_tag} | truncated={str(res.get('truncated', False)).lower()}]"
         )
         matches = res.get("matches") or []
-        if not matches:
+        refs = res.get("references") or []
+        if not matches and not refs:
             return hdr
         blocks = [hdr]
         for m in matches:
@@ -209,6 +225,10 @@ def _fmt_code_outline(res: dict[str, Any]) -> str:
             blocks.append(f"\n{m['path']}:{span} ({m.get('kind')}) — {m.get('signature')}")
             if m.get("preview"):
                 blocks.append(m["preview"])
+        if refs:
+            blocks.append(f"\n=== Reference Call Sites ({len(refs)}) ===")
+            for r in refs:
+                blocks.append(f"  {r['path']}:{r['line']}: {r['text']}")
         return "\n".join(blocks)
 
     if res.get("mode") == "directory":
@@ -285,26 +305,65 @@ def _fmt_find_files(res: dict[str, Any]) -> str:
     return f"{hdr}\n" + "\n".join(files) if files else hdr
 
 
+def _fmt_syntax_warnings(diags: list[dict[str, Any]] | None) -> str:
+    if not diags:
+        return ""
+    rows = ["[SYNTAX WARNING — introduced syntax error detected immediately after write:]"]
+    for d in diags[:10]:
+        rows.append(
+            f"  {d.get('path')}:{d.get('line', 1)}:{d.get('col', 1)} "
+            f"[{str(d.get('severity', 'error')).upper()}] ({d.get('source')}) {d.get('message')}"
+        )
+    return "\n".join(rows)
+
+
+def _fmt_code_diagnostics(res: dict[str, Any]) -> str:
+    checkers = ",".join(res.get("checkers_run") or ["syntax"])
+    hdr = (
+        f"[DIAGNOSTICS: {res.get('path', '.')} | checkers={checkers} | "
+        f"errors={res.get('error_count', 0)} | warnings={res.get('warning_count', 0)} | "
+        f"clean={str(res.get('clean', True)).lower()} | truncated={str(res.get('truncated', False)).lower()}]"
+    )
+    items = res.get("diagnostics") or []
+    if not items:
+        return hdr
+    rows = [hdr]
+    for d in items:
+        sev = "ERROR" if d.get("severity") == "error" else "WARN"
+        code_str = f":{d['code']}" if d.get("code") else ""
+        rows.append(
+            f"{d.get('path')}:{d.get('line', 1)}:{d.get('col', 1)} [{sev}] ({d.get('source')}{code_str}) {d.get('message')}"
+        )
+    return "\n".join(rows)
+
+
 def _fmt_edit_file(res: dict[str, Any]) -> str:
     status = "DRY-RUN" if res.get("dry_run") else "OK"
     strats = ",".join(res.get("match_strategies") or ["exact"])
+    cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
     hdr = (
         f"[EDIT {status}: {res.get('path')} | hunks={res.get('hunks_applied')} | "
         f"replacements={res.get('replacements')} | strategy={strats} | "
-        f"{res.get('encoding_preserved')} {res.get('line_ending_preserved')} | sha256:{res.get('sha256')}]"
+        f"{res.get('encoding_preserved')} {res.get('line_ending_preserved')} | sha256:{res.get('sha256')}{cp_tag}]"
     )
     diff = res.get("diff") or ""
-    return f"{hdr}\n{diff}" if diff else hdr
+    syn = _fmt_syntax_warnings(res.get("syntax_diagnostics"))
+    parts = [x for x in (hdr, syn, diff) if x]
+    return "\n".join(parts)
 
 
 def _fmt_apply_patch(res: dict[str, Any]) -> str:
     status = "DRY-RUN" if res.get("dry_run") else "APPLIED"
+    cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
     hdr = (
         f"[PATCH {status}: ops={res.get('operations_count')} | "
         f"created={len(res.get('created', []))} | edited={len(res.get('edited', []))} | "
-        f"moved={len(res.get('moved', []))} | deleted={len(res.get('deleted', []))}]"
+        f"moved={len(res.get('moved', []))} | deleted={len(res.get('deleted', []))}{cp_tag}]"
     )
     lines = [hdr]
+    syn = _fmt_syntax_warnings(res.get("syntax_diagnostics"))
+    if syn:
+        lines.append(syn)
     for item in res.get("results") or []:
         op = item.get("op")
         if op == "move":
@@ -416,5 +475,29 @@ def _fmt_fs_manage(res: dict[str, Any]) -> str:
         ov = " (overwritten)" if res.get("overwritten") else ""
         return f"[FS MOVE: {res.get('src')} -> {res.get('dst')}{ov}]"
     if act == "delete":
-        return f"[FS DELETE: {res.get('path')} | kind={res.get('kind')} | recursive={str(res.get('recursive', False)).lower()}]"
+        cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
+        return f"[FS DELETE: {res.get('path')} | kind={res.get('kind')} | recursive={str(res.get('recursive', False)).lower()}{cp_tag}]"
+    if act in ("upload", "download", "relay"):
+        return (
+            f"[FS {act.upper()}: {res.get('src')} -> {res.get('dst')} | "
+            f"files={res.get('files_transferred')} | bytes={res.get('bytes_transferred')}]"
+        )
+    if act == "checkpoints":
+        cps = res.get("checkpoints") or []
+        hdr = f"[CHECKPOINTS: {len(cps)} saved in session={res.get('session_id')} | workspace={res.get('workspace')}]"
+        if not cps:
+            return hdr
+        rows = [hdr]
+        for c in cps:
+            f_str = ", ".join((c.get("files") or [])[:5])
+            rows.append(
+                f"  - {c['checkpoint_id']} | {c['ts']} | {c['operation']} | files=[{f_str}] ({c.get('snapshot_bytes', 0)}B)"
+            )
+        return "\n".join(rows)
+    if act == "undo":
+        return (
+            f"[UNDO OK: rewound={','.join(res.get('rewound_checkpoints') or [])} | "
+            f"restored={res.get('restored_files')} | removed={res.get('removed_files')} | "
+            f"remaining_checkpoints={res.get('remaining_checkpoints', 0)}]"
+        )
     return json.dumps(res, ensure_ascii=False)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 from .encoding import decode_text_bytes
 from .exceptions import HarnessMode
 from .skills import discover_installed_skills
+from .ssh_remote import SshEndpoint, discover_ssh_host_aliases
 
 INSTRUCTION_CANDIDATES = (
     "AGENTS.md",
@@ -48,10 +50,29 @@ class FileReadRecord:
 
 
 @dataclass
+class CheckpointFileEntry:
+    rel_path: str
+    target_path: str
+    existed_before: bool
+    bytes_before: bytes | None
+    is_remote: bool = False
+
+
+@dataclass
+class EditCheckpoint:
+    checkpoint_id: str
+    ts: str
+    operation: str
+    entries: list[CheckpointFileEntry]
+    total_bytes: int = 0
+
+
+@dataclass
 class WorkspaceSession:
     """
     Isolated session state so concurrent chat tabs/projects on the same machine
-    never hijack each other's workspace_root, current_cwd, write whitelist, or read locks.
+    (including concurrent Local + Remote-SSH `ssh://` workspaces) never hijack each
+    other's workspace_root, current_cwd, write whitelist, checkpoints, or read locks.
     """
 
     session_id: str
@@ -60,14 +81,44 @@ class WorkspaceSession:
     mode: HarnessMode
     case_insensitive_fs: bool
     allowed_write_subpaths: list[Path] = field(default_factory=list)
+    ssh_endpoint: SshEndpoint | None = None
+    remote_workspace_root: str | None = None
+    remote_cwd: str | None = None
+    remote_allowed_write_subpaths: list[str] = field(default_factory=list)
+    remote_probe_cache: dict[str, Any] = field(default_factory=dict)
     read_records: dict[str, FileReadRecord] = field(default_factory=dict)
     inode_records: dict[tuple[int, int], FileReadRecord] = field(default_factory=dict)
     persistent_env: dict[str, str] = field(default_factory=dict)
+    checkpoints: list[EditCheckpoint] = field(default_factory=list)
+    checkpoint_seq: int = 0
     created_at: float = field(default_factory=time.time)
     last_accessed: float = field(default_factory=time.time)
 
     @property
+    def is_remote(self) -> bool:
+        return self.ssh_endpoint is not None and self.remote_workspace_root is not None
+
+    @property
+    def display_workspace(self) -> str:
+        if self.is_remote and self.ssh_endpoint is not None:
+            return self.ssh_endpoint.format_uri(self.remote_workspace_root)
+        return str(self.workspace_root)
+
+    @property
+    def display_cwd(self) -> str:
+        if self.is_remote and self.ssh_endpoint is not None:
+            return self.ssh_endpoint.format_uri(self.remote_cwd or self.remote_workspace_root)
+        return str(self.current_cwd)
+
+    @property
     def harness_dir(self) -> Path:
+        if self.is_remote and self.ssh_endpoint is not None:
+            safe_tag = re.sub(
+                r"[^A-Za-z0-9._-]+",
+                "_",
+                f"{self.session_id}_{self.ssh_endpoint.authority}",
+            )[:80]
+            return Path.home() / ".harness" / "remote-sessions" / safe_tag
         return self.workspace_root / ".harness"
 
     @property
@@ -131,9 +182,14 @@ def discover_project_context(
         is_wsl=is_wsl,
         wsl_mount_root=wsl_mount_root,
     )
+    ssh_hosts = discover_ssh_host_aliases(
+        is_wsl=is_wsl,
+        wsl_mount_root=wsl_mount_root,
+    )
 
     return {
         "detected_stack": detected_stack,
         "instruction_files": instruction_files,
         "installed_skills": installed_skills,
+        "ssh_hosts": ssh_hosts,
     }

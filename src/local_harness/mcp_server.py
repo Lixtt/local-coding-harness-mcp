@@ -1,4 +1,4 @@
-"""FastMCP 13-tool orthogonal server definition, operational playbook instructions, ASGI app, and CLI."""
+"""FastMCP 14-tool orthogonal IDE + Remote-SSH server definition, operational playbook, ASGI app, and CLI."""
 
 from __future__ import annotations
 
@@ -28,12 +28,12 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.6.2) — Operational Playbook:
-1. ORIENT & SESSION ENV: Call `harness_init` first (pass `workspace`, `mode`, persistent `cwd`, `env`, or `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
-2. NAVIGATE & INSPECT RICH FILES CHEAPLY: Jump directly to any class/function definition across the workspace with `code_outline(symbol='Name')`, or map files/directories with `code_outline(path=...)`. Use `grep_search(context_lines=2)` or `files_only=True`, and batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`. `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx` documents, renders `.ipynb` cells cleanly, inspects local images multimodally (`ImageContent`), and supports `stat_only=True`.
-3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (4-tier adaptive matching + native `.ipynb` cell editing) for single-file edits, and `apply_patch` (Codex V4A `*** Begin Patch`, standard Unified Git Diff `--- a/...` / `+++ b/...`, or structured `operations`) for multi-file atomic transactions.
-4. FILESYSTEM & GIT: Prefer `fs_manage` (`stat`, `mkdir`, `copy`, `move`, `delete`) over shell commands for file structure changes, and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
-5. TERMINAL & TASKS: Use `execute_bash` for builds/tests (long outputs preserve the bottom 80% error tail and spill full logs to `.harness/tmp/cmd_*.log`) and `manage_task` to interact with or prune background PTY processes.
+Local Coding Harness MCP (v0.7.0) — Local & Remote-SSH IDE Operational Playbook:
+1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
+2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`; `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx`, renders `.ipynb` cells, and inspects local or remote SSH images multimodally (`ImageContent`).
+3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
+4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
+5. LOCAL & SSH TERMINALS: Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'` for one-off remote SSH commands) and `manage_task` to supervise interactive or background PTY jobs.
 6. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local skill (e.g. `@skill:lark-doc`, `@skill:lark-im`, domain workflows), call `view_file('@skill:<name>')` (and `view_file('@skill:<name>/references/...')` as needed — read-only across all workspaces) and invoke its CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if a binary is tagged `@pwsh` on WSL2).
 """
 
@@ -202,7 +202,7 @@ def build_mcp_server(
         max_tree_entries: int = 120,
         session_id: str = "default",
     ) -> str:
-        """Inspect or switch workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Pass `env=['KEY=VAL']` to set or `['KEY=']` to unset session env vars; auto-discovers AGENTS.md/CLAUDE.md/GEMINI.md, tech stack, shells, git summary, and workspace tree."""
+        """Inspect or switch local/Remote-SSH (`ssh://host/path`) workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Pass `env=['KEY=VAL']` to set or `['KEY=']` to unset session env vars; auto-discovers AGENTS.md/CLAUDE.md/GEMINI.md, `@skill:<name>` catalog, `~/.ssh/config` host aliases, tech stack, git summary, and workspace tree."""
         return _run_safe(
             "harness_init",
             engine.harness_init,
@@ -291,9 +291,10 @@ def build_mcp_server(
         include_private: bool = True,
         include_glob: str | None = None,
         max_files: int = 40,
+        include_references: bool = False,
         session_id: str = "default",
     ) -> str:
-        """Extract AST/structural symbol outlines for a file/directory RepoMap, or pass `symbol` to jump directly to matching class/function definitions across the workspace."""
+        """Extract AST/structural symbol outlines for a file/directory RepoMap, or pass `symbol` (and optional `include_references=True`) to jump to definitions and call sites across the workspace."""
         return _run_safe(
             "code_outline",
             engine.code_outline,
@@ -303,6 +304,24 @@ def build_mcp_server(
             include_private=include_private,
             include_glob=include_glob,
             max_files=max_files,
+            include_references=include_references,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def code_diagnostics(
+        path: str = ".",
+        linter: Literal["auto", "syntax", "ruff", "pyright", "mypy", "tsc", "cargo", "go"] = "auto",
+        max_diagnostics: int = 60,
+        session_id: str = "default",
+    ) -> str:
+        """Run structured IDE code diagnostics and static analysis (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) across local or Remote-SSH workspaces."""
+        return _run_safe(
+            "code_diagnostics",
+            engine.code_diagnostics,
+            path=path,
+            linter=linter,
+            max_diagnostics=max_diagnostics,
             session_id=session_id,
         )
 
@@ -450,14 +469,16 @@ def build_mcp_server(
 
     @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
     def fs_manage(
-        action: Literal["stat", "mkdir", "copy", "move", "delete"],
-        path: str,
+        action: Literal[
+            "stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"
+        ],
+        path: str = ".",
         dst: str | None = None,
         recursive: bool = False,
         overwrite: bool = False,
         session_id: str = "default",
     ) -> str:
-        """Perform safe filesystem structure operations (`stat`, `mkdir`, `copy`, `move`, `delete`) enforcing write boundaries and symlink/junction target protection."""
+        """Perform safe filesystem structure operations (`stat`, `mkdir`, `copy`, `move`, `delete`), cross-host SSH transfers (`upload`, `download`), and IDE edit checkpoint rewinds (`checkpoints`, `undo`)."""
         return _run_safe(
             "fs_manage",
             engine.fs_manage,
@@ -481,9 +502,10 @@ def build_mcp_server(
         shell: Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"] = "auto",
         strip_ansi: bool = True,
         max_output_chars: int = 24000,
+        ssh_target: str | None = None,
         session_id: str = "default",
     ) -> str:
-        """Execute a command in POSIX PTY (Linux/WSL2/macOS) or ConPTY (Windows). Preserves bottom 80% error tail on long outputs, spills full logs to `.harness/tmp/cmd_*.log`, and backgrounds automatically after `wait_ms_before_async`."""
+        """Execute a command in local POSIX PTY/ConPTY or on a Remote-SSH host via `ssh_target` with tail-priority truncation and background task supervision. Preserves bottom 80% error tail on long outputs, spills full logs to `.harness/tmp/cmd_*.log`, and backgrounds automatically after `wait_ms_before_async`."""
         return _run_safe(
             "execute_bash",
             engine.execute_bash,
@@ -493,6 +515,7 @@ def build_mcp_server(
             shell=shell,
             strip_ansi=strip_ansi,
             max_output_chars=max_output_chars,
+            ssh_target=ssh_target,
             session_id=session_id,
         )
 

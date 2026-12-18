@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.6.2")
+        self.assertEqual(HARNESS_VERSION, "0.7.0")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.6.2")
+        self.assertEqual(info_a["version"], "0.7.0")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -337,9 +337,10 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         blocks = mcp_out.content if hasattr(mcp_out, "content") else mcp_out
         self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
 
-        # 4. Strictly 13 orthogonal core MCP tools with zero legacy alias bloat
+        # 4. Strictly 14 orthogonal core IDE MCP tools with zero legacy alias bloat
         listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
-        self.assertEqual(len(listed_names), 13)
+        self.assertEqual(len(listed_names), 14)
+        self.assertIn("code_diagnostics", listed_names)
         self.assertNotIn("switch_mode", listed_names)
         self.assertNotIn("delete_path", listed_names)
         self.assertNotIn("task_tracker", listed_names)
@@ -1175,6 +1176,228 @@ diff --git a/src/service.py b/src/service.py
         with mock.patch.dict(os.environ, {"HARNESS_AUTH_TOKEN": "inherited_stale_tok"}):
             loaded = tunnel_runner.load_env(env_override)
             self.assertEqual(loaded["HARNESS_AUTH_TOKEN"], "")
+
+    def test_19_v070_remote_ssh_ide_diagnostics_checkpoints_and_cross_host_sync(self) -> None:
+        from harness_server import (
+            SshEndpoint,
+            SshRemoteClient,
+            parse_ssh_workspace_uri,
+            run_agent_in_local_subprocess,
+            validate_ssh_target,
+        )
+
+        # 1. SSH URI & target injection security checks
+        ep_parsed = parse_ssh_workspace_uri("ssh://alice@gpu-cluster:2222/data/llm")
+        assert ep_parsed is not None
+        self.assertEqual(ep_parsed.target, "alice@gpu-cluster")
+        self.assertEqual(ep_parsed.port, 2222)
+        self.assertEqual(ep_parsed.remote_path, "/data/llm")
+        with self.assertRaises(HarnessError):
+            validate_ssh_target("-oProxyCommand=evil")
+        with self.assertRaises(HarnessError):
+            parse_ssh_workspace_uri("ssh://-oProxyCommand=evil/tmp")
+
+        # 2. Local IDE features: Go-to-Definition + Find-References, Instant Syntax Guard,
+        #    `code_diagnostics`, and Checkpoints + One-Click Undo (including file undelete!)
+        (self.ws_a / "src" / "caller.py").write_text(
+            "from service import WorkerPool\n\n"
+            "def boot() -> WorkerPool:\n"
+            "    pool = WorkerPool(size=8)\n"
+            "    return pool\n",
+            encoding="utf-8",
+        )
+        sym_refs = self.engine.code_outline(symbol="WorkerPool", include_references=True)
+        self.assertEqual(sym_refs["count"], 1)
+        self.assertGreaterEqual(sym_refs["reference_count"], 2)
+        ref_paths = {r["path"] for r in sym_refs["references"]}
+        self.assertIn("src/caller.py", ref_paths)
+        self.assertIn("Reference Call Sites", format_tool_result("code_outline", sym_refs))
+
+        # Introduce a syntax error -> instant syntax_diagnostics warning + `code_diagnostics` catches it,
+        # then `fs_manage(action='undo')` rewinds it back to clean code!
+        broken_write = self.engine.write_file(
+            "src/broken.py",
+            content="def bad_fn(x:\n    return x\n",
+            overwrite=True,
+        )
+        self.assertIn("checkpoint_id", broken_write)
+        self.assertEqual(len(broken_write["syntax_diagnostics"]), 1)
+        self.assertIn("SYNTAX WARNING", format_tool_result("write_file", broken_write))
+
+        diag_res = self.engine.code_diagnostics("src/broken.py", linter="syntax")
+        self.assertFalse(diag_res["clean"])
+        self.assertEqual(diag_res["error_count"], 1)
+        self.assertIn("[ERROR]", format_tool_result("code_diagnostics", diag_res))
+
+        # Undo creation of `src/broken.py`!
+        undo_create = self.engine.fs_manage("undo", path=".")
+        self.assertIn("src/broken.py", undo_create["removed_files"])
+        self.assertFalse((self.ws_a / "src" / "broken.py").exists())
+
+        # Delete `src/caller.py` and undelete via `fs_manage(action='undo')`!
+        del_res = self.engine.fs_manage("delete", path="src/caller.py")
+        self.assertFalse((self.ws_a / "src" / "caller.py").exists())
+        self.assertIn("checkpoint_id", del_res)
+        undo_del = self.engine.fs_manage("undo", path=".")
+        self.assertIn("src/caller.py", undo_del["restored_files"])
+        self.assertTrue((self.ws_a / "src" / "caller.py").is_file())
+
+        # 3. Full Remote-SSH Workspace IDE Loopback Test (`_REMOTE_PY_AGENT_SRC` in subprocess!)
+        remote_box_a = self.base / "mock_ssh_host_a" / "repo"
+        remote_box_b = self.base / "mock_ssh_host_b" / "artifacts"
+        (remote_box_a / "trainer").mkdir(parents=True)
+        remote_box_b.mkdir(parents=True)
+        (remote_box_a / "AGENTS.md").write_text("# Remote GPU Node Rules\n", encoding="utf-8")
+        (remote_box_a / "pyproject.toml").write_text('[project]\nname = "gpu-train"\n', encoding="utf-8")
+        (remote_box_a / "trainer" / "loop.py").write_text(
+            "class TrainerEngine:\n"
+            "    def step(self, lr: float = 1e-3) -> float:\n"
+            "        return lr * 0.9\n\n"
+            "def run_epoch() -> float:\n"
+            "    eng = TrainerEngine()\n"
+            "    return eng.step()\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "init", "-q"], cwd=str(remote_box_a), check=False)
+        subprocess.run(["git", "config", "user.email", "gpu@test"], cwd=str(remote_box_a), check=False)
+        subprocess.run(["git", "config", "user.name", "GPU"], cwd=str(remote_box_a), check=False)
+        subprocess.run(["git", "add", "."], cwd=str(remote_box_a), check=False)
+        subprocess.run(["git", "commit", "-q", "-m", "init remote"], cwd=str(remote_box_a), check=False)
+
+        def _local_exec_override(
+            ep: SshEndpoint, rcwd: str, cmd: str, env_m: dict[str, str], sh_choice: str
+        ) -> tuple[list[str], str]:
+            _ = sh_choice
+            py_code = (
+                "import os, subprocess, sys\n"
+                f"os.chdir({rcwd!r})\n"
+                f"os.environ.update({env_m!r})\n"
+                f"r = subprocess.run({cmd!r}, shell=True)\n"
+                "sys.exit(r.returncode)\n"
+            )
+            return [sys.executable, "-c", py_code], f"ssh:{ep.authority}"
+
+        loopback_ssh = SshRemoteClient(
+            rpc_runner=run_agent_in_local_subprocess,
+            exec_argv_override=_local_exec_override,
+        )
+        ide_eng = CodingHarnessEngine(
+            workspace_root=self.ws_a,
+            default_mode="code_writer",
+            ssh_client=loopback_ssh,
+        )
+
+        remote_uri = f"ssh://gpu-a100/{str(remote_box_a).lstrip('/')}"
+        r_init = ide_eng.harness_init(
+            workspace=remote_uri,
+            env=["CUDA_VISIBLE_DEVICES=0,1"],
+            session_id="gpu_sess",
+        )
+        self.assertTrue(r_init["is_remote"])
+        self.assertEqual(r_init["ssh_target"], "gpu-a100")
+        self.assertIn("python/pyproject", r_init["project_context"]["detected_stack"])
+        # Meanwhile `default` session remains 100% isolated on local `ws_a`!
+        self.assertFalse(ide_eng.harness_init(session_id="default")["is_remote"])
+
+        # Remote `code_outline` with `symbol` + `include_references=True`
+        r_sym = ide_eng.code_outline(
+            symbol="TrainerEngine", include_references=True, session_id="gpu_sess"
+        )
+        self.assertEqual(r_sym["count"], 1)
+        self.assertEqual(r_sym["reference_count"], 1)
+
+        # Remote read-before-edit lock -> `view_file` -> 4-tier `edit_file` -> `git_inspect` -> `undo`!
+        with self.assertRaises(HarnessError):
+            ide_eng.edit_file(
+                "trainer/loop.py",
+                old_text="return lr * 0.9",
+                new_text="return lr * 0.5",
+                session_id="gpu_sess",
+            )
+        r_view = ide_eng.view_file("trainer/loop.py:1-5", session_id="gpu_sess")
+        self.assertIn("TrainerEngine", r_view["content"])
+        r_edit = ide_eng.edit_file(
+            "trainer/loop.py",
+            old_text="return lr * 0.9",
+            new_text="return lr * 0.5",
+            session_id="gpu_sess",
+        )
+        self.assertEqual(r_edit["replacements"], 1)
+        r_diff = ide_eng.git_inspect("diff", session_id="gpu_sess")
+        self.assertIn("lr * 0.5", r_diff["output"])
+
+        # Remote atomic multi-file V4A `apply_patch` + `code_diagnostics` + `execute_bash`
+        r_patch = ide_eng.apply_patch(
+            patch_text=(
+                "*** Begin Patch\n"
+                "*** Add File: trainer/metrics.py\n"
+                "+def accuracy() -> float:\n"
+                "+    return 0.99\n"
+                "*** Update File: trainer/loop.py\n"
+                "@@\n"
+                "-        return lr * 0.5\n"
+                "+        return lr * 0.25\n"
+                "*** End Patch\n"
+            ),
+            session_id="gpu_sess",
+        )
+        self.assertEqual(r_patch["created"], ["trainer/metrics.py"])
+        self.assertTrue(ide_eng.code_diagnostics(session_id="gpu_sess")["clean"])
+
+        r_exec = ide_eng.execute_bash(
+            f'"{sys.executable}" -c "import os; print(\'GPU_ENV:\' + os.environ[\'CUDA_VISIBLE_DEVICES\'])"',
+            session_id="gpu_sess",
+        )
+        self.assertIn("GPU_ENV:0,1", r_exec["output"])
+
+        # Rewind the multi-file remote `apply_patch` via `fs_manage(action='undo')`!
+        r_undo = ide_eng.fs_manage("undo", path=".", session_id="gpu_sess")
+        self.assertIn("trainer/metrics.py", r_undo["removed_files"])
+        self.assertFalse((remote_box_a / "trainer" / "metrics.py").exists())
+        self.assertIn("lr * 0.5", (remote_box_a / "trainer" / "loop.py").read_text(encoding="utf-8"))
+
+        # 4. Cross-host transfers: Local -> Remote (`upload`), Remote-A -> Remote-B (`copy` relay), Remote -> Local (`download`)
+        up_res = ide_eng.fs_manage(
+            "upload",
+            path="src/caller.py",
+            dst=f"ssh://gpu-a100/{str(remote_box_a / 'uploaded_caller.py').lstrip('/')}",
+            overwrite=True,
+        )
+        self.assertEqual(up_res["files_transferred"], 1)
+        self.assertTrue((remote_box_a / "uploaded_caller.py").is_file())
+
+        relay_res = ide_eng.fs_manage(
+            "copy",
+            path=f"ssh://gpu-a100/{str(remote_box_a / 'uploaded_caller.py').lstrip('/')}",
+            dst=f"ssh://gpu-b200/{str(remote_box_b / 'relayed_caller.py').lstrip('/')}",
+            overwrite=True,
+        )
+        self.assertEqual(relay_res["action"], "relay")
+        self.assertTrue((remote_box_b / "relayed_caller.py").is_file())
+
+        dl_res = ide_eng.fs_manage(
+            "download",
+            path=f"ssh://gpu-b200/{str(remote_box_b / 'relayed_caller.py').lstrip('/')}",
+            dst="src/downloaded_back.py",
+            overwrite=True,
+        )
+        self.assertEqual(dl_res["files_transferred"], 1)
+        self.assertTrue((self.ws_a / "src" / "downloaded_back.py").is_file())
+
+        # Recursive directory transfer (Remote-A `trainer/` -> Local `src/pulled_trainer/`) & checkpoints listing
+        dir_dl = ide_eng.fs_manage(
+            "download",
+            path=f"ssh://gpu-a100/{str(remote_box_a / 'trainer').lstrip('/')}",
+            dst="src/pulled_trainer",
+            recursive=True,
+            overwrite=True,
+        )
+        self.assertGreaterEqual(dir_dl["files_transferred"], 1)
+        self.assertTrue((self.ws_a / "src" / "pulled_trainer" / "loop.py").is_file())
+
+        cp_list = ide_eng.fs_manage("checkpoints", path=".", session_id="gpu_sess")
+        self.assertGreaterEqual(cp_list["count"], 1)
+        self.assertIn("[CHECKPOINTS:", format_tool_result("fs_manage", cp_list))
 
 
 if __name__ == "__main__":

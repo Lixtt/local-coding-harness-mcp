@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view
+from .diagnostics import check_buffer_syntax
 from .encoding import decode_text_bytes, encode_text_bytes
 from .exceptions import IS_WINDOWS, HarnessError
 from .notebook import (
@@ -26,6 +27,7 @@ from .notebook import (
 from .outline import EXT_LANGUAGE_MAP, extract_file_outline, flatten_matching_symbols
 from .patcher import PatchOperation, apply_adaptive_hunk, parse_structured_operations, parse_v4a_patch
 from .platform_utils import is_path_within
+from .session import CheckpointFileEntry
 
 _INLINE_SLICE_SPEC_RE = re.compile(
     r"^(.+?)(?::(\d+)(?:-(\d+))?|#L?(\d+)(?:-L?(\d+))?)$"
@@ -64,6 +66,24 @@ class FileOperationsMixin:
         stat_only: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        if sess.is_remote and not path.strip().startswith("@skill:"):
+            cand_spill = Path(path.strip()).expanduser()
+            if cand_spill.is_absolute() and cand_spill.is_file():
+                try:
+                    if is_path_within(cand_spill.resolve(), sess.spill_dir.resolve(), windows_semantics=self.is_windows):
+                        raw_sp = cand_spill.read_bytes()
+                        return self._render_raw_file_projection(
+                            rel=str(cand_spill),
+                            raw=raw_sp,
+                            sha256_full=self._sha256_bytes(raw_sp),
+                            start_line=start_line,
+                            end_line=end_line,
+                            max_lines=max_lines,
+                        )
+                except OSError:
+                    pass
+            return self._remote_view_file(sess, path, start_line, end_line, max_lines, stat_only)
         if stat_only:
             return self.stat_path(path, session_id=session_id)
         inline_base, inline_s, inline_e = _split_inline_line_slice(path)
@@ -269,6 +289,9 @@ class FileOperationsMixin:
             raise HarnessError(
                 f"`paths` batch too large ({len(paths)} > 64). Split into smaller batches."
             )
+        sess = self._get_session(session_id)
+        if sess.is_remote and not any(str(p).strip().startswith("@skill:") for p in paths):
+            return self._remote_read_files(sess, paths, max_lines_per_file, start_line)
         cap_lines = max(1, min(int(max_lines_per_file), 800))
         s_base = max(1, int(start_line or 1))
 
@@ -282,6 +305,15 @@ class FileOperationsMixin:
                 results.append({"path": str(raw_p), "ok": False, "error": "Empty path."})
                 continue
             raw_str = str(raw_p).strip()
+            if sess.is_remote and not raw_str.startswith("@skill:"):
+                sub_r = self._remote_read_files(sess, [raw_str], cap_lines, s_base)
+                item_r = sub_r["files"][0]
+                if item_r.get("ok"):
+                    succeeded += 1
+                else:
+                    failed += 1
+                results.append(item_r)
+                continue
             inline_base, inline_s, inline_e = _split_inline_line_slice(raw_str)
             per_start: int | None = None
             per_end: int | None = None
@@ -474,8 +506,21 @@ class FileOperationsMixin:
         include_private: bool = True,
         include_glob: str | None = None,
         max_files: int = 40,
+        include_references: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        if sess.is_remote and not path.strip().startswith("@skill:"):
+            return self._remote_code_outline(
+                sess,
+                path,
+                symbol,
+                max_depth,
+                include_private,
+                include_glob,
+                max_files,
+                include_references=include_references,
+            )
         target = self.resolve_path(path, for_write=False, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
         if not target.exists():
@@ -539,12 +584,7 @@ class FileOperationsMixin:
             all_hits.sort(key=lambda h: (h["score"], h["path"], h["line"]))
             truncated_hits = len(all_hits) > max_files
             chosen_hits = [{k: v for k, v in h.items() if k != "score"} for h in all_hits[:max_files]]
-            self._audit(
-                "code_outline",
-                {"path": rel, "mode": "symbol_search", "symbol": sym_query, "matches": len(chosen_hits)},
-                session_id=session_id,
-            )
-            return {
+            sym_out: dict[str, Any] = {
                 "mode": "symbol_search",
                 "path": rel,
                 "symbol_query": sym_query,
@@ -553,6 +593,32 @@ class FileOperationsMixin:
                 "truncated": truncated_hits,
                 "matches": chosen_hits,
             }
+            if include_references:
+                leaf_ident = sym_query.split(".")[-1].strip()
+                if re.match(r"^[A-Za-z_]\w*$", leaf_ident):
+                    def_locs = {(m["path"], int(m["line"])) for m in chosen_hits}
+                    grep_refs = self.grep_search(
+                        query=rf"\b{re.escape(leaf_ident)}\b",
+                        path=path,
+                        is_regex=True,
+                        case_sensitive=True,
+                        include_glob=include_glob,
+                        max_results=50,
+                        session_id=session_id,
+                    )
+                    refs = [
+                        {"path": m["path"], "line": m["line"], "text": m["text"]}
+                        for m in (grep_refs.get("matches") or [])
+                        if (m["path"], int(m["line"])) not in def_locs
+                    ][:40]
+                    sym_out["reference_count"] = len(refs)
+                    sym_out["references"] = refs
+            self._audit(
+                "code_outline",
+                {"path": rel, "mode": "symbol_search", "symbol": sym_query, "matches": len(chosen_hits)},
+                session_id=session_id,
+            )
+            return sym_out
 
         if target.is_file():
             out = extract_file_outline(
@@ -630,6 +696,9 @@ class FileOperationsMixin:
     ) -> dict[str, Any]:
         if overwrite and append:
             raise HarnessError("Cannot set both overwrite=True and append=True.")
+        sess = self._get_session(session_id)
+        if sess.is_remote:
+            return self._remote_write_file(sess, path, content, overwrite, append, line_ending)
         target = self.resolve_path(path, for_write=True, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
 
@@ -642,11 +711,14 @@ class FileOperationsMixin:
         )
 
         final_text_for_count = content
+        existed_before = target.exists()
+        prev_raw_for_cp: bytes | None = None
         if target.exists():
             if target.is_dir():
                 raise HarnessError(f"Target is a directory: {rel}")
             if append:
                 existing_raw = target.read_bytes()
+                prev_raw_for_cp = existing_raw
                 dec = decode_text_bytes(existing_raw)
                 if dec is not None:
                     encoding = dec.encoding
@@ -665,6 +737,7 @@ class FileOperationsMixin:
                     new_bytes = existing_raw + content.encode("utf-8")
             elif overwrite:
                 existing_raw = self._verify_safe_to_modify(target, session_id=session_id)
+                prev_raw_for_cp = existing_raw
                 dec = decode_text_bytes(existing_raw)
                 if dec is not None and len(existing_raw) > 0:
                     encoding = dec.encoding
@@ -693,6 +766,19 @@ class FileOperationsMixin:
         self._atomic_write_bytes(target, new_bytes)
         rec = self._record_read(target, new_bytes, session_id=session_id)
         line_count = len(final_text_for_count.replace("\r\n", "\n").splitlines())
+        cp_id = self._record_session_checkpoint(
+            sess,
+            f"write_file ({rel})",
+            [
+                CheckpointFileEntry(
+                    rel_path=rel,
+                    target_path=str(target),
+                    existed_before=existed_before,
+                    bytes_before=prev_raw_for_cp,
+                )
+            ],
+        )
+        syn_diags = check_buffer_syntax(rel, new_bytes)
 
         self._audit(
             "write_file",
@@ -704,13 +790,18 @@ class FileOperationsMixin:
             },
             session_id=session_id,
         )
-        return {
+        out_write: dict[str, Any] = {
             "path": rel,
             "bytes_written": len(new_bytes),
             "total_lines": line_count,
             "line_ending": "CRLF" if uses_crlf else "LF",
             "sha256": rec.sha256[:16],
         }
+        if cp_id:
+            out_write["checkpoint_id"] = cp_id
+        if syn_diags:
+            out_write["syntax_diagnostics"] = syn_diags
+        return out_write
 
     def edit_file(
         self,
@@ -723,6 +814,11 @@ class FileOperationsMixin:
         dry_run: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        if sess.is_remote:
+            return self._remote_edit_file(
+                sess, path, old_text, new_text, replace_all, edits, cell_index, dry_run
+            )
         target = self.resolve_path(path, for_write=True, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
         original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
@@ -762,10 +858,24 @@ class FileOperationsMixin:
                     rel_path=rel,
                 )
                 new_sha = self._sha256_bytes(new_nb_bytes)[:16]
+                nb_cp_id: str | None = None
                 if not dry_run:
                     self._atomic_write_bytes(target, new_nb_bytes)
                     rec = self._record_read(target, new_nb_bytes, session_id=session_id)
                     new_sha = rec.sha256[:16]
+                    nb_cp_id = self._record_session_checkpoint(
+                        sess,
+                        f"edit_file ({rel})",
+                        [
+                            CheckpointFileEntry(
+                                rel_path=rel,
+                                target_path=str(target),
+                                existed_before=True,
+                                bytes_before=original_bytes,
+                            )
+                        ],
+                    )
+                nb_syn = check_buffer_syntax(rel, new_nb_bytes)
                 self._audit(
                     "edit_file",
                     {
@@ -778,7 +888,7 @@ class FileOperationsMixin:
                     },
                     session_id=session_id,
                 )
-                return {
+                nb_res: dict[str, Any] = {
                     "path": rel,
                     "is_notebook": True,
                     "dry_run": dry_run,
@@ -790,6 +900,11 @@ class FileOperationsMixin:
                     "sha256": new_sha,
                     "diff": nb_diff,
                 }
+                if nb_cp_id:
+                    nb_res["checkpoint_id"] = nb_cp_id
+                if nb_syn:
+                    nb_res["syntax_diagnostics"] = nb_syn
+                return nb_res
 
         decoded = decode_text_bytes(original_bytes)
         if decoded is None:
@@ -837,10 +952,24 @@ class FileOperationsMixin:
             uses_crlf=decoded.uses_crlf,
         )
         new_sha = self._sha256_bytes(new_bytes)[:16]
+        cp_id: str | None = None
         if not dry_run:
             self._atomic_write_bytes(target, new_bytes)
             rec = self._record_read(target, new_bytes, session_id=session_id)
             new_sha = rec.sha256[:16]
+            cp_id = self._record_session_checkpoint(
+                sess,
+                f"edit_file ({rel})",
+                [
+                    CheckpointFileEntry(
+                        rel_path=rel,
+                        target_path=str(target),
+                        existed_before=True,
+                        bytes_before=original_bytes,
+                    )
+                ],
+            )
+        syn_diags = check_buffer_syntax(rel, new_bytes)
 
         diff_lines = list(
             difflib.unified_diff(
@@ -867,7 +996,7 @@ class FileOperationsMixin:
             },
             session_id=session_id,
         )
-        return {
+        out_edit: dict[str, Any] = {
             "path": rel,
             "dry_run": dry_run,
             "hunks_applied": len(hunk_list),
@@ -878,6 +1007,11 @@ class FileOperationsMixin:
             "sha256": new_sha,
             "diff": diff_preview,
         }
+        if cp_id:
+            out_edit["checkpoint_id"] = cp_id
+        if syn_diags:
+            out_edit["syntax_diagnostics"] = syn_diags
+        return out_edit
 
     def apply_patch(
         self,
@@ -901,6 +1035,8 @@ class FileOperationsMixin:
             raise HarnessError("Provide `patch_text` ('*** Begin Patch ... *** End Patch') or `operations`.")
 
         sess = self._get_session(session_id)
+        if sess.is_remote:
+            return self._remote_apply_patch(sess, patch_text, operations, dry_run)
         with self._state_lock:
             ws_root = sess.workspace_root
 
@@ -1132,8 +1268,15 @@ class FileOperationsMixin:
         if len(all_diffs) > 240:
             diff_preview += f"\n... ({len(all_diffs) - 240} more diff lines)"
 
+        patch_syn_diags: list[dict[str, Any]] = []
+        for k_chk, final_b_chk in vfs_bytes.items():
+            if final_b_chk is not None and k_chk in vfs_paths:
+                patch_syn_diags.extend(
+                    check_buffer_syntax(self._rel(vfs_paths[k_chk], session_id=sess.session_id), final_b_chk)
+                )
+
         if dry_run:
-            return {
+            dry_out: dict[str, Any] = {
                 "dry_run": True,
                 "operations_count": len(parsed_ops),
                 "created": created_list,
@@ -1143,6 +1286,9 @@ class FileOperationsMixin:
                 "results": op_summaries,
                 "diff": diff_preview,
             }
+            if patch_syn_diags:
+                dry_out["syntax_diagnostics"] = patch_syn_diags
+            return dry_out
 
         # --- Phase 2: Commit with Automatic Snapshot Rollback on Unexpected I/O Error ---
         newly_written_paths: list[Path] = []
@@ -1209,6 +1355,19 @@ class FileOperationsMixin:
                 except OSError:
                     pass
 
+        cp_entries = [
+            CheckpointFileEntry(
+                rel_path=self._rel(snap_p, session_id=sess.session_id),
+                target_path=str(snap_p),
+                existed_before=(snap_b is not None),
+                bytes_before=snap_b,
+            )
+            for _, (snap_p, snap_b) in original_disk_snapshots.items()
+        ]
+        cp_id = self._record_session_checkpoint(
+            sess, f"apply_patch ({len(parsed_ops)} ops)", cp_entries
+        )
+
         self._audit(
             "apply_patch",
             {
@@ -1220,7 +1379,7 @@ class FileOperationsMixin:
             },
             session_id=sess.session_id,
         )
-        return {
+        out_patch: dict[str, Any] = {
             "dry_run": False,
             "operations_count": len(parsed_ops),
             "created": created_list,
@@ -1230,6 +1389,11 @@ class FileOperationsMixin:
             "results": op_summaries,
             "diff": diff_preview,
         }
+        if cp_id:
+            out_patch["checkpoint_id"] = cp_id
+        if patch_syn_diags:
+            out_patch["syntax_diagnostics"] = patch_syn_diags
+        return out_patch
 
     # ------------------------------------------------------------------
     # 3. Safe Symlink-Aware Filesystem Structure Operations (`fs_manage`)
@@ -1273,13 +1437,62 @@ class FileOperationsMixin:
 
     def fs_manage(
         self,
-        action: Literal["stat", "mkdir", "copy", "move", "delete"],
-        path: str,
+        action: Literal[
+            "stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"
+        ],
+        path: str = ".",
         dst: str | None = None,
         recursive: bool = False,
         overwrite: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        if action == "checkpoints":
+            return self.list_checkpoints(session_id=session_id)
+        if action == "undo":
+            return self.undo_checkpoint(target_checkpoint_id=path, session_id=session_id)
+        if action == "upload":
+            if not dst or not dst.strip():
+                raise HarnessError("`dst` (remote `ssh://<host>/<path>` or remote subpath) is required when action='upload'.")
+            return self._transfer_host_files(
+                direction="upload",
+                src=path,
+                dst=dst,
+                recursive=recursive,
+                overwrite=overwrite,
+                session_id=session_id,
+            )
+        if action == "download":
+            if not dst or not dst.strip():
+                raise HarnessError("`dst` (local destination path) is required when action='download'.")
+            return self._transfer_host_files(
+                direction="download",
+                src=path,
+                dst=dst,
+                recursive=recursive,
+                overwrite=overwrite,
+                session_id=session_id,
+            )
+        if action == "copy" and dst and (
+            path.strip().lower().startswith("ssh://") or dst.strip().lower().startswith("ssh://")
+        ):
+            src_is_ssh = path.strip().lower().startswith("ssh://")
+            dst_is_ssh = dst.strip().lower().startswith("ssh://")
+            dir_mode: Literal["upload", "download", "relay"] = (
+                "relay" if (src_is_ssh and dst_is_ssh) else ("upload" if dst_is_ssh else "download")
+            )
+            return self._transfer_host_files(
+                direction=dir_mode,
+                src=path,
+                dst=dst,
+                recursive=recursive,
+                overwrite=overwrite,
+                session_id=session_id,
+            )
+
+        sess = self._get_session(session_id)
+        if sess.is_remote and not path.strip().startswith("@skill:"):
+            return self._remote_fs_manage(sess, action, path, dst, recursive, overwrite)
+
         if action == "stat":
             return self.stat_path(path, session_id=session_id)
         if action == "mkdir":
@@ -1301,7 +1514,7 @@ class FileOperationsMixin:
         if action == "delete":
             return self.delete_path(path=path, recursive=recursive, session_id=session_id)
         raise HarnessError(
-            f"Unsupported fs_manage action '{action}'. Expected 'stat', 'mkdir', 'copy', 'move', or 'delete'."
+            f"Unsupported fs_manage action '{action}'. Expected 'stat', 'mkdir', 'copy', 'move', 'delete', 'upload', 'download', 'checkpoints', or 'undo'."
         )
 
     def stat_path(self, path: str, session_id: str = "default") -> dict[str, Any]:
@@ -1457,6 +1670,7 @@ class FileOperationsMixin:
 
         rel = self._rel(target, session_id=session_id)
         is_link = self._is_link_or_junction(target)
+        cp_id: str | None = None
 
         if is_link:
             st = os.lstat(target)
@@ -1494,6 +1708,12 @@ class FileOperationsMixin:
             kind = "directory"
             self._forget_read_records_under(target, recursive=True, session_id=session_id)
         else:
+            del_snap: bytes | None = None
+            try:
+                if target.stat().st_size <= 2 * 1024 * 1024:
+                    del_snap = target.read_bytes()
+            except OSError:
+                pass
             try:
                 target.unlink()
             except PermissionError:
@@ -1504,6 +1724,19 @@ class FileOperationsMixin:
                     raise
             kind = "file"
             self._forget_read_records_under(target, recursive=False, session_id=session_id)
+            if del_snap is not None:
+                cp_id = self._record_session_checkpoint(
+                    sess,
+                    f"delete ({rel})",
+                    [
+                        CheckpointFileEntry(
+                            rel_path=rel,
+                            target_path=str(target),
+                            existed_before=True,
+                            bytes_before=del_snap,
+                        )
+                    ],
+                )
 
         with self._state_lock:
             if not sess.current_cwd.exists():
@@ -1514,13 +1747,16 @@ class FileOperationsMixin:
             {"path": rel, "kind": kind, "recursive": recursive},
             session_id=session_id,
         )
-        return {
+        out_del: dict[str, Any] = {
             "action": "delete",
             "path": rel,
             "deleted": True,
             "kind": kind,
             "recursive": recursive,
         }
+        if cp_id:
+            out_del["checkpoint_id"] = cp_id
+        return out_del
 
     def move_path(
         self,

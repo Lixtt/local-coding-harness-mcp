@@ -9,7 +9,7 @@
 # ]
 # ///
 """
-Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.6.2)
+Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.7.0)
 =================================================================================
 Modular implementation resides in `src/local_harness/`. This entrypoint preserves
 100% CLI, service-runner (`src/harness_server.py`), and `from harness_server import ...`
@@ -42,10 +42,13 @@ from local_harness import (  # noqa: E402, F401
     MAX_AUDIT_LOG_BYTES,
     MAX_SPILL_LOG_FILES,
     MCP_SERVER_INSTRUCTIONS,
+    SUPPORTED_LINTERS,
     AnnotationProfile,
     BackgroundTask,
+    CheckpointFileEntry,
     CodingHarnessEngine,
     DecodedTextFile,
+    EditCheckpoint,
     FileReadRecord,
     HarnessError,
     HarnessMode,
@@ -54,19 +57,24 @@ from local_harness import (  # noqa: E402, F401
     PatchOperation,
     SecretRedactingLogFilter,
     ShellName,
+    SshEndpoint,
+    SshRemoteClient,
     V4AHunk,
     WinPtyProcess,
     WorkspaceSession,
     apply_adaptive_hunk,
     build_mcp_server,
     build_shell_invocation,
+    check_buffer_syntax,
     copy_uvicorn_log_config_with_redaction,
     create_http_asgi_app,
     decode_text_bytes,
     detect_available_shells,
     detect_case_insensitive_fs,
     detect_wsl2,
+    discover_installed_skills,
     discover_project_context,
+    discover_ssh_host_aliases,
     encode_text_bytes,
     enrich_service_path,
     extract_file_outline,
@@ -79,13 +87,18 @@ from local_harness import (  # noqa: E402, F401
     is_path_within,
     main,
     parse_args,
+    parse_ssh_workspace_uri,
     parse_structured_operations,
     parse_v4a_patch,
     parse_windows_wsl_unc_path,
     render_document_view,
+    resolve_skill_virtual_path,
+    run_agent_in_local_subprocess,
+    run_local_diagnostics,
     strip_ansi_sequences,
     strip_windows_unc_prefix,
     translate_cross_platform_path,
+    validate_ssh_target,
 )
 
 if __name__ == "__main__":

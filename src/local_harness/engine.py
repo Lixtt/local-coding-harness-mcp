@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .engine_files import FileOperationsMixin
+from .engine_remote import RemoteIdeAndCheckpointMixin
 from .engine_search_git import SearchAndGitMixin
 from .engine_terminal import TerminalAndTaskMixin
 from .exceptions import (
@@ -45,15 +46,21 @@ from .platform_utils import (
     translate_cross_platform_path,
 )
 from .session import FileReadRecord, WorkspaceSession, discover_project_context
-from .skills import get_user_skill_roots, resolve_skill_virtual_path
+from .skills import discover_installed_skills, get_user_skill_roots, resolve_skill_virtual_path
+from .ssh_remote import SshRemoteClient, discover_ssh_host_aliases, parse_ssh_workspace_uri
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask
 
 
-class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTaskMixin):
+class CodingHarnessEngine(
+    FileOperationsMixin,
+    SearchAndGitMixin,
+    TerminalAndTaskMixin,
+    RemoteIdeAndCheckpointMixin,
+):
     """
-    Stateful coding agent harness supporting Native Windows, WSL2, Linux, and macOS,
-    with per-session workspace isolation, 3-tier adaptive editing, atomic multi-file V4A patching,
-    AST/multi-language code outlines, context-rich ripgrep search, and tail-priority PTY execution.
+    Stateful Local + Remote-SSH (`ssh://`) coding agent IDE harness across Windows, WSL2, Linux,
+    and macOS, with per-session isolation, 4-tier adaptive editing, dual-grammar atomic patching,
+    IDE diagnostics, Undo Checkpoints, `@skill:<name>` progressive discovery, and PTY terminals.
     """
 
     def __init__(
@@ -69,9 +76,11 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
         max_retained_completed_tasks: int = 32,
         completed_task_ttl_sec: float = 1800.0,
         max_sessions: int = 32,
+        ssh_client: SshRemoteClient | None = None,
     ) -> None:
         enrich_service_path()
         self._state_lock = threading.RLock()
+        self.ssh_client = ssh_client or SshRemoteClient()
         self.is_windows = IS_WINDOWS
         self.is_macos = IS_MACOS
         self.is_wsl, self.wsl_distro = detect_wsl2()
@@ -88,17 +97,21 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
         self.completed_task_ttl_sec = max(0.0, float(completed_task_ttl_sec))
         self.max_sessions = max(2, int(max_sessions))
 
-        raw_ws_str = translate_cross_platform_path(
-            str(workspace_root),
-            target_is_windows=self.is_windows,
-            is_wsl=self.is_wsl,
-            wsl_mount_root=self.wsl_mount_root,
-        )
-        resolved_ws = Path(raw_ws_str).expanduser().resolve()
-        if self.is_windows:
-            resolved_ws = Path(strip_windows_unc_prefix(str(resolved_ws)))
-        if not resolved_ws.exists():
-            raise ValueError(f"Workspace root does not exist: {resolved_ws}")
+        initial_ssh_ep = parse_ssh_workspace_uri(str(workspace_root))
+        if initial_ssh_ep is not None:
+            resolved_ws = Path.cwd().resolve()
+        else:
+            raw_ws_str = translate_cross_platform_path(
+                str(workspace_root),
+                target_is_windows=self.is_windows,
+                is_wsl=self.is_wsl,
+                wsl_mount_root=self.wsl_mount_root,
+            )
+            resolved_ws = Path(raw_ws_str).expanduser().resolve()
+            if self.is_windows:
+                resolved_ws = Path(strip_windows_unc_prefix(str(resolved_ws)))
+            if not resolved_ws.exists():
+                raise ValueError(f"Workspace root does not exist: {resolved_ws}")
 
         self._initial_workspace_root = resolved_ws
         self._default_mode_initial: HarnessMode = default_mode
@@ -138,6 +151,8 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
 
         self._tasks: dict[str, BackgroundTask] = {}
         self._tasks_lock = threading.Lock()
+        if initial_ssh_ep is not None:
+            self.switch_workspace(str(workspace_root), mode=default_mode, session_id="default")
 
     # ------------------------------------------------------------------
     # Default-Session Compatibility Properties & Multi-Session Registry
@@ -159,13 +174,17 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     if evict_candidates:
                         oldest_key = min(evict_candidates, key=lambda item: item[1])[0]
                         self._sessions.pop(oldest_key, None)
-                base_ws = self._sessions["default"].workspace_root
+                def_s = self._sessions["default"]
+                base_ws = def_s.workspace_root
                 sess = WorkspaceSession(
                     session_id=sid,
                     workspace_root=base_ws,
                     current_cwd=base_ws,
                     mode=self._default_mode_initial,
                     case_insensitive_fs=detect_case_insensitive_fs(base_ws),
+                    ssh_endpoint=def_s.ssh_endpoint,
+                    remote_workspace_root=def_s.remote_workspace_root,
+                    remote_cwd=def_s.remote_cwd,
                 )
                 self._sessions[sid] = sess
             sess.touch()
@@ -648,7 +667,22 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
 
             if cwd is not None:
                 cleaned_cwd = cwd.strip()
-                if not cleaned_cwd or cleaned_cwd == ".":
+                if sess.is_remote and sess.ssh_endpoint is not None and sess.remote_workspace_root is not None:
+                    if not cleaned_cwd or cleaned_cwd == ".":
+                        sess.remote_cwd = sess.remote_workspace_root
+                    else:
+                        rcwd_res = self.ssh_client.rpc(
+                            sess.ssh_endpoint,
+                            {
+                                "op": "resolve_cwd",
+                                "workspace_root": sess.remote_workspace_root,
+                                "cwd": sess.remote_workspace_root,
+                                "target_cwd": cleaned_cwd,
+                                "allow_outside": self.allow_outside_workspace,
+                            },
+                        )
+                        sess.remote_cwd = rcwd_res["cwd"]
+                elif not cleaned_cwd or cleaned_cwd == ".":
                     sess.current_cwd = sess.workspace_root
                 else:
                     translated_cwd = translate_cross_platform_path(
@@ -715,9 +749,77 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             ws_root = sess.workspace_root
             cur_cwd = sess.current_cwd
             cur_mode = sess.mode
-            allowed_subs = [format_posix_relpath(p, ws_root) for p in sess.allowed_write_subpaths]
+            is_remote_sess = sess.is_remote
+            r_ep = sess.ssh_endpoint
+            r_ws = sess.remote_workspace_root
+            r_cwd = sess.remote_cwd
+            allowed_subs = (
+                list(sess.remote_allowed_write_subpaths)
+                if is_remote_sess
+                else [format_posix_relpath(p, ws_root) for p in sess.allowed_write_subpaths]
+            )
             masked_env = self._mask_persistent_env(dict(sess.persistent_env))
             active_sessions = list(self._sessions.keys())
+            cp_count = len(sess.checkpoints)
+
+        with self._tasks_lock:
+            running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
+
+        if is_remote_sess and r_ep is not None and r_ws is not None:
+            probe = self.ssh_client.rpc(
+                r_ep,
+                {
+                    "op": "probe_workspace",
+                    "remote_path": r_ws,
+                    "max_tree_entries": max_tree_entries,
+                },
+            )
+            with self._state_lock:
+                sess.remote_probe_cache = probe
+            local_skills = discover_installed_skills(
+                ws_root, is_wsl=self.is_wsl, wsl_mount_root=self.wsl_mount_root
+            )
+            ssh_hosts = discover_ssh_host_aliases(
+                is_wsl=self.is_wsl, wsl_mount_root=self.wsl_mount_root
+            )
+            result = {
+                "version": HARNESS_VERSION,
+                "node_name": self.node_name,
+                "hostname": probe.get("hostname") or r_ep.target,
+                "is_remote": True,
+                "ssh_target": r_ep.authority,
+                "session_id": sess.session_id,
+                "active_sessions": active_sessions,
+                "active_background_tasks": running_bg,
+                "checkpoints_count": cp_count,
+                "workspace_root": r_ep.format_uri(r_ws),
+                "current_cwd": r_ep.format_uri(r_cwd or r_ws),
+                "persistent_env": masked_env,
+                "runtime_environment": f"remote-ssh ({r_ep.authority})",
+                "platform": probe.get("platform") or "Linux (remote-ssh)",
+                "mode": cur_mode,
+                "allowed_write_subpaths": allowed_subs,
+                "default_shell": probe.get("default_shell") or "/bin/bash",
+                "available_shells": probe.get("available_shells") or ["bash", "sh"],
+                "terminal_backend": "openssh-mux",
+                "wsl_path_interop": False,
+                "ripgrep_available": bool(probe.get("ripgrep_available", False)),
+                "git": probe.get("git") or {"is_repo": False},
+                "project_context": {
+                    "detected_stack": probe.get("detected_stack") or [],
+                    "instruction_files": probe.get("instruction_files") or [],
+                    "installed_skills": local_skills,
+                    "ssh_hosts": ssh_hosts,
+                },
+                "workspace_tree_preview": probe.get("workspace_tree_preview") or [],
+                "workspace_tree_truncated": bool(probe.get("workspace_tree_truncated", False)),
+            }
+            self._audit(
+                "harness_init",
+                {"mode": cur_mode, "remote": r_ep.authority, "remote_ws": r_ws},
+                session_id=sess.session_id,
+            )
+            return result
 
         from collections import deque
 
@@ -775,9 +877,6 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             wsl_mount_root=self.wsl_mount_root,
         )
 
-        with self._tasks_lock:
-            running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
-
         if self.is_windows:
             runtime_env = "windows-native"
             pty_backend = "winpty-conpty" if (HAS_WINPTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
@@ -795,9 +894,11 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             "version": HARNESS_VERSION,
             "node_name": self.node_name,
             "hostname": self.hostname,
+            "is_remote": False,
             "session_id": sess.session_id,
             "active_sessions": active_sessions,
             "active_background_tasks": running_bg,
+            "checkpoints_count": cp_count,
             "workspace_root": str(ws_root),
             "current_cwd": str(cur_cwd),
             "persistent_env": masked_env,
@@ -830,15 +931,21 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             )
         sess = self._get_session(session_id)
         with self._state_lock:
-            resolved_subs: list[Path] = []
-            if allowed_write_subpaths:
-                for sub in allowed_write_subpaths:
-                    resolved_subs.append(
-                        self.resolve_path(sub, for_write=False, session_id=sess.session_id)
-                    )
-            sess.mode = mode
-            sess.allowed_write_subpaths = resolved_subs
-            rel_subs = [self._rel(p, session_id=sess.session_id) for p in resolved_subs]
+            if sess.is_remote:
+                clean_rsubs = [s.strip().strip("/") for s in (allowed_write_subpaths or []) if s.strip()]
+                sess.mode = mode
+                sess.remote_allowed_write_subpaths = clean_rsubs
+                rel_subs = list(clean_rsubs)
+            else:
+                resolved_subs: list[Path] = []
+                if allowed_write_subpaths:
+                    for sub in allowed_write_subpaths:
+                        resolved_subs.append(
+                            self.resolve_path(sub, for_write=False, session_id=sess.session_id)
+                        )
+                sess.mode = mode
+                sess.allowed_write_subpaths = resolved_subs
+                rel_subs = [self._rel(p, session_id=sess.session_id) for p in resolved_subs]
         self._audit(
             "switch_mode",
             {"new_mode": mode, "allowed_write_subpaths": rel_subs},
@@ -861,8 +968,60 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
         if not workspace or not workspace.strip():
             raise HarnessError("`workspace` cannot be empty.")
         sess = self._get_session(session_id)
+        raw_ws = workspace.strip()
+
+        # 1. Remote-SSH Workspace (`ssh://<host>[:<port>]/<remote_path>`)
+        ssh_ep = parse_ssh_workspace_uri(raw_ws)
+        if ssh_ep is not None:
+            probe = self.ssh_client.rpc(
+                ssh_ep,
+                {"op": "probe_workspace", "remote_path": ssh_ep.remote_path, "max_tree_entries": 40},
+            )
+            real_rws = probe["workspace_root"]
+            with self._state_lock:
+                previous_workspace = sess.display_workspace
+                sess.ssh_endpoint = ssh_ep
+                sess.remote_workspace_root = real_rws
+                sess.remote_cwd = real_rws
+                sess.remote_probe_cache = probe
+                sess.case_insensitive_fs = False
+                if mode is not None:
+                    sess.mode = mode
+                sess.remote_allowed_write_subpaths = [
+                    s.strip().strip("/") for s in (allowed_write_subpaths or []) if s.strip()
+                ]
+                cur_mode = sess.mode
+                rel_subs = list(sess.remote_allowed_write_subpaths)
+            self._audit(
+                "switch_workspace",
+                {
+                    "previous_workspace": previous_workspace,
+                    "workspace_root": ssh_ep.format_uri(real_rws),
+                    "mode": cur_mode,
+                },
+                session_id=sess.session_id,
+            )
+            return {
+                "node_name": self.node_name,
+                "session_id": sess.session_id,
+                "is_remote": True,
+                "ssh_target": ssh_ep.authority,
+                "previous_workspace": previous_workspace,
+                "workspace_root": ssh_ep.format_uri(real_rws),
+                "current_cwd": ssh_ep.format_uri(real_rws),
+                "mode": cur_mode,
+                "allowed_write_subpaths": rel_subs,
+                "git": probe.get("git") or {"is_repo": False},
+            }
+
+        # Strip optional `local://` or `local:` prefix when switching back from SSH to local
+        if raw_ws.lower().startswith("local://"):
+            raw_ws = raw_ws[8:]
+        elif raw_ws.lower().startswith("local:"):
+            raw_ws = raw_ws[6:]
+
         translated = translate_cross_platform_path(
-            str(workspace),
+            str(raw_ws),
             target_is_windows=self.is_windows,
             is_wsl=self.is_wsl,
             wsl_mount_root=self.wsl_mount_root,
@@ -878,7 +1037,12 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             if not resolved.is_dir():
                 raise HarnessError(f"Workspace path is not a directory: {resolved}")
 
-            previous_workspace = str(sess.workspace_root)
+            previous_workspace = sess.display_workspace
+            sess.ssh_endpoint = None
+            sess.remote_workspace_root = None
+            sess.remote_cwd = None
+            sess.remote_allowed_write_subpaths = []
+            sess.remote_probe_cache = {}
             sess.workspace_root = resolved
             sess.current_cwd = resolved
             sess.case_insensitive_fs = detect_case_insensitive_fs(resolved)

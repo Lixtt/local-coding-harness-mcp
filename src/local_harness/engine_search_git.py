@@ -108,6 +108,20 @@ class SearchAndGitMixin:
     ) -> dict[str, Any]:
         if not query:
             raise HarnessError("`query` cannot be empty.")
+        sess = self._get_session(session_id)
+        if sess.is_remote and not path.strip().startswith("@skill:"):
+            return self._remote_grep_search(
+                sess,
+                query,
+                path,
+                is_regex,
+                case_sensitive,
+                include_glob,
+                exclude_glob,
+                context_lines,
+                files_only,
+                max_results,
+            )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
         if not search_root.exists():
             raise HarnessError(f"Search path does not exist: {self._rel(search_root, session_id=session_id)}")
@@ -307,6 +321,11 @@ class SearchAndGitMixin:
         respect_gitignore: bool = True,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        if sess.is_remote and not path.strip().startswith("@skill:"):
+            return self._remote_find_files(
+                sess, pattern, path, exclude_pattern, sort_by, max_results, respect_gitignore
+            )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
         max_results = max(1, min(int(max_results), 1000))
         scan_limit = 5000 if sort_by == "mtime" else (max_results + 1)
@@ -500,6 +519,8 @@ class SearchAndGitMixin:
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
+        if sess.is_remote:
+            return self._remote_git_inspect(sess, subcommand, target, start_line, end_line, max_lines)
         with self._state_lock:
             ws_root = sess.workspace_root
 
