@@ -146,11 +146,26 @@ cat > "${SERVER_PLIST}" <<EOF
 </plist>
 EOF
 
-launchctl bootout "gui/${UID_VAL}/${SERVER_LABEL}" 2>/dev/null || true
-if ! launchctl bootstrap "gui/${UID_VAL}" "${SERVER_PLIST}" 2>/dev/null; then
-  launchctl load -w "${SERVER_PLIST}"
-fi
-echo "[macOS launchd] Installed and started ${SERVER_LABEL}"
+start_launchagent() {
+  local lbl="$1"
+  local plist="$2"
+  launchctl bootout "gui/${UID_VAL}/${lbl}" 2>/dev/null || true
+  if ! launchctl print "gui/${UID_VAL}" >/dev/null 2>&1; then
+    echo "[macOS launchd WARNING] Current shell has no active macOS GUI Aqua session (gui/${UID_VAL} unavailable / empty SECURITYSESSIONID)." >&2
+    echo "  -> macOS 'launchctl bootstrap gui/${UID_VAL}' returns EIO (Input/output error) over headless SSH or non-GUI daemon shells." >&2
+    echo "  -> Run './scripts/install_macos_launchagent.sh' inside a logged-in macOS Desktop terminal (Terminal.app / iTerm2)," >&2
+    echo "     OR run '${PYTHON_BIN} ${REPO_ROOT}/remote-access/server_runner.py' directly for headless sessions." >&2
+  fi
+  if ! launchctl bootstrap "gui/${UID_VAL}" "${plist}" 2>/dev/null; then
+    if ! launchctl load -w "${plist}" 2>/dev/null; then
+      echo "[macOS launchd ERROR] Failed to bootstrap ${lbl} (likely non-GUI shell EIO). Please run inside a logged-in macOS Desktop Terminal." >&2
+      exit 1
+    fi
+  fi
+  echo "[macOS launchd] Installed and started ${lbl}"
+}
+
+start_launchagent "${SERVER_LABEL}" "${SERVER_PLIST}"
 
 INSTALL_RELAY="${WITH_RELAY}"
 RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
@@ -179,6 +194,8 @@ if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>NO_PROXY</key>
+    <string>127.0.0.1,localhost,::1</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -192,11 +209,7 @@ if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
 </plist>
 EOF
 
-  launchctl bootout "gui/${UID_VAL}/${RELAY_LABEL}" 2>/dev/null || true
-  if ! launchctl bootstrap "gui/${UID_VAL}" "${RELAY_PLIST}" 2>/dev/null; then
-    launchctl load -w "${RELAY_PLIST}"
-  fi
-  echo "[macOS launchd] Installed and started ${RELAY_LABEL}"
+  start_launchagent "${RELAY_LABEL}" "${RELAY_PLIST}"
 fi
 
 echo "  Status / URL : ${PYTHON_BIN} ${REPO_ROOT}/remote-access/harness_ctl.py status"

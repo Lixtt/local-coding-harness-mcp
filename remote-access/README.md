@@ -1,8 +1,8 @@
 # 本地客户端与免 VPS / 自有 VPS 远程 HTTPS 接入套件（`remote-access/`）
 
-本目录提供纯 Python 标准库编写的跨平台客户端配置生成器、**免 VPS 公网 HTTPS 隧道守护器**（Cloudflare Quick / Named Tunnel、ngrok 免费固定域名、Tailscale Funnel）、自有 VPS OpenSSH 反向隧道守护器及五步健康体检工具。
+本目录提供纯 Python 标准库编写的跨平台客户端配置生成器、**免 VPS 公网 HTTPS 隧道守护器**（Cloudflare Quick / Named Tunnel、ngrok 免费固定域名、Tailscale Funnel）、自有 VPS OpenSSH 反向隧道守护器及六步端到端健康体检工具。
 
-> **安全边界提示**：暴露启用了 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于授予持有 URL 密钥者本机当前系统账户的远程执行权限。请务必阅读根目录 [`README.md`](../README.md) 的“安全边界”章节：不要公开或提交 `.env`、`tunnel.json`、`relay.json`、`ngrok.yml`、`current-url.txt`。
+> **安全边界提示（URL 即凭证）**：在 HTTP / 隧道模式下，`http(s)://<host>/<HARNESS_URL_SECRET>/mcp` 这串带密钥的 URL 本身就是访问凭证——严禁将其粘贴到公开聊天、截图或工单！暴露启用了 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于授予持有 URL 密钥者本机当前系统账户的远程执行权限。请务必阅读根目录 [`README.md`](../README.md) 的“安全边界”章节：不要公开或提交 `.env`、`tunnel.json`、`relay.json`、`ngrok.yml`、`current-url.txt`。
 
 > **验证范围说明**：本目录的自动化测试覆盖配置生成、命令构造、URL/日志解析与安全脱敏；Cloudflare Quick/Named、Tailscale Funnel、ngrok 等第三方服务的真实连通性仍取决于你的网络、客户端二进制版本和账号套餐，首次部署后请运行 `harness_ctl.py doctor` 实测。免费额度、域名后缀与可用性由第三方服务商调整，不代表项目保证永久可用。
 
@@ -10,8 +10,8 @@
 
 | 文件 | 作用 |
 | --- | --- |
-| `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`）并可选一步写入免 VPS `tunnel.json` 或 VPS `relay.json` |
-| `harness_ctl.py` | 跨平台统一运维与体检 CLI（`status`、`show-url`、`client-config`、`use-tunnel`、`configure`、`doctor`） |
+| `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`，支持 `--proxy`）并可选一步写入免 VPS `tunnel.json` 或 VPS `relay.json` |
+| `harness_ctl.py` | 跨平台统一运维、工作区一键同步与六步体检 CLI（`status`、`show-url`、`set-workspace`、`install-local-launcher`、`client-config`、`use-tunnel`、`configure`、`doctor`） |
 | `server_runner.py` | 跨平台本地 HTTP MCP 服务守护进程（5 MB 日志自动轮转、`logs/server.pid` 维护、`.env` 全量透传） |
 | `tunnel_runner.py` | **统一隧道守护进程**：原生支持 `cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale-funnel` 四种免 VPS 模式及 `vps-ssh` 模式（密钥均走环境变量不进进程命令行、自动发布 `current-url.txt`） |
 | `relay_runner.py` / `ngrok_runner.py` | 独立 OpenSSH / ngrok 单一用途守护脚本（与 `tunnel_runner.py` 并存） |
@@ -38,14 +38,15 @@ python3 remote-access/harness_ctl.py client-config
 只需本机安装 [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)（macOS: `brew install cloudflared`；Windows: `winget install Cloudflare.cloudflared`；Ubuntu/WSL2: 官方 deb 包或直接放入本仓库 `tools/cloudflared`）：
 
 ```bash
-# 1. 初始化并选择 cloudflare-quick
-python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudflare-quick
+# 1. 初始化并选择 cloudflare-quick（国内网络若直连 Cloudflare 不通，加 --proxy http://127.0.0.1:7897，自动注入 NO_PROXY=127.0.0.1,localhost,::1）
+python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudflare-quick [--proxy http://127.0.0.1:7897]
 
-# 2. 注册开机后台守护（Linux/WSL2 用 install_systemd_user_service.sh；macOS 用 install_macos_launchagent.sh；Windows 用 install-windows-tasks.ps1 + gateway.ps1 -Action Restart）
+# 2. 注册开机后台守护（Linux/WSL2 用 install_systemd_user_service.sh；macOS 桌面终端用 install_macos_launchagent.sh；Windows 用 install-windows-tasks.ps1 + gateway.ps1 -Action Restart）
 ./scripts/install_systemd_user_service.sh
 
-# 3. 等待 3~5 秒隧道建立后，打印完整 HTTPS 连接地址粘贴到 Gemini / Claude / ChatGPT 网页端
+# 3. 等待 3~5 秒隧道建立后，打印完整 HTTPS 连接地址粘贴到 Gemini / Claude / ChatGPT 网页端并跑六步体检
 python3 remote-access/harness_ctl.py show-url --reveal
+python3 remote-access/harness_ctl.py doctor
 ```
 
 > 注：Quick Tunnel 无需注册账号，但每次重启隧道进程后 `https://<随机名>.trycloudflare.com` 域名会变化。若希望重启后 URL 保持不变，可考虑下方方式 2、3 或 4；域名的长期可用性、配额和免费政策由对应服务商控制，并非项目能保证“永久”。
@@ -227,24 +228,28 @@ systemctl --user status local-harness-mcp.service local-harness-relay.service
 # 1. 查看本地服务、PID 状态、中继配置与脱敏 URL
 python3 remote-access/harness_ctl.py status
 
-# 2. 显示连接地址（默认脱敏；加 --reveal 输出完整密钥地址以粘贴到客户端）
+# 2. 显示连接地址（默认脱敏；加 --reveal 向 stderr 输出凭证安全警告并打印完整密钥地址）
 python3 remote-access/harness_ctl.py show-url
 python3 remote-access/harness_ctl.py show-url --reveal
 
-# 3. 更新 .env 配置（保留既有 HARNESS_URL_SECRET）
+# 3. 一键全局切换默认工作目录（同步 .env、~/.workbuddy/mcp.json、~/.gemini/config/mcp_config.json、启动器并热重载 launchd/systemd）
+python3 remote-access/harness_ctl.py set-workspace ~/Desktop
+
+# 4. 更新 .env 配置（保留既有 HARNESS_URL_SECRET）
 python3 remote-access/harness_ctl.py configure --workspace ~/projects/new-repo --mode code_writer --node-name studio-mac
 
-# 4. 一键五步端到端体检（全程不打印任何明文密钥）
+# 5. 一键六步端到端体检（全程不打印任何明文密钥）
 python3 remote-access/harness_ctl.py doctor
 ```
 
-`doctor` 按序执行 5 项检查：
+`doctor` 按序执行 6 项检查：
 
-1. **`.env` 与密钥完整性**：工作区目录存在、端口合法、`HARNESS_URL_SECRET` / `HARNESS_AUTH_TOKEN` 非占位符且长度达标；
+1. **`.env`、文件权限与 `.venv` 路径完整性**：工作区目录存在、端口合法、`HARNESS_URL_SECRET` / `HARNESS_AUTH_TOKEN` 强度达标、密钥配置文件 POSIX `0600` 权限审计，以及安装目录迁移后的 `.venv/bin` 残留路径告警；
 2. **本机回环健康检查**：直连 `http://127.0.0.1:<HARNESS_PORT>/healthz`（自动绕过系统代理）确认服务存活并校验版本号与 `node_name`；
-3. **隧道配置与依赖连通性**：按当前生效模式（`tunnel.json` 免 VPS 隧道 / `relay.json` VPS SSH 隧道 / 纯本机直连）校验对应二进制（`cloudflared`、`ngrok`、`tailscale` 或 `ssh -o BatchMode=yes <ssh_target> true`）与令牌完整性；
-4. **公网 `/healthz` 可达性与指纹收敛**：请求 `<public_base_url>/healthz`，确认公网仅返回最小化 `{"status": "ok"}`；
-5. **公网未授权拦截校验**：不带密钥请求 `<public_base_url>/mcp`，确认严格返回 **HTTP `401 Unauthorized`**。
+3. **隧道配置、依赖与出站代理核查**：按当前生效模式（`tunnel.json` 免 VPS 隧道 / `relay.json` VPS SSH 隧道 / 纯本机直连）校验对应二进制（`cloudflared`、`ngrok`、`tailscale` 或 `ssh -o BatchMode=yes <ssh_target> true`）、令牌完整性与 `HARNESS_TUNNEL_PROXY` / `HTTPS_PROXY` + `NO_PROXY` 设置；
+4. **公网 `/healthz` 可达性与指纹收敛**：请求 `<public_base_url>/healthz`，确认公网仅返回最小化 `{"status": "ok"}`（若配置了公网隧道但尚未生成可用 `current-url.txt`，严格判 **FAIL**）；
+5. **公网未授权拦截校验**：不带密钥请求 `<public_base_url>/mcp`，确认严格返回 **HTTP `401 Unauthorized`**；
+6. **公网带密钥端到端 MCP `initialize` 握手实测**：经公网 URL 发送真实 JSON-RPC `initialize` POST 请求，校验 HTTP `200` 与 `protocolVersion=2025-06-18` 返回。
 
 ## 5. 多机器同时接入同一客户端 / 复用同一台 VPS
 

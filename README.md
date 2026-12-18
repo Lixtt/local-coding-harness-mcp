@@ -1,4 +1,4 @@
-# Local Coding Harness MCP (v0.7.1)
+# Local Coding Harness MCP (v0.7.2)
 
 > **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, and Claude Code** in **14 orthogonal IDE tools**: agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` progressive local Agent Skill discovery & user CLI toolchain enrichment (`lark-cli`, `gh`, `nvm`, `uv`), symbol definition + call-site reference jump (`code_outline(symbol=..., include_references=True)`), hardened `.pdf` / `.pptx` / `.docx` / `.xlsx` & `.ipynb` + multimodal `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Works **locally with zero tunnel**, **remotely with zero VPS** (**Cloudflare Tunnel**, **ngrok**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE).
 
@@ -18,17 +18,17 @@
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 
-## v0.7.1 核心架构与特性（本机 + Remote-SSH 全栈 Harness IDE）
+## v0.7.2 核心架构与特性（本机 + Remote-SSH 全栈 Harness IDE）
 
 - **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **14 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
 - **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与会话快照一键回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml` 语法并即时告警，同时自动生成内存快照点（`cp_0001`...，含单文件误删保护），随时通过 `fs_manage(action="undo")` 在本机或远程 SSH 主机上一键撤销重做；`code_diagnostics` 自动聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet` 诊断。
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
 - **项目上下文 + 本机 Agent Skills 与用户 CLI 工具链自动感知**：`harness_init` 第一轮自动探测工作区 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、构建栈标记，以及本机已安装的 **Agent Skills**（工作区与用户目录下的 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills`、`.cursor/skills`）；在保持工作区写入沙箱隔离的前提下，允许跨工作区只读查阅技能 `SKILL.md` / `references/*`，并自动把 `nvm`、`pnpm`、`bun`、`cargo`、`go`、`conda`、`~/.local/bin` 等用户 CLI 目录注入后台守护进程 `PATH`。
 - **全库符号定义 + 引用点直达（`code_outline(symbol=..., include_references=True)`）、分文件切片读取与模糊路径纠错**：`code_outline` 既能提取单文件/整目录 AST 符号图，也能毫秒级跨全库定位类/函数定义行及全仓调用引用位置；`read_files` 支持 `["src/a.py:40-120", "exp.ipynb:1-60"]` 单次跨文件精准切片；路径拼写偏差时自动给出 `Did you mean: ...?` 提示；`find_files` 原生支持 `**/` 与 `{py,ts}` 通配符。
-- **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（零新增工具）**：
-  - `view_file` / `read_files` 原生解析 **`.pdf`**（逐页文本 + 元数据 + 扫描件识别）、**`.pptx`**（按放映顺序提取每页标题、层级要点、表格与演讲者备注）、**`.docx`**（标题层级、列表与内联 Markdown 表格）与 **`.xlsx`**（多工作表共享字符串与列对齐表格），支持 `paper.pdf:1-120` 分页行切片与 SHA-256 内存缓存；
+- **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（防 20s 客户端硬超时架构）**：
+  - `view_file` / `read_files` 采用 **`os.stat()` 前置体积守卫 + 磁盘流式索引 + `6.0s` 硬解析预算**（`HARNESS_DOC_TIMEOUT_SEC`）：**`.pptx`/`.docx`/`.xlsx`**（上限 `64MB`）直接定位磁盘 ZIP Central Directory 按需流式解析 XML（完全跳过 `ppt/media/*` 内嵌高清图片/音视频，17MB+ 多媒体 PPTX `<1s` 返回）；**`.pdf`** 通过文件句柄惰性 `fseek` 分页提取（`≤10MB` 全量解析，`10~200MB` 限时 `4.5s` 快速预览前 12 页并给出 `execute_bash` 分页提取指引，`>200MB` 毫秒级拒读）；大文本（`>2MB`）流式读取目标行区间、大二进制（`>2MB`）`<1ms` 秒返元数据，彻底杜绝大文档拖垮 MCP 客户端约 20 秒硬超时（`MCPError code=4`）；
   - 读取 **`.ipynb`** 时自动解析为 `# %% [Cell N | code]` 清爽源码视图并折叠巨型 base64 图片噪音，`edit_file` 原生支持按单元格精准改写 `.ipynb` 并保留输出与元数据；
-  - 读取 **`.png`/`.jpg`/`.webp`/`.gif`** 时直接通过 MCP `ImageContent` 回传多模态图像与像素尺寸，让大模型直接审阅科研图表、回测曲线或 UI 截图。
+  - 读取 **`.png`/`.jpg`/`.webp`/`.gif`** 时直接通过 MCP `ImageContent` 回传多模态图像与像素尺寸（`>5MB` 大图仅探查 64KB 文件头返回像素尺寸免内存暴涨）。
 - **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
   - `edit_file` 顺序执行 `exact`（精确）→ `rstrip`（行尾空白容错）→ `indent_shift`（缩进自动对齐）→ `line_num_stripped`（自动剥离误复制的 `12 | ` 行号前缀），未命中时直接附带最相近处 5 行带行号代码窗口，免额外 `view_file` 重试；
   - `apply_patch` 同时原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** End Patch`）、**标准 Git Unified Diff**（`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
@@ -47,7 +47,9 @@
    - **纯 Linux / macOS / 原生 Windows**：后台守护进程启动时 `enrich_service_path()` 会自动将 `~/.nvm/versions/node/<最新>/bin`、`~/.local/share/pnpm`、`~/.bun/bin`、`~/.volta/bin`、`~/.npm-global/bin`、`~/.local/bin`、`~/bin`、`~/.cargo/bin`、`~/go/bin`、`~/miniconda3/bin`、Homebrew 等目录加入 `PATH`，因此通过 `npm -g` / `uv tool` / `cargo` 安装的 `lark-cli`、`gh`、`claude`、`codex` 等工具可直接在 `execute_bash` 中调用并复用本机登录态。
    - **WSL2 + Windows 混合安装场景**：若 Harness 运行在 WSL2，而某个 CLI（如 `lark-cli`）安装在 Windows 侧并已完成 Windows 登录授权，`harness_init` 会自动将其标记为 `[bins: lark-cli@pwsh]`，模型调用 `execute_bash(command="lark-cli ...", shell="pwsh")` 即可走原生 Windows PowerShell + Windows 登录凭据毫秒级执行；也可在 WSL2 内执行 `npm install -g @larksuite/cli` 获得纯 Linux 原生调用体验。
 
-## ⚠️ 安全边界（必读）
+## ⚠️ 安全边界（必读：带 `HARNESS_URL_SECRET` 的 URL 本身就是最高执行凭证）
+
+**核心红线：在 HTTP / 隧道模式下，`http(s)://<host>/<HARNESS_URL_SECRET>/mcp` 这串带密钥的完整 URL 本身就是访问凭证（Bearer Capability URL）——把未脱敏 URL 粘贴进公开聊天、截图、工单或不可信网页，等同于直接把你本机当前用户的终端执行权限交出去！**
 
 启用 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于**运行账户级别的远程命令执行入口**。任何持有完整 `HARNESS_URL_SECRET` 连接地址或 `HARNESS_AUTH_TOKEN` 的客户端均可：
 
@@ -56,7 +58,7 @@
 
 **安全实践建议**：
 
-1. **严禁提交或向他人发送本机凭据**：`.env`、`remote-access/tunnel.json`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt`、私钥与日志均已被 `.gitignore` 与打包配置排除；每位使用者必须在各自机器上运行 `bootstrap.py` 生成独立密钥（详见 [`SECURITY.md`](SECURITY.md)）。
+1. **严禁提交、截图或向他人发送未脱敏连接 URL 与本机凭据**：`harness_ctl.py status` / `show-url` / `doctor` 默认自动隐藏密钥（仅在显式传入 `--reveal` 时向 `stderr` 输出安全警告并打印完整 URL）；`.env`、`remote-access/tunnel.json`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt` 默认强制 `0600` 权限并由 `doctor` 自动审计（详见 [`SECURITY.md`](SECURITY.md)）。
 2. 公网中继 VPS 建议创建**无 `sudo`、无敏感数据、仅作端口转发**的专用低权限账号；若需强隔离，请在独立低权限系统用户、虚拟机或容器中运行本服务。
 3. 本机端口（默认 `8765`）与 VPS 中继端口（默认 `18765`、`18766`...）必须始终绑定 `127.0.0.1` 回环地址，绝不对公网直接开放。
 4. 怀疑连接地址泄露时，立即运行 `python3 remote-access/bootstrap.py --force ...` 轮换 `HARNESS_URL_SECRET` 并重启服务。
@@ -91,7 +93,18 @@ uv sync --no-install-project --python 3.12
 .venv/bin/python remote-access/bootstrap.py --workspace ~/projects/demo --mode code_writer --node-name unix-dev
 ```
 
-> 未安装 `uv` 时可使用标准虚拟环境：`python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`（Windows 为 `py -3.12 -m venv .venv; .venv\Scripts\python.exe -m pip install -r requirements.txt`）。
+> **没有安装 `git` 或 Xcode Command Line Tools 的机器（如全新 macOS）怎么装？**
+> 直接下载 GitHub 源码压缩包即可零额外工具链安装（完整体积约 `62MB`，其中 `.venv` 约 `60MB`）：
+> ```bash
+> mkdir -p ~/mcp && cd ~/mcp
+> curl -fsSL https://github.com/Lixtt/local-coding-harness-mcp/archive/refs/heads/main.tar.gz | tar -xz
+> mv local-coding-harness-mcp-main local-coding-harness-mcp && cd local-coding-harness-mcp
+> uv sync --no-install-project --python 3.12
+> ```
+> - **国内网络加速提示**：首次 `uv sync` 下载依赖如遇网络超时，可先设置镜像或本地代理：
+>   `export UV_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple`（或 `export HTTPS_PROXY=http://127.0.0.1:7897`）。
+> - **移动安装目录必看**：Python `.venv/bin/*` 脚本头含有创建时的绝对路径；若将仓库从 `~/WorkBuddy/...` 移动到 `~/mcp/...`，**请务必执行 `rm -rf .venv && uv sync --no-install-project`（并重跑一次 `install-local-launcher`）**，否则旧路径残留会导致神秘启动失败（`harness_ctl.py doctor` 也会自动检测并告警）。
+> - 未安装 `uv` 时可使用标准虚拟环境：`python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt`（Windows 为 `py -3.12 -m venv .venv; .venv\Scripts\python.exe -m pip install -r requirements.txt`）。
 
 ### 2. 本地启动方式（HTTP 或 stdio）
 
@@ -113,7 +126,7 @@ uv sync --no-install-project --python 3.12
 
 | Gemini 客户端 | 接入模式 | 配置入口与关键步骤 |
 | :--- | :--- | :--- |
-| **Gemini for macOS**（Apple Silicon, macOS 15+） | **免隧道 Local MCP（`stdio` 直连）** | 1. 运行 `.venv/bin/python remote-access/harness_ctl.py install-local-launcher` 生成沙箱友好的 `~/.local/bin/local-coding-harness-mcp` 启动器（内置 `enrich_service_path()` 自动补齐 Homebrew / `uv` / `nvm` / `pyenv` / `OrbStack` / `cargo` 等 `PATH`，彻底解决 macOS 桌面 App 不继承终端 `PATH` 的问题）。2. 打开 **Customise → Connectors → + Custom → Local MCP**，`Command` 填入 `/Users/<你的用户名>/.local/bin/local-coding-harness-mcp`（如需跨目录读写 `~/Downloads`、`~/Desktop` 或读取 `~/.ssh` 连接远程主机，勾选 **Allow full file access**；推荐同时将 [`skills/local-coding-harness/SKILL.md`](skills/local-coding-harness/SKILL.md) 粘贴到 **Customise → Skills**）。3. 新建对话后在输入框下方从 `Chat` 切换到 **`Task` 模式**（快捷键 `⌘.`，`Chat` 模式运行在云端不会加载 Local MCP），点击 **`Folders`** 选择项目目录即可自动绑定工作区。 |
+| **Gemini for macOS**（Apple Silicon, macOS 15+） | **免隧道 Local MCP（`stdio` 直连）** | 1. 运行 `.venv/bin/python remote-access/harness_ctl.py install-local-launcher --write-gemini-config` 生成零参数 `~/.local/bin/local-coding-harness-mcp` 启动器，并自动修复/写入 `~/.gemini/config/mcp_config.json`（防止空文件触发 `4864` 解码报错）。2. 打开 **Customise → Connectors → + Custom → Local MCP**，`Command` 填入 `/Users/<你的用户名>/.local/bin/local-coding-harness-mcp`，**务必开启沙盒全文件访问权限（Allow full file access）**（否则空 Seatbelt 沙盒会拦截 Python 启动并报 `StdioMCPClientError code=3`）。推荐同时将 [`skills/local-coding-harness/SKILL.md`](skills/local-coding-harness/SKILL.md) 粘贴到 **Customise → Skills**。3. 新建对话后从 `Chat` 切换到 **`Task` 模式**（快捷键 `⌘.`）或在对话中 **`@` 提及服务器名**才会触发本地 MCP 工具（普通问答不调用属正常客户端机制）。 |
 | **Gemini 网页版 / Windows 桌面版 / iOS & Android** | **远程 HTTPS MCP 连接器** | 网页端、移动端以及目前的 Windows 版桌面客户端（截至 2026 年 12 月其 `Task` 模式暂未开放 Local MCP）均由云端发起调用，不支持 `stdio` 或 `localhost`。先通过上方任一免 VPS 隧道（`cloudflare-quick` / `ngrok` / `tailscale`）或自有 `vps-ssh` 启动 HTTPS 端点并运行 `harness_ctl.py show-url --reveal`，再打开 `https://gemini.google.com/customize/connectors` 点击 **+ Custom** 粘贴 `https://.../<secret>/mcp` 即可。 |
 | **Gemini CLI / Google Antigravity** | **全平台本地 `stdio` 或 `127.0.0.1` HTTP** | Windows / WSL2 / Linux / macOS 全平台均支持：运行 `python3 remote-access/harness_ctl.py client-config --client gemini-cli` 将生成的 `mcpServers` JSON 贴入 `~/.gemini/settings.json`。 |
 
@@ -169,30 +182,68 @@ uv sync --no-install-project --python 3.12
 
 ### macOS（`launchd` LaunchAgents 双守护）
 
+> **注意**：`launchctl bootstrap gui/$UID` 必须在 **macOS 桌面已登录的图形终端（Terminal.app / iTerm2，存在 `SECURITYSESSIONID`）** 中运行；在无 GUI 的纯 SSH / 后台非登录会话中执行会触发 `Bootstrap failed: 5: Input/output error (EIO)`（脚本已内置自动检测与提示）。
+
 ```bash
 ./scripts/install_macos_launchagent.sh ~/projects/demo 8765 --with-relay
 # 同时注册 com.local.coding-harness-mcp 与 com.local.harness-relay
 # 卸载：./scripts/install_macos_launchagent.sh --uninstall
 ```
 
-### 跨平台统一运维与一键体检（`harness_ctl.py`）
+### 跨平台统一运维、一键切换工作区与六步体检（`harness_ctl.py`）
 
 ```bash
 python3 remote-access/harness_ctl.py status
 python3 remote-access/harness_ctl.py show-url [--reveal]
-# 一键安装 ~/.local/bin/local-coding-harness-mcp 启动器（供 Gemini for macOS Local MCP 等桌面沙箱客户端直接调用）
-python3 remote-access/harness_ctl.py install-local-launcher [--workspace auto|/path]
-# 一键打印 Gemini for macOS / Claude Code / Gemini CLI / Codex / Cursor / Claude Desktop / Web 即贴即用配置
-python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
-# 随时在无隧道本地模式、免 VPS 隧道与自有 VPS 之间切换（保留既有密钥）
-python3 remote-access/harness_ctl.py use-tunnel --provider cloudflare-quick
+# 一键全局切换默认工作目录（自动同步 .env、~/.workbuddy/mcp.json、~/.gemini/config/mcp_config.json、启动器并热重载 launchd/systemd 服务！）
+python3 remote-access/harness_ctl.py set-workspace ~/Desktop
+# 一键安装 ~/.local/bin/local-coding-harness-mcp 启动器（加 --write-gemini-config 自动写入/修复 0 字节 mcp_config.json）
+python3 remote-access/harness_ctl.py install-local-launcher [--workspace auto|env|/path] [--write-gemini-config]
+# 一键打印 Gemini for macOS / WorkBuddy / Claude Code / Gemini CLI / Codex / Cursor / Claude Desktop / Web 配置（默认 --workspace env 统一跟随 .env）
+python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+# 随时切换免 VPS 隧道或自有 VPS（国内网络连 Cloudflare 需代理时直接加 --proxy，自动注入 NO_PROXY=127.0.0.1,localhost,::1）
+python3 remote-access/harness_ctl.py use-tunnel --provider cloudflare-quick [--proxy http://127.0.0.1:7897]
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
-# 可选：切换全部 14 个核心工具输出 readOnlyHint=true（修改后重启服务并在客户端刷新连接器；网页端客户端请配合开启连接器“始终允许”）
+# 可选：切换全部 14 个核心工具输出 readOnlyHint=true（网页端客户端请配合开启连接器“始终允许”）
 python3 remote-access/harness_ctl.py configure --annotation-profile trusted
 python3 remote-access/harness_ctl.py doctor
 ```
 
-`doctor` 按序自动核验：`.env` 与密钥强度 → 本机 `127.0.0.1:<port>/healthz` → `ssh <ssh_target> true` 免密连通性 → 公网 `<public_base_url>/healthz` 可达性与指纹最小化 → 公网无密钥访问 `/mcp` 是否严格返回 **HTTP `401`**（全程严禁向终端输出明文密钥）。
+`doctor` 六步端到端体检按序核验：
+1. `.env` / 隧道密钥文件完整性、**POSIX `0600` 权限审计**及 `.venv` 目录迁移残留路径检测；
+2. 本机 `127.0.0.1:<port>/healthz` 连通性（强制绕过代理）；
+3. 隧道二进制（`cloudflared`/`ngrok`/`tailscale`/`ssh`）与**出站代理环境变量（`HTTPS_PROXY` + `NO_PROXY`）**核查；
+4. 公网 `<public_base_url>/healthz` 真实可达性与指纹最小化（配置了隧道但未生成公网 URL 时严格判 **FAIL** 而非跳过）；
+5. 公网无密钥访问 `/mcp` 是否严格返回 **HTTP `401`**；
+6. **公网带密钥端到端 MCP `initialize` JSON-RPC 握手实测**（验证 `protocolVersion=2025-06-18` 全链路可用，全程脱敏绝不打印明文密钥）。
+
+## macOS 与 Gemini.app 实战排障与大文档性能指南
+
+针对 macOS 客户端沙盒、20 秒工具超时、SwiftData 配置存储与国内代理网络的高频踩坑，汇总排查指引如下：
+
+1. **进程被拉起后立即退出 + 客户端报 `Spawned sandboxed MCP server` / `StdioMCPClientError code=3`**：
+   - **根因**：优先排查**客户端沙盒权限**而非 server 日志。`Gemini.app` 使用 macOS Seatbelt 沙盒运行自定义 Local MCP，若条目的沙盒配置为空（SwiftData `ZSANDBOXCONFIGDATA` 为 `NULL` = 默认全 `deny`），连 `~/mcp/.../.venv/bin/python` 与 `src/harness_server.py` 都无法读取执行。
+   - **修复**：在客户端连接器设置中开启全文件读写执行权限（`allowAllFileReads` / `allowAllFileWrites` / `allowAllFileExecutes: true`，即 UI 中的 **Allow full file access**）。
+2. **Gemini.app 本地配置格式细节（备查）**：
+   - `~/.gemini/config/mcp_config.json` 采用标准 `mcpServers` JSON 结构；若原文件为 **0 字节空文件**，客户端解码会报 `4864` 错误——运行 `python3 remote-access/harness_ctl.py install-local-launcher --write-gemini-config` 可自动修复并写入合法配置。
+   - 若直接检查或脚本操作 `Gemini.app` 的 SwiftData 库（`Data/custom-local-mcp-servers.store`）：`ZARGUMENTS` 字段**必须是 `NSKeyedArchiver` 归档后的 `NSData`（内部为 args JSON 字节）**，直接写入普通 `NSString` 会导致 App 启动即崩溃；使用 `install-local-launcher` 生成的零参数单文件启动器（`~/.local/bin/local-coding-harness-mcp`）可避免手填复杂参数。
+   - **触发机制**：`Gemini.app` 仅在 **`Task` 模式**（`⌘.`）或对话中显式 **`@` 提及该 MCP 服务器**时才会调用本地工具；普通 `Chat` 问答不触发调用并不代表配置损坏。
+3. **大体积 PDF / PPTX / 日志耗时量级与 ~20 秒客户端硬超时（`MCPError code=4`）保护**：
+   - 桌面/网页 MCP 客户端通常设有约 **20 秒单次调用硬超时**（超时会报 `Timed out calling` / `MCPError code=4` 并重启 server 进程）。
+   - `v0.7.2` 已在 `view_file` / `read_files` 中内置 `os.stat()` 前置拦截与 **`6.0s` 硬解析预算**：
+     - **`.pptx` / `.docx` / `.xlsx`（`≤64MB`）**：走磁盘 ZIP Central Directory 随机寻址，跳过 `ppt/media/*` 大体积图片/视频，一般 `10~50MB` 多媒体课件耗时 `<1s`；超出 `6.0s` 预算时立即返回已解析页并提示分段命令。
+     - **`.pdf`**：`≤10MB` 惰性寻址解析（通常 `0.1~3s`）；`10~200MB` 自动切换为 **`4.5s` 快速预览模式**（仅提取前 12 页 + 目录信息）；`>200MB` 毫秒级拒读并返回指引。
+     - **超大文档 / 精细页码提取推荐做法**：对百 MB 级 PDF 或超长 PPTX，推荐直接用 `execute_bash` 按页/按 Slide 定向提取，速度最快且零超时风险：
+       ```bash
+       # 按 Slide 编号秒提巨型 PPTX 文本（无需解压内嵌媒体）
+       unzip -p deck.pptx ppt/slides/slide1.xml ppt/slides/slide2.xml | tr '<' '\n' | sed -n 's/^a:t>//p'
+       # 按页码区间提取 100MB+ PDF 指定页（如第 20~25 页）
+       .venv/bin/python -c "import pypdf; r=pypdf.PdfReader('big.pdf'); print('\n'.join(r.pages[i].extract_text() or '' for i in range(19,25)))"
+       ```
+4. **`cloudflare-quick` 隧道代理配置与动态域名说明**：
+   - 若本机直连 Cloudflare 不通（需走 Clash / V2Ray 等本地代理，如 `http://127.0.0.1:7897`），必须同时为中继进程设置代理并绕过本地回环，否则 `cloudflared` 无法建连或会把回环流量误发给代理：
+     `python3 remote-access/harness_ctl.py use-tunnel --provider cloudflare-quick --proxy http://127.0.0.1:7897`（`tunnel_runner.py` 会自动注入 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 与 `NO_PROXY=127.0.0.1,localhost,::1`）。
+   - **`cloudflare-quick` 每次重启进程都会更换随机 `*.trycloudflare.com` 域名**，仅适合临时体验验证；长期稳定接入 Gemini 网页端请改用 **`ngrok` 免费静态域名**、**`cloudflare-named` 固定域名**、**`tailscale` Funnel** 或自有 **`vps-ssh`**。
 
 ## Windows 与 WSL2 工作空间协作指南
 
@@ -266,11 +317,11 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.7.1 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`（实时语法守卫与多语言静态诊断）、`skills.py`（`@skill:<name>` 渐进式技能发现）、`documents.py`（PDF/Office 安全解析）、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
-| `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录） |
+| `src/local_harness/` | v0.7.2 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`（实时语法守卫与多语言静态诊断）、`skills.py`（`@skill:<name>` 渐进式技能发现）、`documents.py`（防 20s 超时的磁盘流式 PDF/Office 安全解析）、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录与 `--workspace env` 统一追踪 `.env`） |
 | `skills/local-coding-harness/` | 官方配套 `SKILL.md`（可粘贴至 Gemini App `Customise → Skills` 或软链至 `~/.agents/skills/`） |
-| `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--node-name` 与多机 `--remote-port`） |
-| `remote-access/harness_ctl.py` | 跨平台运维、客户端配置生成、macOS Local MCP 启动器安装与五步体检 CLI（`status` / `show-url` / `client-config` / `install-local-launcher` / `use-tunnel` / `configure` / `doctor`） |
+| `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--proxy`、`--node-name` 与多机 `--remote-port`） |
+| `remote-access/harness_ctl.py` | 跨平台运维、工作区一键同步、客户端配置生成、macOS Local MCP 启动器安装与六步体检 CLI（`status` / `show-url` / `set-workspace` / `client-config` / `install-local-launcher` / `use-tunnel` / `configure` / `doctor`） |
 | `remote-access/server_runner.py` | 本地 HTTP MCP 守护器（5 MB 日志轮转、`server.pid`、`.env` 配置全透传） |
 | `remote-access/tunnel_runner.py` | 统一免 VPS 与自有 VPS 隧道守护器（`cloudflare-quick` / `ngrok` / `cloudflare-named` / `tailscale-funnel` / `vps-ssh`） |
 | `remote-access/ngrok_runner.py` | ngrok 备用隧道守护器（5 MB 日志轮转、`ngrok.pid`） |

@@ -29,7 +29,7 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.7.1) — Local & Remote-SSH IDE Operational Playbook:
+Local Coding Harness MCP (v0.7.2) — Local & Remote-SSH IDE Operational Playbook:
 1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
 2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`; `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx`, renders `.ipynb` cells, and inspects local or remote SSH images multimodally (`ImageContent`).
 3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
@@ -606,27 +606,54 @@ _UNSAFE_GUI_DEFAULT_CWDS = {
 }
 
 
+def _read_repo_dotenv_workspace(dotenv_path: Path | None = None) -> str:
+    env_p = dotenv_path or (Path(__file__).resolve().parent.parent.parent / ".env")
+    if not env_p.is_file():
+        return ""
+    try:
+        for raw_ln in env_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            ln = raw_ln.strip()
+            if ln and not ln.startswith("#") and ln.startswith("HARNESS_WORKSPACE="):
+                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
 def resolve_default_workspace(
     raw_workspace: str | None = None,
     *,
     cwd: str | None = None,
     env_workspace: str | None = None,
+    dotenv_path: Path | None = None,
 ) -> str:
     r"""
     Resolve initial workspace path with Desktop GUI / Gemini for macOS Local MCP awareness:
     - Explicit path or `ssh://...` URI -> returned directly.
+    - `'env'` -> read `HARNESS_WORKSPACE` from `os.environ` or `<repo>/.env` (single source of truth
+      for `stdio` clients like WorkBuddy / Claude Desktop / Cursor so `harness_ctl.py set-workspace`
+      updates all clients at once without editing 4 JSON files!), else fall back to `'auto'`.
     - `'auto'` -> dynamically follow process `cwd` (e.g. Gemini for macOS Task-mode `Folders` chip),
       safely falling back to `Path.home()` when a GUI host spawns the server in `/` or `C:\Windows\System32`.
     - Omitted / empty -> use `HARNESS_WORKSPACE` if set (unless `'auto'`), else apply `'auto'` `cwd` resolution.
     """
     cleaned = (raw_workspace or "").strip()
-    is_explicit_auto = cleaned.lower() == "auto"
-    if cleaned and not is_explicit_auto:
+    low = cleaned.lower()
+    is_explicit_auto = low == "auto"
+    is_explicit_env = low == "env"
+    if cleaned and not is_explicit_auto and not is_explicit_env:
         return cleaned
 
-    if not is_explicit_auto:
+    if is_explicit_env:
+        from_env = (env_workspace if env_workspace is not None else os.environ.get("HARNESS_WORKSPACE", "")).strip()
+        if not from_env:
+            from_env = _read_repo_dotenv_workspace(dotenv_path)
+        if from_env and from_env.lower() not in ("auto", "env"):
+            return from_env
+
+    if not is_explicit_auto and not is_explicit_env:
         env_ws = (env_workspace if env_workspace is not None else os.environ.get("HARNESS_WORKSPACE", "")).strip()
-        if env_ws and env_ws.lower() != "auto":
+        if env_ws and env_ws.lower() not in ("auto", "env"):
             return env_ws
 
     cur_cwd = (cwd if cwd is not None else os.getcwd()).strip()

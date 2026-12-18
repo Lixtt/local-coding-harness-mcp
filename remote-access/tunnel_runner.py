@@ -301,6 +301,30 @@ def build_provider_command(
     public_base = str(cfg.get("public_base_url") or "").strip().rstrip("/") or None
     child_env = dict(env)
 
+    # Propagate explicit `HARNESS_TUNNEL_PROXY` (or `cfg['proxy']`) into standard proxy env vars
+    # AND always protect local loopback (`127.0.0.1,localhost,::1`) in `NO_PROXY` so `cloudflared`
+    # proxies outbound edge traffic (e.g. via Clash 127.0.0.1:7897) without proxying local origin!
+    explicit_proxy = (
+        str(cfg.get("proxy") or env.get("HARNESS_TUNNEL_PROXY") or "").strip()
+    )
+    if explicit_proxy and norm != "ngrok":
+        for pk in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+            child_env[pk] = explicit_proxy
+
+    has_any_proxy = any((child_env.get(pk) or "").strip() for pk in _PROXY_ENV_KEYS)
+    if has_any_proxy and norm != "ngrok":
+        existing_no_proxy = [
+            tok.strip()
+            for tok in (child_env.get("NO_PROXY") or child_env.get("no_proxy") or "").split(",")
+            if tok.strip()
+        ]
+        for req_loop in ("127.0.0.1", "localhost", "::1"):
+            if req_loop not in existing_no_proxy:
+                existing_no_proxy.append(req_loop)
+        merged_np = ",".join(existing_no_proxy)
+        child_env["NO_PROXY"] = merged_np
+        child_env["no_proxy"] = merged_np
+
     if norm == "cloudflare-quick":
         cf_bin = find_binary("cloudflared")
         argv = [
@@ -463,7 +487,22 @@ def main() -> int:
             return 2
 
         rotate_log_if_needed(STDOUT_LOG)
-        log(f"Starting tunnel provider='{provider}' -> local port {env.get('HARNESS_PORT', '8765')}", secrets_to_hide)
+        active_proxy = (
+            child_env.get("HTTPS_PROXY")
+            or child_env.get("https_proxy")
+            or child_env.get("ALL_PROXY")
+            or child_env.get("HTTP_PROXY")
+            or ""
+        ).strip()
+        proxy_tag = (
+            f" (outbound_proxy={active_proxy}, NO_PROXY={child_env.get('NO_PROXY', '')})"
+            if active_proxy
+            else " (direct connection; set HARNESS_TUNNEL_PROXY in .env if outbound proxy is needed)"
+        )
+        log(
+            f"Starting tunnel provider='{provider}' -> local port {env.get('HARNESS_PORT', '8765')}{proxy_tag}",
+            secrets_to_hide,
+        )
         published_base: str | None = None
         publish_lock = threading.Lock()
         stop_poller = threading.Event()

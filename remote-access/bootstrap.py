@@ -141,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional ngrok authtoken (stored privately in .env as NGROK_AUTHTOKEN)",
     )
     parser.add_argument(
+        "--proxy",
+        default=None,
+        help="optional outbound HTTP/SOCKS5 proxy URL for cloudflared/doctor (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1)",
+    )
+    parser.add_argument(
         "--ssh-target",
         help="optional SSH alias of a relay VPS, e.g. my-relay-vps",
     )
@@ -233,6 +238,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.ngrok_authtoken and args.ngrok_authtoken.strip():
         _upsert_env_key(env_path, "NGROK_AUTHTOKEN", args.ngrok_authtoken.strip())
         print("Saved NGROK_AUTHTOKEN to .env (redacted).")
+    if args.proxy is not None:
+        p_val = args.proxy.strip()
+        _upsert_env_key(env_path, "HARNESS_TUNNEL_PROXY", p_val)
+        _upsert_env_key(env_path, "HTTPS_PROXY", p_val)
+        _upsert_env_key(env_path, "HTTP_PROXY", p_val)
+        _upsert_env_key(env_path, "NO_PROXY", "127.0.0.1,localhost,::1")
+        print(f"Saved outbound proxy ({p_val or 'cleared'}) + NO_PROXY=127.0.0.1,localhost,::1 to .env.")
 
     tunnel_path = Path(args.tunnel_file).expanduser().resolve()
     relay_path = Path(args.relay_file).expanduser().resolve()

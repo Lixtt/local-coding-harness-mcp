@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.7.1")
+        self.assertEqual(HARNESS_VERSION, "0.7.2")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.7.1")
+        self.assertEqual(info_a["version"], "0.7.2")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -1469,7 +1469,7 @@ diff --git a/src/service.py b/src/service.py
                 timeout=10,
             )
             self.assertEqual(help_proc.returncode, 0)
-            self.assertIn("0.7.1", help_proc.stdout)
+            self.assertIn("0.7.2", help_proc.stdout)
 
         cc_mac = io.StringIO()
         with redirect_stdout(cc_mac):
@@ -1488,6 +1488,332 @@ diff --git a/src/service.py b/src/service.py
         self.assertIn("Local MCP", mac_txt)
         self.assertIn("local-coding-harness-mcp", mac_txt)
         self.assertTrue((REPO_ROOT / "skills" / "local-coding-harness" / "SKILL.md").is_file())
+
+    def test_21_v072_macos_feedback_large_file_guards_set_workspace_proxy_and_public_doctor(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import io
+        import threading
+        import zipfile
+        from harness_server import resolve_default_workspace
+
+        # 1. P0-2: Media-heavy 18 MB `.pptx` parses in <1.5s via ZIP Central Directory seeking
+        #    without reading embedded `ppt/media/hero_video.bin` into RAM!
+        heavy_pptx = self.ws_a / "heavy_media_18mb.pptx"
+        with zipfile.ZipFile(heavy_pptx, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr(
+                "ppt/presentation.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>',
+            )
+            zf.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="slide" Target="slides/slide1.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Fast Central Directory Seek</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>",
+            )
+            # 18 MiB uncompressible media blob that previously blew RAM/time on read_bytes()
+            zf.writestr("ppt/media/hero_video.bin", b"\x89\x50\x4e\x47" * (4_750_000))
+
+        t0 = time.monotonic()
+        pptx_view = self.engine.view_file("heavy_media_18mb.pptx")
+        elapsed_pptx = time.monotonic() - t0
+        self.assertLess(elapsed_pptx, 2.0)
+        self.assertTrue(pptx_view["is_document"])
+        self.assertIn("Fast Central Directory Seek", pptx_view["content"])
+
+        # 2. P0-2: Oversized PDF (>200 MB threshold simulated or >10 MB fast-preview guard) & >2 MB text/binary guards
+        big_bin = self.ws_a / "weights_6mb.bin"
+        big_bin.write_bytes(b"\x00\xff\x10\x20" * (1_600_000))
+        t0 = time.monotonic()
+        bin_view = self.engine.view_file("weights_6mb.bin")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertTrue(bin_view["is_binary"])
+        self.assertTrue(bin_view["is_oversized"])
+        self.assertIn("Large binary file", bin_view.get("note", ""))
+
+        big_log = self.ws_a / "train_4mb.log"
+        with big_log.open("w", encoding="utf-8") as fh:
+            for idx in range(1, 70_001):
+                fh.write(f"step={idx:05d} loss=0.123456 throughput=9876.5 tok/s\n")
+        t0 = time.monotonic()
+        log_slice = self.engine.view_file("train_4mb.log", start_line=500, end_line=505)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertTrue(log_slice["is_oversized"])
+        self.assertIn("step=00500", log_slice["content"])
+        self.assertIn("step=00505", log_slice["content"])
+        self.assertIn("Large text file", format_tool_result("view_file", log_slice))
+
+        # Batch `read_files` also uses the pre-`read_bytes()` fast guards
+        batch_res = self.engine.read_files(["heavy_media_18mb.pptx:1-20", "train_4mb.log:10-12", "weights_6mb.bin"])
+        self.assertEqual(batch_res["succeeded"], 3)
+
+        # Oversized PDF (>MAX_PDF_FAST_PREVIEW_BYTES mocked to 1 MiB) returns instant actionable guidance
+        fake_huge_pdf = self.ws_a / "huge_scan.pdf"
+        fake_huge_pdf.write_bytes(b"%PDF-1.7\n" + b"0" * (1_500_000))
+        with mock.patch("local_harness.documents.MAX_PDF_FAST_PREVIEW_BYTES", 1024 * 1024):
+            pdf_guard = self.engine.view_file("huge_scan.pdf")
+        self.assertTrue(pdf_guard["is_document"])
+        self.assertIn("execute_bash", pdf_guard["content"])
+
+        # 3. P1-1 & P1-2: `--workspace env`, `set-workspace`, and 0-byte `mcp_config.json` auto-repair (fixes error 4864)
+        self.assertEqual(
+            resolve_default_workspace("env", cwd="/", env_workspace=str(self.ws_b)),
+            str(self.ws_b),
+        )
+
+        ctl_spec = importlib.util.spec_from_file_location(
+            "harness_ctl_v072", REPO_ROOT / "remote-access" / "harness_ctl.py"
+        )
+        assert ctl_spec and ctl_spec.loader
+        harness_ctl = importlib.util.module_from_spec(ctl_spec)
+        ctl_spec.loader.exec_module(harness_ctl)
+
+        tun_spec = importlib.util.spec_from_file_location(
+            "tunnel_runner_v072", REPO_ROOT / "remote-access" / "tunnel_runner.py"
+        )
+        assert tun_spec and tun_spec.loader
+        tunnel_runner = importlib.util.module_from_spec(tun_spec)
+        tun_spec.loader.exec_module(tunnel_runner)
+
+        zero_byte_gemini_cfg = self.base / "mcp_config_0byte.json"
+        zero_byte_gemini_cfg.write_bytes(b"")  # Exact 0-byte trigger for Gemini.app error 4864
+        secret = "sec_" + "ab" * 32
+        env_f = self.base / ".env.v072"
+        env_f.write_text(
+            f"HARNESS_NODE_NAME=mac-arm64\n"
+            f"HARNESS_WORKSPACE={self.ws_a}\n"
+            f"HARNESS_MODE=code_writer\n"
+            f"HARNESS_PORT=18799\n"
+            f"HARNESS_URL_SECRET={secret}\n",
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            os.chmod(env_f, 0o600)
+
+        with redirect_stdout(io.StringIO()):
+            rc_fix = harness_ctl.main(
+                [
+                    "install-local-launcher",
+                    "--output-dir",
+                    str(self.base / "bin_v072"),
+                    "--env-file",
+                    str(env_f),
+                    "--write-gemini-config",
+                    "--gemini-config-path",
+                    str(zero_byte_gemini_cfg),
+                ]
+            )
+        self.assertEqual(rc_fix, 0)
+        repaired_json = json.loads(zero_byte_gemini_cfg.read_text(encoding="utf-8"))
+        self.assertIn("local-coding-harness", repaired_json["mcpServers"])
+
+        wb_json = self.base / "workbuddy_mcp.json"
+        wb_json.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "local-coding-harness": {
+                            "command": "/Users/demo/mcp/.venv/bin/python",
+                            "args": ["/Users/demo/mcp/src/harness_server.py", "--transport", "stdio", "--workspace", str(self.ws_a)],
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with redirect_stdout(io.StringIO()):
+            rc_sw = harness_ctl.main(
+                [
+                    "set-workspace",
+                    str(self.ws_b),
+                    "--env-file",
+                    str(env_f),
+                    "--client-json",
+                    str(wb_json),
+                    "--no-restart",
+                ]
+            )
+        self.assertEqual(rc_sw, 0)
+        self.assertEqual(harness_ctl.parse_env_file(env_f)["HARNESS_WORKSPACE"], str(self.ws_b))
+        wb_updated = json.loads(wb_json.read_text(encoding="utf-8"))
+        self.assertIn(str(self.ws_b), wb_updated["mcpServers"]["local-coding-harness"]["args"])
+
+        # 4. P1-3: `show-url --reveal` prints URL cleanly on stdout and security warning on stderr
+        out_rev, err_rev = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_rev), redirect_stderr(err_rev):
+            harness_ctl.main(["show-url", "--reveal", "--env-file", str(env_f), "--url-file", str(self.base / "none.url")])
+        self.assertIn(secret, out_rev.getvalue())
+        self.assertIn("SECURITY WARNING", err_rev.getvalue())
+
+        # 5. P1-4: `use-tunnel --proxy` & `tunnel_runner` inject proxy + `NO_PROXY=127.0.0.1,localhost,::1`
+        tunnel_f = self.base / "tunnel_v072.json"
+        relay_f = self.base / "relay_v072.json"
+        url_f = self.base / "current_url_v072.txt"
+        with redirect_stdout(io.StringIO()):
+            rc_ut = harness_ctl.main(
+                [
+                    "use-tunnel",
+                    "--provider",
+                    "cloudflare-quick",
+                    "--proxy",
+                    "http://127.0.0.1:7897",
+                    "--env-file",
+                    str(env_f),
+                    "--tunnel-file",
+                    str(tunnel_f),
+                    "--relay-file",
+                    str(relay_f),
+                    "--url-file",
+                    str(url_f),
+                ]
+            )
+        self.assertEqual(rc_ut, 0)
+        env_with_proxy = harness_ctl.parse_env_file(env_f)
+        self.assertEqual(env_with_proxy["HARNESS_TUNNEL_PROXY"], "http://127.0.0.1:7897")
+        self.assertIn("127.0.0.1", env_with_proxy["NO_PROXY"])
+
+        with mock.patch("shutil.which", return_value="/opt/homebrew/bin/cloudflared"):
+            _, child_env, _ = tunnel_runner.build_provider_command(
+                "cloudflare-quick",
+                {"provider": "cloudflare-quick"},
+                env_with_proxy,
+            )
+        self.assertEqual(child_env["HTTPS_PROXY"], "http://127.0.0.1:7897")
+        self.assertIn("127.0.0.1", child_env["NO_PROXY"])
+        self.assertIn("localhost", child_env["NO_PROXY"])
+
+        # Verify P1-3 `.env` 0644 permission audit & P2 moved `.venv` shebang mismatch detection
+        if os.name != "nt":
+            os.chmod(env_f, 0o644)
+            perm_warns = harness_ctl._audit_secret_file_permissions([env_f])
+            self.assertEqual(len(perm_warns), 1)
+            self.assertIn("chmod 600", perm_warns[0])
+            os.chmod(env_f, 0o600)
+
+            moved_repo = self.base / "moved_mcp_repo"
+            (moved_repo / ".venv" / "bin").mkdir(parents=True)
+            (moved_repo / ".venv" / "bin" / "pip").write_text(
+                "#!/Users/demo/WorkBuddy/local-coding-harness-mcp/.venv/bin/python\nimport sys\n",
+                encoding="utf-8",
+            )
+            venv_mismatch = harness_ctl._detect_moved_venv_mismatch(moved_repo)
+            self.assertIsNotNone(venv_mismatch)
+            self.assertIn("WorkBuddy", venv_mismatch or "")
+            self.assertIn("uv sync", venv_mismatch or "")
+
+        # 6. P1-4: `doctor` MUST FAIL when `cloudflare-quick` is configured without a live `current-url.txt`,
+        #    and MUST PASS all 6 checks (including authenticated `POST /<secret>/mcp` `initialize`) once live!
+        class _MockPublicHarnessHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/healthz":
+                    body = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/mcp":
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"unauthorized"}')
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self) -> None:
+                if self.path == f"/{secret}/mcp":
+                    length = int(self.headers.get("Content-Length") or "0")
+                    req_obj = json.loads(self.rfile.read(length).decode("utf-8"))
+                    resp_obj = {
+                        "jsonrpc": "2.0",
+                        "id": req_obj.get("id", 1),
+                        "result": {
+                            "protocolVersion": "2025-06-18",
+                            "serverInfo": {"name": "local-coding-harness", "version": "0.7.2"},
+                        },
+                    }
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(resp_obj).encode("utf-8"))
+                else:
+                    self.send_response(401)
+                    self.end_headers()
+
+        httpd = HTTPServer(("127.0.0.1", 0), _MockPublicHarnessHandler)
+        mock_port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            harness_ctl._upsert_single_env_key(env_f, "HARNESS_PORT", str(mock_port))
+            # Clear proxy to empty so mock localhost URL connects directly
+            harness_ctl._upsert_single_env_key(env_f, "HARNESS_TUNNEL_PROXY", "")
+            harness_ctl._upsert_single_env_key(env_f, "HTTPS_PROXY", "")
+            harness_ctl._upsert_single_env_key(env_f, "HTTP_PROXY", "")
+
+            # Without `current-url.txt`, doctor MUST FAIL Step 4 (catching dead cloudflare-quick tunnels!)
+            doc_fail_out, doc_fail_err = io.StringIO(), io.StringIO()
+            with mock.patch("shutil.which", return_value="/opt/homebrew/bin/cloudflared"), redirect_stdout(
+                doc_fail_out
+            ), redirect_stderr(doc_fail_err):
+                rc_doc_missing_url = harness_ctl.main(
+                    [
+                        "doctor",
+                        "--env-file",
+                        str(env_f),
+                        "--tunnel-file",
+                        str(tunnel_f),
+                        "--relay-file",
+                        str(relay_f),
+                        "--url-file",
+                        str(url_f),
+                    ]
+                )
+            self.assertEqual(rc_doc_missing_url, 1)
+            self.assertIn("[FAIL] 4. Public /healthz reachability", doc_fail_out.getvalue())
+
+            # Now publish live tunnel URL -> all 6 steps (including Step 6 MCP initialize) MUST PASS!
+            url_f.write_text(f"http://127.0.0.1:{mock_port}/{secret}/mcp\n", encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(url_f, 0o600)
+            doc_ok_out, doc_ok_err = io.StringIO(), io.StringIO()
+            with mock.patch("shutil.which", return_value="/opt/homebrew/bin/cloudflared"), redirect_stdout(
+                doc_ok_out
+            ), redirect_stderr(doc_ok_err):
+                rc_doc_ok = harness_ctl.main(
+                    [
+                        "doctor",
+                        "--env-file",
+                        str(env_f),
+                        "--tunnel-file",
+                        str(tunnel_f),
+                        "--relay-file",
+                        str(relay_f),
+                        "--url-file",
+                        str(url_f),
+                    ]
+                )
+            self.assertEqual(rc_doc_ok, 0, msg=doc_ok_out.getvalue() + "\n" + doc_ok_err.getvalue())
+            self.assertIn("[PASS] 6. Public MCP initialize handshake", doc_ok_out.getvalue())
+            self.assertIn("protocolVersion=2025-06-18", doc_ok_out.getvalue())
+            self.assertNotIn(secret, doc_ok_out.getvalue())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

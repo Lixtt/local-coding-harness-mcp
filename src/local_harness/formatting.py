@@ -161,9 +161,10 @@ def _fmt_view_file(res: dict[str, Any]) -> str:
             f"sha256:{str(res.get('sha256', ''))[:16]}{note}]"
         )
     if res.get("is_binary"):
+        note = f" | {res['note']}" if res.get("note") else ""
         return (
             f"[BINARY FILE: {path} | {res.get('size_bytes')} bytes | "
-            f"sha256:{str(res.get('sha256', ''))[:16]}]"
+            f"sha256:{str(res.get('sha256', ''))[:16]}{note}]"
         )
     if res.get("is_notebook"):
         nb_tag = f"notebook ({res.get('cell_count')} cells, {res.get('kernel_language')}) | "
@@ -176,8 +177,10 @@ def _fmt_view_file(res: dict[str, Any]) -> str:
         f"of {res.get('total_lines')} | {nb_tag}"
         f"sha256:{res.get('sha256')} | more_below={str(res.get('has_more_after', False)).lower()}]"
     )
+    note_line = f"[NOTE] {res['note']}\n" if res.get("note") else ""
     content = res.get("content") or ""
-    return f"{hdr}\n{content}" if content else hdr
+    body = f"{note_line}{content}".rstrip("\n")
+    return f"{hdr}\n{body}" if body else hdr
 
 
 def _fmt_read_files(res: dict[str, Any]) -> str:
@@ -192,14 +195,16 @@ def _fmt_read_files(res: dict[str, Any]) -> str:
             entries = item.get("entries") or []
             parts.append(f"=== {p} [DIR: {len(entries)} entries] ===\n" + "\n".join(entries))
         elif item.get("is_binary"):
-            parts.append(f"=== {p} [BINARY: {item.get('size_bytes')} bytes | sha256:{item.get('sha256')}] ===")
+            b_note = f" | {item['note']}" if item.get("note") else ""
+            parts.append(f"=== {p} [BINARY: {item.get('size_bytes')} bytes | sha256:{item.get('sha256')}{b_note}] ===")
         else:
             meta = (
                 f"lines {item.get('shown_start_line')}-{item.get('shown_end_line')} of {item.get('total_lines')} | "
                 f"{item.get('encoding')} {item.get('line_ending')} | sha256:{item.get('sha256')} | "
                 f"more_below={str(item.get('has_more_after', False)).lower()}"
             )
-            body = item.get("content") or ""
+            note_ln = f"[NOTE] {item['note']}\n" if item.get("note") else ""
+            body = f"{note_ln}{item.get('content') or ''}".rstrip("\n")
             parts.append(f"=== {p} ({meta}) ===\n{body}" if body else f"=== {p} ({meta}) ===")
     return "\n".join(parts)
 

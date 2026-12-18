@@ -18,7 +18,7 @@ description: Operate the user's local machine and Remote-SSH hosts as a full 14-
 ## 2. Navigate & Read Efficiently (`code_outline`, `grep_search`, `find_files`, `view_file`, `read_files`)
 - Jump to class/function definitions and call sites in one call with `code_outline(symbol="ClassName", include_references=True)` (use `symbol="ClassName."` to list class members), or map unfamiliar directories with `code_outline(path="src")`.
 - Batch slice reads in a single round-trip via `read_files(["src/a.py:40-120", "notes.pdf:1-80", "exp.ipynb:1-60"])`.
-- `view_file` natively parses `.pdf`, `.pptx`, `.docx`, `.xlsx`, renders clean `.ipynb` cells without base64 noise, returns multimodal `ImageContent` for `.png`/`.jpg`/`.webp`/`.gif`, and supports `stat_only=True`.
+- `view_file` natively parses `.pdf`, `.pptx`, `.docx`, `.xlsx` with stat-first size & 6s time-budget protection (preventing 20s MCP client timeouts), renders clean `.ipynb` cells without base64 noise, returns multimodal `ImageContent` for `.png`/`.jpg`/`.webp`/`.gif`, and supports `stat_only=True`. For targeted extraction on >15 MB PDFs or huge decks beyond the fast-preview pages, use `execute_bash` (`pypdf` page slices or `unzip -p deck.pptx ppt/slides/slideN.xml`).
 
 ## 3. Edit Safely, Diagnose Immediately & Rewind When Needed
 - Always read an existing file (`view_file` or `read_files`) in the same `session_id` before editing or overwriting it.

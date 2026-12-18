@@ -4,9 +4,10 @@
 Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py status
     python3 remote-access/harness_ctl.py show-url [--reveal]
-    python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
-    python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|/path]
-    python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh
+    python3 remote-access/harness_ctl.py set-workspace <path|auto|ssh://host/path> [--no-restart]
+    python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+    python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|env|/path] [--write-gemini-config]
+    python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh [--proxy http://127.0.0.1:7897]
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
     python3 remote-access/harness_ctl.py doctor
 """
@@ -20,6 +21,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import urllib.error
@@ -51,11 +53,17 @@ CLIENT_TARGETS = (
     "all",
     "web",
     "gemini-macos",
+    "workbuddy",
     "claude-code",
     "gemini-cli",
     "codex",
     "cursor",
     "claude-desktop",
+)
+SECRET_CREDENTIAL_WARNING = (
+    "[SECURITY WARNING] The unmasked URL embeds HARNESS_URL_SECRET, which grants OS-user command "
+    "execution rights. NEVER paste it into public chats, screenshots, or issues. Rotate immediately "
+    "via `python3 remote-access/bootstrap.py --force` if exposed."
 )
 PLACEHOLDER_SECRETS = {
     "sec_replace_with_random_path_key",
@@ -186,45 +194,79 @@ def read_pid_status(pid_file: Path) -> tuple[int | None, bool]:
         return None, False
 
 
+def _parse_json_or_sse_payload(raw_text: str) -> dict[str, Any] | None:
+    stripped = raw_text.strip()
+    if not stripped:
+        return None
+    try:
+        obj = json.loads(stripped)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    for ln in stripped.splitlines():
+        s_ln = ln.strip()
+        if s_ln.startswith("data:"):
+            cand = s_ln[5:].strip()
+            if cand.startswith("{"):
+                try:
+                    obj = json.loads(cand)
+                    if isinstance(obj, dict):
+                        return obj
+                except ValueError:
+                    continue
+    return None
+
+
 def fetch_json_or_status(
     url: str,
     *,
     bypass_proxy: bool = False,
+    proxy_url: str | None = None,
     timeout: float = 6.0,
+    method: str = "GET",
+    body_bytes: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    attempts = [True] if bypass_proxy else [False, True]
+    if bypass_proxy:
+        attempt_handlers: list[list[Any]] = [[urllib.request.ProxyHandler({})]]
+    elif proxy_url and proxy_url.strip():
+        p_clean = proxy_url.strip()
+        attempt_handlers = [
+            [urllib.request.ProxyHandler({"http": p_clean, "https": p_clean})],
+            [],
+            [urllib.request.ProxyHandler({})],
+        ]
+    else:
+        attempt_handlers = [[], [urllib.request.ProxyHandler({})]]
+
+    headers = {
+        "User-Agent": "LocalCodingHarness-Doctor/0.7",
+        "Accept": "application/json, text/event-stream",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
     last_err: str | None = None
-    for no_proxy in attempts:
-        handlers: list[Any] = [urllib.request.ProxyHandler({})] if no_proxy else []
+    for handlers in attempt_handlers:
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(
             url,
-            headers={
-                "User-Agent": "LocalCodingHarness-Doctor/0.5",
-                "Accept": "application/json, text/event-stream",
-            },
-            method="GET",
+            data=body_bytes,
+            headers=headers,
+            method=method,
         )
         try:
             with opener.open(req, timeout=timeout) as resp:
                 status = getattr(resp, "status", 200)
-                raw = resp.read(16_384).decode("utf-8", errors="replace")
-                try:
-                    parsed = json.loads(raw) if raw.strip() else None
-                except ValueError:
-                    parsed = None
-                return status, parsed, None
+                raw = resp.read(32_768).decode("utf-8", errors="replace")
+                return status, _parse_json_or_sse_payload(raw), None
         except urllib.error.HTTPError as exc:
             raw_err = ""
             try:
                 raw_err = exc.read(8192).decode("utf-8", errors="replace")
             except Exception:
                 pass
-            try:
-                parsed_err = json.loads(raw_err) if raw_err.strip() else None
-            except ValueError:
-                parsed_err = None
-            return exc.code, parsed_err, None
+            return exc.code, _parse_json_or_sse_payload(raw_err), None
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
     return None, None, last_err
@@ -393,6 +435,7 @@ def cmd_show_url(args: argparse.Namespace) -> int:
         return 1
 
     if args.reveal:
+        print(SECRET_CREDENTIAL_WARNING, file=sys.stderr)
         print(full_url)
     else:
         print(mask_connector_url(full_url, secret))
@@ -439,6 +482,12 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         _upsert_single_env_key(env_path, "CLOUDFLARE_TUNNEL_TOKEN", args.cf_tunnel_token.strip())
     if args.ngrok_authtoken and args.ngrok_authtoken.strip():
         _upsert_single_env_key(env_path, "NGROK_AUTHTOKEN", args.ngrok_authtoken.strip())
+    if getattr(args, "proxy", None) is not None:
+        p_val = str(args.proxy).strip()
+        _upsert_single_env_key(env_path, "HARNESS_TUNNEL_PROXY", p_val)
+        _upsert_single_env_key(env_path, "HTTPS_PROXY", p_val)
+        _upsert_single_env_key(env_path, "HTTP_PROXY", p_val)
+        _upsert_single_env_key(env_path, "NO_PROXY", "127.0.0.1,localhost,::1")
 
     if prov == "none":
         tunnel_path.unlink(missing_ok=True)
@@ -506,12 +555,14 @@ def cmd_client_config(args: argparse.Namespace) -> int:
         if pub_base:
             remote_url = f"{pub_base}/{shown_secret}/mcp"
 
+    # Use `--workspace env` by default so stdio clients dynamically read `.env` (`HARNESS_WORKSPACE`)
+    # as a single source of truth — `harness_ctl.py set-workspace` updates all clients at once!
     stdio_args = [
         server_script,
         "--transport",
         "stdio",
         "--workspace",
-        ws,
+        "env",
         "--mode",
         mode,
         "--node-name",
@@ -530,6 +581,8 @@ def cmd_client_config(args: argparse.Namespace) -> int:
     target = args.client
 
     sections: list[str] = []
+    if args.reveal:
+        sections.append(f"{SECRET_CREDENTIAL_WARNING}\n(Configured default workspace in .env: {ws})")
     if target in ("all", "web"):
         url_to_show = remote_url or f"<start cloudflare-quick / ngrok / tailscale tunnel first; local URL is {local_http_url}>"
         sections.append(
@@ -542,15 +595,20 @@ def cmd_client_config(args: argparse.Namespace) -> int:
         skill_path = PROJECT_ROOT / "skills" / "local-coding-harness" / "SKILL.md"
         sections.append(
             "=== [Gemini for macOS App (Task Mode, macOS 15+) — Zero-Tunnel Local MCP] ===\n"
-            "1. Install sandbox-friendly launcher into ~/.local/bin (run once):\n"
-            "   python3 remote-access/harness_ctl.py install-local-launcher\n"
-            "2. In Gemini for macOS: Customise -> Connectors -> + Custom -> Local MCP:\n"
+            "1. Install launcher & auto-populate ~/.gemini/config/mcp_config.json (fixes 0-byte 4864 error):\n"
+            "   python3 remote-access/harness_ctl.py install-local-launcher --write-gemini-config\n"
+            "2. In Gemini.app: Customise -> Connectors -> + Custom -> Local MCP:\n"
             f"   Name       : Local Coding Harness ({node_name})\n"
             "   Description: Local & Remote-SSH Coding Harness IDE (14 tools: AST outline, diagnostics, multi-file patch, checkpoints/undo, PTY & SSH)\n"
             f"   Command    : {launcher_path}\n"
-            "   (Tick 'Allow full file access' if you want cross-folder, ~/Downloads, ~/Desktop, or ~/.ssh Remote-SSH access.)\n"
+            "   IMPORTANT  : Enable 'Allow full file access' (Seatbelt allowAllFileReads/Writes/Executes) — an empty sandbox causes immediate exit (StdioMCPClientError code=3)!\n"
             f"3. Optional: paste `{skill_path}` into Customise -> Skills so Gemini auto-reminds you to switch to Task mode.\n"
-            "4. Start a chat, switch from Chat to Task mode (⌘. below the prompt box), and pick your repo via the Folders chip!"
+            "4. Start a chat, switch from Chat to Task mode (⌘. below the prompt box) or @-mention the server, and pick your repo via the Folders chip!"
+        )
+    if target in ("all", "workbuddy"):
+        sections.append(
+            "=== [WorkBuddy (~/.workbuddy/mcp.json) — Zero-VPS Local stdio (tracks .env workspace)] ===\n"
+            + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
         )
     if target in ("all", "claude-code"):
         quoted_args = " ".join(f'"{a}"' if " " in a else a for a in stdio_args)
@@ -661,15 +719,207 @@ def install_local_launcher(
     }
 
 
+def upsert_mcp_json_config(
+    config_path: Path,
+    server_key: str,
+    server_entry: dict[str, Any],
+) -> str:
+    """
+    Safely create or update `mcpServers[server_key]` inside a client JSON config
+    (automatically repairing 0-byte empty files that cause Gemini.app decode error `4864`).
+    """
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    status = "created"
+    root_obj: dict[str, Any] = {}
+    if config_path.is_file():
+        raw = config_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+        if not raw:
+            status = "repaired-empty-0byte"
+        else:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                root_obj = parsed
+                status = "updated"
+    mcp_servers = root_obj.get("mcpServers")
+    if not isinstance(mcp_servers, dict):
+        mcp_servers = {}
+        root_obj["mcpServers"] = mcp_servers
+    mcp_servers[server_key] = server_entry
+    config_path.write_text(json.dumps(root_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return status
+
+
 def cmd_install_local_launcher(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
     info = install_local_launcher(out_dir, env_path=env_path, workspace_mode=args.workspace)
     print(f"Installed Local MCP stdio launcher: {info['launcher_path']}")
-    print(f"  Workspace mode : {info['workspace_mode']} ('auto' follows Gemini for macOS Task Folders chip / client cwd)")
+    print(f"  Workspace mode : {info['workspace_mode']} ('auto' follows Gemini.app Task Folders chip; 'env' tracks .env)")
     print(f"  Python runtime : {info['python_bin']}")
-    print("\nPaste this exact Command into Gemini for macOS (Customise -> Connectors -> + Custom -> Local MCP):")
+    if getattr(args, "write_gemini_config", False):
+        g_cfg = (
+            Path(args.gemini_config_path).expanduser().resolve()
+            if getattr(args, "gemini_config_path", None)
+            else (Path.home() / ".gemini" / "config" / "mcp_config.json")
+        )
+        act = upsert_mcp_json_config(
+            g_cfg,
+            "local-coding-harness",
+            {"command": info["launcher_path"], "args": []},
+        )
+        print(f"  Gemini config  : {act} {g_cfg}")
+    print("\nPaste this exact Command into Gemini.app (Customise -> Connectors -> + Custom -> Local MCP):")
     print(f"  {info['launcher_path']}")
+    print("  (Remember to enable 'Allow full file access' in the connector's sandbox settings to avoid StdioMCPClientError code=3!)")
+    return 0
+
+
+def _sync_workspace_in_client_json(json_path: Path, new_workspace: str) -> bool:
+    if not json_path.is_file():
+        return False
+    raw = json_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(data, dict) or not isinstance(data.get("mcpServers"), dict):
+        return False
+    changed = False
+    for srv_name, entry in data["mcpServers"].items():
+        if not isinstance(entry, dict):
+            continue
+        cmd_str = str(entry.get("command") or "")
+        args_list = entry.get("args")
+        if not isinstance(args_list, list):
+            continue
+        is_harness = (
+            "local-coding-harness" in srv_name.lower()
+            or "harness" in srv_name.lower()
+            or "harness_server.py" in " ".join(str(x) for x in [cmd_str, *args_list])
+        )
+        if not is_harness:
+            continue
+        for idx, tok in enumerate(args_list):
+            if tok == "--workspace" and idx + 1 < len(args_list):
+                if args_list[idx + 1] not in ("auto", new_workspace):
+                    args_list[idx + 1] = new_workspace
+                    changed = True
+            elif isinstance(tok, str) and tok.startswith("--workspace="):
+                cur_val = tok.split("=", 1)[1]
+                if cur_val not in ("auto", new_workspace):
+                    args_list[idx] = f"--workspace={new_workspace}"
+                    changed = True
+    if changed:
+        json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return changed
+
+
+def _restart_local_http_service_if_active() -> str | None:
+    if sys.platform == "darwin" and shutil.which("launchctl"):
+        uid = os.getuid()
+        lbl = f"gui/{uid}/com.local.coding-harness-mcp"
+        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, check=False)
+        if chk.returncode == 0:
+            rk = subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, check=False)
+            if rk.returncode == 0:
+                return f"restarted macOS LaunchAgent ({lbl})"
+    elif os.name != "nt" and shutil.which("systemctl"):
+        chk = subprocess.run(
+            ["systemctl", "--user", "is-active", "local-harness-mcp.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if chk.returncode == 0 and chk.stdout.strip() == "active":
+            if shutil.which("systemd-run"):
+                subprocess.run(
+                    [
+                        "systemd-run",
+                        "--user",
+                        "--on-active=1s",
+                        "--timer-property=AccuracySec=100ms",
+                        "systemctl",
+                        "--user",
+                        "restart",
+                        "local-harness-mcp.service",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                return "scheduled 1s hot-reload of systemd local-harness-mcp.service"
+    return None
+
+
+def cmd_set_workspace(args: argparse.Namespace) -> int:
+    """One-command workspace switcher updating `.env`, local client JSONs, launcher, and daemon."""
+    raw_ws = str(args.workspace).strip()
+    if not raw_ws:
+        print("Error: workspace path cannot be empty.", file=sys.stderr)
+        return 2
+
+    if raw_ws.lower() == "auto" or raw_ws.lower().startswith("ssh://"):
+        resolved_ws = raw_ws
+    else:
+        cand = Path(raw_ws).expanduser().resolve()
+        if not cand.is_dir():
+            print(f"Error: workspace directory does not exist: {cand}", file=sys.stderr)
+            return 2
+        resolved_ws = str(cand)
+
+    cfg_ns = argparse.Namespace(
+        env_file=args.env_file,
+        workspace=resolved_ws if resolved_ws.lower() != "auto" else None,
+        mode=None,
+        port=None,
+        node_name=None,
+        enable_cli_dispatch=None,
+        annotation_profile=None,
+    )
+    env_path = Path(args.env_file).resolve()
+    if resolved_ws.lower() == "auto":
+        _upsert_single_env_key(env_path, "HARNESS_WORKSPACE", "auto")
+        print(f"Updated {env_path} (HARNESS_WORKSPACE=auto).")
+    else:
+        rc = cmd_configure(cfg_ns)
+        if rc != 0:
+            return rc
+
+    synced_files: list[str] = []
+    if not getattr(args, "no_sync_clients", False):
+        candidate_jsons = [
+            Path.home() / ".workbuddy" / "mcp.json",
+            Path.home() / ".gemini" / "config" / "mcp_config.json",
+            Path.home() / ".gemini" / "settings.json",
+        ]
+        for extra_p in getattr(args, "client_json", None) or []:
+            candidate_jsons.append(Path(extra_p).expanduser().resolve())
+        for jp in candidate_jsons:
+            if _sync_workspace_in_client_json(jp, resolved_ws):
+                synced_files.append(str(jp))
+
+        default_launcher = Path.home() / ".local" / "bin" / (
+            "local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp"
+        )
+        if default_launcher.is_file():
+            txt_ln = default_launcher.read_text(encoding="utf-8", errors="replace")
+            if "--workspace 'auto'" not in txt_ln and '--workspace "auto"' not in txt_ln:
+                install_local_launcher(default_launcher.parent, env_path=env_path, workspace_mode="env")
+                synced_files.append(str(default_launcher))
+
+    if synced_files:
+        print("Synced client config(s): " + ", ".join(synced_files))
+
+    if not getattr(args, "no_restart", False):
+        restarted = _restart_local_http_service_if_active()
+        if restarted:
+            print(f"Service reload         : {restarted}")
+
+    print(
+        f"Tip: You can also switch workspaces live inside any chat without restarting via `harness_init(workspace={resolved_ws!r})`."
+    )
     return 0
 
 
@@ -765,6 +1015,76 @@ def cmd_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_secret_file_permissions(paths: list[Path]) -> list[str]:
+    """Return human-readable warnings for POSIX secret files with group/world read bits (`mode & 0o077`)."""
+    if os.name == "nt":
+        return []
+    warnings: list[str] = []
+    for p in paths:
+        if not p.is_file():
+            continue
+        # Skip WSL2 DrvFs Windows automounts (`/mnt/c/...`, `/mnt/d/...`) where NTFS reports 0o777
+        p_str = str(p)
+        if p_str.startswith("/mnt/") and len(p_str) > 7 and p_str[6] == "/":
+            continue
+        try:
+            mode = stat.S_IMODE(p.stat().st_mode)
+            if mode & 0o077:
+                warnings.append(f"{p.name}={oct(mode)} (run `chmod 600 {p}`)")
+        except OSError:
+            pass
+    return warnings
+
+
+def _detect_moved_venv_mismatch(project_root: Path) -> str | None:
+    """Detect if the repository directory was moved/copied after creating `.venv` (stale shebangs in `.venv/bin`)."""
+    if os.name == "nt":
+        return None
+    bin_dir = project_root / ".venv" / "bin"
+    if not bin_dir.is_dir():
+        return None
+    expected_prefix = str((project_root / ".venv").resolve())
+    for script_name in ("local-harness-mcp", "local-coding-harness-mcp", "pip", "uvicorn", "fastmcp"):
+        sp = bin_dir / script_name
+        if not sp.is_file() or sp.is_symlink():
+            continue
+        try:
+            first_line = sp.read_bytes()[:256].splitlines()[0].decode("utf-8", errors="replace")
+        except Exception:
+            continue
+        if first_line.startswith("#!") and "/.venv/bin/python" in first_line:
+            shebang_py = first_line[2:].strip().split()[0]
+            if not shebang_py.startswith(expected_prefix):
+                return (
+                    f".venv script '{script_name}' references moved path '{shebang_py}' "
+                    f"(current repo is '{project_root}'); rebuild via `rm -rf .venv && uv sync --no-install-project`"
+                )
+    return None
+
+
+def _detect_outbound_proxy(env: dict[str, str]) -> tuple[str | None, str]:
+    proxy = (
+        env.get("HARNESS_TUNNEL_PROXY")
+        or env.get("HTTPS_PROXY")
+        or env.get("https_proxy")
+        or env.get("ALL_PROXY")
+        or env.get("HTTP_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("ALL_PROXY")
+        or os.environ.get("HTTP_PROXY")
+        or ""
+    ).strip() or None
+    no_proxy = (
+        env.get("NO_PROXY")
+        or env.get("no_proxy")
+        or os.environ.get("NO_PROXY")
+        or os.environ.get("no_proxy")
+        or ""
+    ).strip()
+    return proxy, no_proxy
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     relay_path = Path(args.relay_file).resolve()
@@ -814,7 +1134,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "HARNESS_URL_SECRET / HARNESS_AUTH_TOKEN is missing, too short (<16 chars), or still set to a placeholder.",
         )
         failures += 1
-    elif not ws_str or (not ws_str.lower().startswith("ssh://") and not Path(ws_str).expanduser().is_dir()):
+    elif not ws_str or (
+        ws_str.lower() != "auto"
+        and not ws_str.lower().startswith("ssh://")
+        and not Path(ws_str).expanduser().is_dir()
+    ):
         emit(
             "FAIL",
             "1. .env & secret integrity",
@@ -822,12 +1146,27 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         failures += 1
     else:
+        env_perm_warns = _audit_secret_file_permissions([env_path])
+        aux_perm_warns = _audit_secret_file_permissions([url_path, tunnel_path, relay_path])
+        venv_warn = _detect_moved_venv_mismatch(PROJECT_ROOT)
         node_label = env.get("HARNESS_NODE_NAME") or platform.node() or "default"
-        emit(
-            "PASS",
-            "1. .env & secret integrity",
-            f"Valid configuration (node={node_label}, workspace={ws_str}, port={port}, secret=present/redacted)",
-        )
+        if env_perm_warns:
+            failures += 1
+            emit(
+                "FAIL",
+                "1. .env & secret integrity",
+                f"Insecure .env permissions detected: {', '.join(env_perm_warns)}",
+            )
+        else:
+            advisories = [*aux_perm_warns]
+            if venv_warn:
+                advisories.append(venv_warn)
+            adv_suffix = f" [WARN: {'; '.join(advisories)}]" if advisories else ""
+            emit(
+                "PASS",
+                "1. .env & secret integrity",
+                f"Valid configuration & 0600 .env permissions (node={node_label}, workspace={ws_str}, port={port}){adv_suffix}",
+            )
 
     # Step 2: Local loopback /healthz
     local_health_url = f"http://127.0.0.1:{port}/healthz"
@@ -872,13 +1211,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
         return 0 if failures == 0 else 1
 
-    # Step 3: Active tunnel provider prerequisites (zero-VPS or VPS SSH)
+    # Step 3: Active tunnel provider & outbound proxy prerequisites (zero-VPS or VPS SSH)
+    detected_proxy, detected_no_proxy = _detect_outbound_proxy(env)
+    proxy_info = (
+        f"proxy={detected_proxy}, NO_PROXY={detected_no_proxy or '(auto-added by tunnel_runner)'}"
+        if detected_proxy
+        else "proxy=none (direct)"
+    )
     active_tcfg = resolve_active_tunnel_config(tunnel_path, relay_path)
     if active_tcfg is None:
-        emit("SKIP", "3. Tunnel provider check", "Local-only mode (no tunnel.json or relay.json configured)")
+        emit("SKIP", "3. Tunnel & proxy check", f"Local-only mode (no tunnel.json or relay.json configured; {proxy_info})")
     elif active_tcfg.get("provider") == "invalid":
         failures += 1
-        emit("FAIL", "3. Tunnel provider check", f"Invalid {active_tcfg.get('_source')}: {active_tcfg.get('_error')}")
+        emit("FAIL", "3. Tunnel & proxy check", f"Invalid {active_tcfg.get('_source')}: {active_tcfg.get('_error')}")
     elif active_tcfg.get("provider") in ("cloudflare-quick", "cloudflare-named"):
         prov = active_tcfg["provider"]
         cf_bin = shutil.which("cloudflared") or (
@@ -888,12 +1233,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         )
         if not cf_bin:
             failures += 1
-            emit("FAIL", "3. Tunnel provider check", f"Provider '{prov}' requires `cloudflared` in PATH or tools/.")
+            emit("FAIL", "3. Tunnel & proxy check", f"Provider '{prov}' requires `cloudflared` in PATH or tools/.")
         elif prov == "cloudflare-named" and not (env.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip():
             failures += 1
-            emit("FAIL", "3. Tunnel provider check", "Provider 'cloudflare-named' requires CLOUDFLARE_TUNNEL_TOKEN in .env.")
+            emit("FAIL", "3. Tunnel & proxy check", "Provider 'cloudflare-named' requires CLOUDFLARE_TUNNEL_TOKEN in .env.")
         else:
-            emit("PASS", "3. Tunnel provider check", f"Zero-VPS provider '{prov}' ready (`cloudflared` found)")
+            emit("PASS", "3. Tunnel & proxy check", f"Zero-VPS provider '{prov}' ready (`cloudflared` found; {proxy_info})")
     elif active_tcfg.get("provider") == "ngrok":
         ng_bin = shutil.which("ngrok") or (
             str(PROJECT_ROOT / "tools" / ("ngrok.exe" if os.name == "nt" else "ngrok"))
@@ -969,10 +1314,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         emit("SKIP", "3. Tunnel provider check", "No tunnel configured")
 
-    # Step 4 & 5: Public /healthz and unauthenticated /mcp -> 401
+    # Step 4, 5 & 6: Public /healthz, unauthenticated /mcp -> 401, and authenticated MCP `initialize`
     public_base = resolve_public_base_url(relay_path, url_path, secret, tunnel_path)
     if not public_base:
-        emit("SKIP", "4. Public /healthz reachability", "No public_base_url or active current-url.txt configured")
+        if active_tcfg is not None and active_tcfg.get("provider") != "invalid":
+            failures += 1
+            emit(
+                "FAIL",
+                "4. Public /healthz reachability",
+                f"Tunnel provider '{active_tcfg.get('provider')}' is configured, but no live URL exists in {url_path.name} yet! "
+                "Check `tunnel_runner.py` logs (if behind a firewall/GFW, pass `--proxy http://127.0.0.1:<port>` to `use-tunnel`).",
+            )
+        else:
+            emit("SKIP", "4. Public /healthz reachability", "Local-only mode (no public tunnel configured)")
         m_code, _, m_err = fetch_json_or_status(
             f"http://127.0.0.1:{port}/mcp",
             bypass_proxy=True,
@@ -991,23 +1345,35 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "5. Unauthenticated /mcp gate",
                 f"Expected HTTP 401 on local /mcp without secret, got {m_err or f'HTTP {m_code}'}",
             )
+        emit("SKIP", "6. Public MCP initialize handshake", "Skipped (no active public URL)")
     else:
         pub_health_url = f"{public_base}/healthz"
-        p_code, p_json, p_err = fetch_json_or_status(pub_health_url, bypass_proxy=False, timeout=10.0)
+        p_code, p_json, p_err = fetch_json_or_status(
+            pub_health_url,
+            bypass_proxy=False,
+            proxy_url=detected_proxy,
+            timeout=10.0,
+        )
         if p_code == 200 and isinstance(p_json, dict) and p_json.get("status") == "ok":
             minimized = set(p_json.keys()) == {"status"}
             fp_note = "fingerprint-minimized" if minimized else "legacy metadata exposed"
             emit("PASS", "4. Public /healthz reachability", f"{pub_health_url} -> HTTP 200 ({fp_note})")
         else:
             failures += 1
+            proxy_hint = "" if detected_proxy else " (Tip: if direct outbound HTTPS is blocked, configure `--proxy http://127.0.0.1:<port>`)"
             emit(
                 "FAIL",
                 "4. Public /healthz reachability",
-                f"{pub_health_url} failed ({p_err or f'HTTP {p_code}'}). Check relay tunnel and VPS Caddy/firewall.",
+                f"{pub_health_url} failed ({p_err or f'HTTP {p_code}'}). Check tunnel_runner and outbound network{proxy_hint}.",
             )
 
         pub_mcp_url = f"{public_base}/mcp"
-        u_code, _, u_err = fetch_json_or_status(pub_mcp_url, bypass_proxy=False, timeout=10.0)
+        u_code, _, u_err = fetch_json_or_status(
+            pub_mcp_url,
+            bypass_proxy=False,
+            proxy_url=detected_proxy,
+            timeout=10.0,
+        )
         if u_code == 401:
             emit(
                 "PASS",
@@ -1020,6 +1386,47 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "FAIL",
                 "5. Public unauthenticated /mcp gate",
                 f"Expected HTTP 401 from {pub_mcp_url} without secret, got {u_err or f'HTTP {u_code}'}",
+            )
+
+        # Step 6: Real end-to-end authenticated MCP `initialize` POST over the public tunnel URL!
+        auth_mcp_url = f"{public_base}/{secret}/mcp" if secret else pub_mcp_url
+        init_headers: dict[str, str] = {"Content-Type": "application/json"}
+        if token and not secret:
+            init_headers["Authorization"] = f"Bearer {token}"
+        init_payload = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "harness-doctor", "version": "0.7.2"},
+                },
+            }
+        ).encode("utf-8")
+        i_code, i_json, i_err = fetch_json_or_status(
+            auth_mcp_url,
+            bypass_proxy=False,
+            proxy_url=detected_proxy,
+            timeout=12.0,
+            method="POST",
+            body_bytes=init_payload,
+            extra_headers=init_headers,
+        )
+        proto_ver = ((i_json or {}).get("result") or {}).get("protocolVersion") if isinstance(i_json, dict) else None
+        if i_code == 200 and proto_ver:
+            emit(
+                "PASS",
+                "6. Public MCP initialize handshake",
+                f"{mask_connector_url(auth_mcp_url, secret)} -> HTTP 200 (protocolVersion={proto_ver})",
+            )
+        else:
+            failures += 1
+            emit(
+                "FAIL",
+                "6. Public MCP initialize handshake",
+                f"End-to-end initialize POST to {mask_connector_url(auth_mcp_url, secret)} failed ({i_err or f'HTTP {i_code}'}).",
             )
 
     if failures == 0:
@@ -1049,10 +1456,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_url = sub.add_parser("show-url", parents=[common], help="print MCP connector URL (redacted unless --reveal)")
     p_url.add_argument("--reveal", action="store_true", help="reveal the full plaintext HARNESS_URL_SECRET in URL")
 
+    p_sw = sub.add_parser(
+        "set-workspace",
+        parents=[common],
+        help="switch default HARNESS_WORKSPACE across .env, local client JSONs, launcher, and active HTTP daemon",
+    )
+    p_sw.add_argument("workspace", help="new workspace path, 'auto', or 'ssh://<host>/<path>'")
+    p_sw.add_argument("--no-restart", action="store_true", help="do not restart running launchd/systemd HTTP service")
+    p_sw.add_argument("--no-sync-clients", action="store_true", help="only update .env without syncing local client JSONs")
+    p_sw.add_argument("--client-json", action="append", help="additional client mcp.json path(s) to sync")
+
     p_cc = sub.add_parser(
         "client-config",
         parents=[common],
-        help="print ready-to-paste client configs (Gemini for macOS, Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
+        help="print ready-to-paste client configs (Gemini for macOS, WorkBuddy, Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
     )
     p_cc.add_argument("--client", choices=CLIENT_TARGETS, default="all", help="target client (default: all)")
     p_cc.add_argument("--reveal", action="store_true", help="reveal full HARNESS_URL_SECRET in HTTP URLs")
@@ -1068,6 +1485,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="'auto' (follow Gemini macOS Task Folders chip / client cwd, default), 'env' (.env HARNESS_WORKSPACE), or explicit path",
     )
+    p_ln.add_argument(
+        "--write-gemini-config",
+        action="store_true",
+        help="also create/update ~/.gemini/config/mcp_config.json (auto-repairs 0-byte empty file 4864 error)",
+    )
+    p_ln.add_argument("--gemini-config-path", help=argparse.SUPPRESS)
 
     p_tun = sub.add_parser(
         "use-tunnel",
@@ -1080,6 +1503,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tun.add_argument("--remote-port", type=int, default=18765, help="VPS loopback port when --provider vps-ssh")
     p_tun.add_argument("--cf-tunnel-token", help="Cloudflare Named Tunnel token (saved privately to .env)")
     p_tun.add_argument("--ngrok-authtoken", help="ngrok authtoken (saved privately to .env)")
+    p_tun.add_argument(
+        "--proxy",
+        help="outbound HTTP/SOCKS5 proxy URL for cloudflared/doctor (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1)",
+    )
 
     p_cfg = sub.add_parser("configure", parents=[common], help="update .env settings while preserving secrets")
     p_cfg.add_argument("--workspace", help="new default HARNESS_WORKSPACE directory")
@@ -1111,6 +1538,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if cmd == "show-url":
         return cmd_show_url(args)
+    if cmd == "set-workspace":
+        return cmd_set_workspace(args)
     if cmd == "client-config":
         return cmd_client_config(args)
     if cmd == "install-local-launcher":

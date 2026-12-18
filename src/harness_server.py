@@ -9,7 +9,7 @@
 # ]
 # ///
 """
-Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.7.1)
+Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.7.2)
 =================================================================================
 Modular implementation resides in `src/local_harness/`. This entrypoint preserves
 100% CLI, service-runner (`src/harness_server.py`), and `from harness_server import ...`
@@ -91,6 +91,7 @@ from local_harness import (  # noqa: E402, F401
     parse_structured_operations,
     parse_v4a_patch,
     parse_windows_wsl_unc_path,
+    render_document_file,
     render_document_view,
     resolve_default_workspace,
     resolve_skill_virtual_path,

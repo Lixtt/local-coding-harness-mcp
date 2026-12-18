@@ -8,11 +8,12 @@ import os
 import re
 import shutil
 import stat
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view
+from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_file, render_document_view
 from .diagnostics import check_buffer_syntax
 from .encoding import decode_text_bytes, encode_text_bytes
 from .exceptions import IS_WINDOWS, HarnessError
@@ -32,6 +33,100 @@ from .session import CheckpointFileEntry
 _INLINE_SLICE_SPEC_RE = re.compile(
     r"^(.+?)(?::(\d+)(?:-(\d+))?|#L?(\d+)(?:-L?(\d+))?)$"
 )
+
+MAX_INLINE_TEXT_BYTES = int(
+    max(0.5, float(os.environ.get("HARNESS_MAX_VIEW_TEXT_MB", "2.0") or "2.0")) * 1024 * 1024
+)
+MAX_INLINE_NOTEBOOK_BYTES = int(
+    max(2.0, float(os.environ.get("HARNESS_MAX_VIEW_IPYNB_MB", "12.0") or "12.0")) * 1024 * 1024
+)
+
+
+def _stream_large_file_or_binary_guard(
+    target: Path,
+    rel: str,
+    size_bytes: int,
+    *,
+    start_line: int | None,
+    end_line: int | None,
+    max_lines: int,
+) -> dict[str, Any]:
+    """
+    Fast pre-`read_bytes()` handler for files exceeding `MAX_INLINE_TEXT_BYTES` (default 2 MiB):
+    - Binary files return instant `<1ms` metadata without reading payload bytes.
+    - Large text/log/CSV files stream ONLY the requested `[start_line..end_line]` slice within a 1.8s budget.
+    """
+    mb_str = f"{size_bytes / (1024 * 1024):.1f} MB"
+    cap_mb_str = f"{MAX_INLINE_TEXT_BYTES / (1024 * 1024):.1f} MB"
+    with target.open("rb") as fh:
+        head = fh.read(8192)
+    if b"\x00" in head[:4096] or decode_text_bytes(head) is None:
+        return {
+            "path": rel,
+            "is_binary": True,
+            "is_oversized": True,
+            "size_bytes": size_bytes,
+            "sha256": f"skipped({size_bytes}B)",
+            "note": (
+                f"Large binary file ({mb_str} > {cap_mb_str} inline cap); skipped full read to prevent "
+                "20s MCP client timeout. Use stat_only=True or execute_bash."
+            ),
+        }
+
+    uses_crlf = b"\r\n" in head
+    s = max(1, start_line or 1)
+    cap = max(1, min(max_lines, 800))
+    target_end = min(s + cap - 1, max(s, end_line)) if end_line is not None else (s + cap - 1)
+
+    selected: list[str] = []
+    line_idx = 0
+    bytes_scanned = 0
+    max_scan_bytes = 32 * 1024 * 1024
+    deadline = time.monotonic() + 1.8
+    has_more = False
+
+    with target.open("rb") as fh:
+        for raw_ln in fh:
+            line_idx += 1
+            bytes_scanned += len(raw_ln)
+            if s <= line_idx <= target_end:
+                selected.append(raw_ln.decode("utf-8", errors="replace").rstrip("\r\n"))
+            elif line_idx > target_end:
+                has_more = True
+                break
+            if bytes_scanned >= max_scan_bytes or (line_idx % 2000 == 0 and time.monotonic() >= deadline):
+                has_more = True
+                break
+
+    if not selected:
+        numbered = ""
+        s_out, e_out = (0, 0) if line_idx == 0 else (min(s, line_idx), line_idx)
+    else:
+        s_out = s
+        e_out = s + len(selected) - 1
+        width = len(str(max(e_out, 1)))
+        numbered = "\n".join(
+            f"{idx:>{width}} | {ln}" for idx, ln in enumerate(selected, start=s_out)
+        )
+
+    return {
+        "path": rel,
+        "is_oversized": True,
+        "size_bytes": size_bytes,
+        "total_lines": line_idx,
+        "shown_start_line": s_out,
+        "shown_end_line": e_out,
+        "has_more_after": has_more,
+        "encoding": f"utf-8 (streamed, {mb_str})",
+        "line_ending": "CRLF" if uses_crlf else "LF",
+        "sha256": f"skipped({size_bytes}B)",
+        "note": (
+            f"Large text file ({mb_str} > {cap_mb_str} inline cap): streamed lines {s_out}-{e_out} "
+            "directly without loading full file into RAM (edit read-lock skipped). "
+            "Use grep_search or execute_bash (sed/head/tail/python) for bulk processing."
+        ),
+        "content": numbered,
+    }
 
 
 def _split_inline_line_slice(raw_spec: str) -> tuple[str, int | None, int | None]:
@@ -72,6 +167,16 @@ class FileOperationsMixin:
             if cand_spill.is_absolute() and cand_spill.is_file():
                 try:
                     if is_path_within(cand_spill.resolve(), sess.spill_dir.resolve(), windows_semantics=self.is_windows):
+                        sp_stat = cand_spill.stat()
+                        if sp_stat.st_size > MAX_INLINE_TEXT_BYTES:
+                            return _stream_large_file_or_binary_guard(
+                                cand_spill,
+                                str(cand_spill),
+                                sp_stat.st_size,
+                                start_line=start_line,
+                                end_line=end_line,
+                                max_lines=max_lines,
+                            )
                         raw_sp = cand_spill.read_bytes()
                         return self._render_raw_file_projection(
                             rel=str(cand_spill),
@@ -109,9 +214,124 @@ class FileOperationsMixin:
                 "entries": entries[:500],
             }
 
+        fstat = target.stat()
+        ext_low = target.suffix.lower()
+
+        # 0. Pre-`read_bytes()` fast paths for rich documents & oversized files (prevents 20s MCP client timeouts!)
+        if ext_low in ALL_DOCUMENT_EXTENSIONS:
+            doc_view = render_document_file(target, ext_low, st=fstat, rel_hint=rel)
+            if doc_view is not None:
+                all_lines = doc_view["lines"]
+                total_lines = len(all_lines)
+                s = max(1, start_line or 1)
+                max_lines = max(1, min(max_lines, 800))
+                if end_line is not None:
+                    e = min(total_lines, max(s, end_line))
+                    if e - s + 1 > max_lines:
+                        e = s + max_lines - 1
+                else:
+                    e = min(total_lines, s + max_lines - 1)
+                if total_lines == 0:
+                    numbered, s, e = "", 0, 0
+                else:
+                    s = min(s, total_lines)
+                    e = max(s, e)
+                    width = len(str(max(e, 1)))
+                    numbered = "\n".join(
+                        f"{idx:>{width}} | {line}"
+                        for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                    )
+                self._audit(
+                    "view_file",
+                    {
+                        "path": rel,
+                        "kind": doc_view["doc_format"],
+                        "units": doc_view["unit_count"],
+                        "size_bytes": fstat.st_size,
+                    },
+                    session_id=session_id,
+                )
+                doc_out: dict[str, Any] = {
+                    "path": rel,
+                    "is_document": True,
+                    "doc_format": doc_view["doc_format"],
+                    "unit_label": doc_view["unit_label"],
+                    "unit_count": doc_view["unit_count"],
+                    "size_bytes": fstat.st_size,
+                    "total_lines": total_lines,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": e < total_lines,
+                    "encoding": f"{doc_view['doc_format']} ({doc_view['unit_label']})",
+                    "line_ending": "LF",
+                    "sha256": doc_view.get("sha256_stub", f"size-{fstat.st_size}"),
+                    "content": numbered,
+                }
+                if doc_view.get("is_oversized"):
+                    doc_out["is_oversized"] = True
+                return doc_out
+
+        if ext_low in IMAGE_MIME_BY_EXT and fstat.st_size > MAX_INLINE_IMAGE_BYTES:
+            mime = IMAGE_MIME_BY_EXT[ext_low]
+            with target.open("rb") as fh:
+                head_img = fh.read(65536)
+            dims = parse_image_dimensions(head_img, mime)
+            self._audit("view_file", {"path": rel, "kind": "image-oversized", "size": fstat.st_size}, session_id=session_id)
+            return {
+                "path": rel,
+                "is_binary": True,
+                "is_image": True,
+                "is_oversized": True,
+                "mime_type": mime,
+                "width": dims[0] if dims else None,
+                "height": dims[1] if dims else None,
+                "size_bytes": fstat.st_size,
+                "sha256": f"skipped({fstat.st_size}B)",
+                "note": (
+                    f"Image ({fstat.st_size / (1024 * 1024):.1f} MB) exceeds "
+                    f"{MAX_INLINE_IMAGE_BYTES // (1024 * 1024)}MB inline limit; header metadata returned."
+                ),
+            }
+
+        if ext_low == ".ipynb" and fstat.st_size > MAX_INLINE_NOTEBOOK_BYTES:
+            mb_nb = f"{fstat.st_size / (1024 * 1024):.1f} MB"
+            note_nb = (
+                f"# [Oversized Notebook Guard: {mb_nb} exceeds {MAX_INLINE_NOTEBOOK_BYTES // (1024 * 1024)} MB inline limit]\n"
+                "Skipped full JSON parse (often caused by large embedded base64 plots) to prevent 20s MCP client timeout.\n"
+                f"Inspect cells quickly via `execute_bash`: `python3 -c \"import json; nb=json.load(open({rel!r})); "
+                "print(len(nb['cells']), 'cells')\"`"
+            )
+            return {
+                "path": rel,
+                "is_notebook": True,
+                "is_oversized": True,
+                "cell_count": 0,
+                "kernel_language": "oversized",
+                "size_bytes": fstat.st_size,
+                "total_lines": 3,
+                "shown_start_line": 1,
+                "shown_end_line": 3,
+                "has_more_after": False,
+                "encoding": f"ipynb-oversized ({mb_nb})",
+                "line_ending": "LF",
+                "sha256": f"skipped({fstat.st_size}B)",
+                "content": "\n".join(f"{i} | {ln}" for i, ln in enumerate(note_nb.splitlines(), start=1)),
+            }
+
+        if ext_low not in IMAGE_MIME_BY_EXT and ext_low != ".ipynb" and fstat.st_size > MAX_INLINE_TEXT_BYTES:
+            stream_res = _stream_large_file_or_binary_guard(
+                target,
+                rel,
+                fstat.st_size,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+            )
+            self._audit("view_file", {"path": rel, "oversized": True, "size": fstat.st_size}, session_id=session_id)
+            return stream_res
+
         raw = target.read_bytes()
         rec = self._record_read(target, raw, session_id=session_id)
-        ext_low = target.suffix.lower()
 
         # 1. Multimodal image inspection (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`)
         if ext_low in IMAGE_MIME_BY_EXT:
@@ -348,6 +568,69 @@ class FileOperationsMixin:
                 continue
 
             try:
+                fstat = target.stat()
+            except OSError as exc:
+                failed += 1
+                results.append({"path": rel, "ok": False, "error": str(exc)})
+                continue
+
+            ext_low = target.suffix.lower()
+            if ext_low in ALL_DOCUMENT_EXTENSIONS:
+                doc_view = render_document_file(target, ext_low, st=fstat, rel_hint=rel)
+                if doc_view is not None:
+                    all_lines = doc_view["lines"]
+                    total_lines = len(all_lines)
+                    if total_lines == 0:
+                        numbered, s, e = "", 0, 0
+                    else:
+                        eff_start = per_start if per_start is not None else s_base
+                        s = min(eff_start, total_lines)
+                        e = (
+                            min(total_lines, max(s, per_end), s + 799)
+                            if per_end is not None
+                            else min(total_lines, s + cap_lines - 1)
+                        )
+                        width = len(str(max(e, 1)))
+                        numbered = "\n".join(
+                            f"{idx:>{width}} | {line}"
+                            for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                        )
+                    succeeded += 1
+                    results.append(
+                        {
+                            "path": rel,
+                            "ok": True,
+                            "is_document": True,
+                            "doc_format": doc_view["doc_format"],
+                            "unit_label": doc_view["unit_label"],
+                            "total_lines": total_lines,
+                            "shown_start_line": s,
+                            "shown_end_line": e,
+                            "has_more_after": e < total_lines,
+                            "encoding": f"{doc_view['doc_format']} ({doc_view['unit_label']})",
+                            "line_ending": "LF",
+                            "sha256": doc_view.get("sha256_stub", f"size-{fstat.st_size}"),
+                            "content": numbered,
+                        }
+                    )
+                    continue
+
+            if ext_low not in IMAGE_MIME_BY_EXT and ext_low != ".ipynb" and fstat.st_size > MAX_INLINE_TEXT_BYTES:
+                eff_start = per_start if per_start is not None else s_base
+                stream_item = _stream_large_file_or_binary_guard(
+                    target,
+                    rel,
+                    fstat.st_size,
+                    start_line=eff_start,
+                    end_line=per_end,
+                    max_lines=cap_lines,
+                )
+                stream_item["ok"] = True
+                succeeded += 1
+                results.append(stream_item)
+                continue
+
+            try:
                 raw = target.read_bytes()
             except OSError as exc:
                 failed += 1
@@ -355,7 +638,6 @@ class FileOperationsMixin:
                 continue
 
             rec = self._record_read(target, raw, session_id=session_id)
-            ext_low = target.suffix.lower()
             if ext_low == ".ipynb":
                 nb = parse_ipynb_bytes(raw)
                 if nb is not None:
@@ -821,14 +1103,15 @@ class FileOperationsMixin:
             )
         target = self.resolve_path(path, for_write=True, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
-        original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
         ext_low = target.suffix.lower()
 
-        if ext_low in ALL_DOCUMENT_EXTENSIONS:
+        if ext_low in ALL_DOCUMENT_EXTENSIONS and target.exists():
             raise HarnessError(
                 f"Cannot text-edit binary document '{rel}' ({ext_low}) with edit_file; "
                 "view_file renders a read-only text projection. Modify binary documents programmatically via execute_bash."
             )
+
+        original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
 
         # Native Jupyter Notebook (`.ipynb`) cell-aware editing (preserves outputs, metadata & JSON validity)
         if ext_low == ".ipynb":

@@ -2,37 +2,59 @@
 
 Enables `view_file` and `read_files` (including inline slices like `paper.pdf:1-120` or
 `deck.pptx:1-80`) to inspect PDF documents and OpenXML Office files (PowerPoint, Word, Excel)
-out of the box without adding extra MCP tools:
-- `.pptx`, `.docx`, `.xlsx`: 100% pure Python stdlib (`zipfile` + `xml.etree.ElementTree`).
-- `.pdf`: `pypdf` primary extractor -> `pdftotext` CLI fallback -> pure-stdlib Flate stream fallback.
-- Thread-safe SHA-256 LRU cache (16 entries) makes follow-up line-range pagination instant.
+out of the box without adding extra MCP tools — while strictly preventing 20-second MCP client
+hard timeouts (`MCPError code=4`) on large media-heavy presentations or multi-hundred-MB PDFs:
+- Stat-first `render_document_file(path, ...)` opens `.pptx`/`.docx`/`.xlsx` directly via on-disk
+  ZIP Central Directory seeking (skipping embedded `ppt/media/*` HD images/videos completely) and
+  opens `.pdf` via lazy file-handle `fseek` without reading 100+ MB into RAM.
+- Enforces a strict wall-clock parse budget (`HARNESS_DOC_TIMEOUT_SEC`, default `6.0s`, `4.5s` for
+  >10 MB PDFs) checked after every slide / page / sheet batch, returning extracted content + an
+  explicit `execute_bash` pagination recipe long before any 20s client timeout can fire.
+- Thread-safe LRU cache (16 entries) makes follow-up line-range pagination (`:101-200`) instant.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
 import io
+import os
+from pathlib import Path
 import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from typing import Any
+from typing import Any, BinaryIO
 
 DOCUMENT_EXTENSIONS: set[str] = {".pdf", ".pptx", ".docx", ".xlsx"}
 LEGACY_OLE2_EXTENSIONS: set[str] = {".ppt", ".doc", ".xls"}
 ALL_DOCUMENT_EXTENSIONS: set[str] = DOCUMENT_EXTENSIONS | LEGACY_OLE2_EXTENSIONS
 
 MAX_PDF_PAGES = 120
+MAX_LARGE_PDF_PREVIEW_PAGES = 12
 MAX_PPTX_SLIDES = 150
 MAX_XLSX_SHEETS = 20
 MAX_XLSX_ROWS_PER_SHEET = 300
 MAX_XLSX_COLS_PER_ROW = 32
 MAX_OPENXML_PART_BYTES = 32 * 1024 * 1024  # 32 MiB uncompressed XML part cap (ZIP-bomb guard)
+
+DEFAULT_DOC_PARSE_BUDGET_SEC = max(
+    1.0, float(os.environ.get("HARNESS_DOC_TIMEOUT_SEC", "6.0") or "6.0")
+)
+MAX_OPENXML_FILE_BYTES = int(
+    max(4.0, float(os.environ.get("HARNESS_MAX_OPENXML_MB", "64") or "64")) * 1024 * 1024
+)
+MAX_PDF_FULL_PARSE_BYTES = int(
+    max(2.0, float(os.environ.get("HARNESS_MAX_PDF_MB", "10") or "10")) * 1024 * 1024
+)
+MAX_PDF_FAST_PREVIEW_BYTES = int(
+    max(16.0, float(os.environ.get("HARNESS_MAX_PDF_PREVIEW_MB", "200") or "200")) * 1024 * 1024
+)
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
@@ -41,6 +63,10 @@ _XML_ENTITY_DECL_RE = re.compile(rb"<!ENTITY\b", re.IGNORECASE)
 _CACHE_LOCK = threading.Lock()
 _DOC_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _MAX_DOC_CACHE_ENTRIES = 16
+
+
+def _fmt_mb(size_bytes: int) -> str:
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
 
 
 def _parse_zip_xml_safe(
@@ -117,8 +143,14 @@ def _format_markdown_table(rows: list[list[str]]) -> list[str]:
     return out
 
 
+def _open_zip_source(source: bytes | Path) -> zipfile.ZipFile:
+    if isinstance(source, Path):
+        return zipfile.ZipFile(source, "r")
+    return zipfile.ZipFile(io.BytesIO(source), "r")
+
+
 # ---------------------------------------------------------------------------
-# 1. PowerPoint (.pptx) — Pure Stdlib OpenXML Parser
+# 1. PowerPoint (.pptx) — Pure Stdlib OpenXML Parser (ZIP-Central-Dir Streamed)
 # ---------------------------------------------------------------------------
 
 
@@ -162,7 +194,6 @@ def _extract_pptx_shape_lines(
     for child in container:
         ctag = _local_tag(child.tag)
         if ctag == "sp":
-            # Check placeholder type (`title`, `ctrTitle`, `sldNum`)
             ph_type: str | None = None
             for ph in child.iter():
                 if _local_tag(ph.tag) == "ph":
@@ -240,8 +271,12 @@ def _find_pptx_slide_title(sp_tree: ET.Element) -> str | None:
     return None
 
 
-def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+def parse_pptx_source(
+    source: bytes | Path,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    with _open_zip_source(source) as zf:
         names = set(zf.namelist())
         slide_parts: list[str] = []
 
@@ -272,8 +307,12 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
         total_slides = len(slide_parts)
         shown_slides = slide_parts[:MAX_PPTX_SLIDES]
         rendered_blocks: list[str] = []
+        budget_stopped_at: int | None = None
 
         for idx, slide_part in enumerate(shown_slides, start=1):
+            if deadline is not None and idx > 1 and time.monotonic() >= deadline:
+                budget_stopped_at = idx - 1
+                break
             s_root = _parse_zip_xml_safe(zf, slide_part)
             sp_tree: ET.Element | None = None
             for elem in s_root.iter():
@@ -294,7 +333,6 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
                 elif not title:
                     block_lines.append("[No text shapes on slide]")
 
-            # Check linked speaker notes (`ppt/slides/_rels/slideK.xml.rels`)
             slide_rels = posixpath.join(
                 posixpath.dirname(slide_part), "_rels", posixpath.basename(slide_part) + ".rels"
             )
@@ -319,7 +357,12 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
                         break
             rendered_blocks.append("\n".join(block_lines))
 
-        if total_slides > MAX_PPTX_SLIDES:
+        if budget_stopped_at is not None:
+            rendered_blocks.append(
+                f"# ... [Parse time budget reached after {budget_stopped_at}/{total_slides} slides to prevent "
+                "20s MCP client timeout; inspect specific slides via `execute_bash` + `unzip -p <deck>.pptx ppt/slides/slideN.xml`]"
+            )
+        elif total_slides > MAX_PPTX_SLIDES:
             rendered_blocks.append(
                 f"# ... [{total_slides - MAX_PPTX_SLIDES} additional slides omitted]"
             )
@@ -330,6 +373,10 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
             "unit_count": total_slides,
             "rendered_text": "\n\n".join(rendered_blocks),
         }
+
+
+def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
+    return parse_pptx_source(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -374,8 +421,12 @@ def _extract_docx_paragraph(p_elem: ET.Element) -> str:
     return text
 
 
-def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+def parse_docx_source(
+    source: bytes | Path,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    with _open_zip_source(source) as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx archive: missing word/document.xml")
         root = _parse_zip_xml_safe(zf, "word/document.xml")
@@ -390,8 +441,12 @@ def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
         blocks: list[str] = []
         para_count = 0
         table_count = 0
+        budget_hit = False
 
-        for child in body:
+        for idx, child in enumerate(body):
+            if deadline is not None and idx > 0 and idx % 80 == 0 and time.monotonic() >= deadline:
+                budget_hit = True
+                break
             ctag = _local_tag(child.tag)
             if ctag == "p":
                 p_txt = _extract_docx_paragraph(child)
@@ -419,6 +474,10 @@ def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
                     table_count += 1
                     blocks.append("\n".join(_format_markdown_table(tbl_rows)))
 
+        if budget_hit:
+            blocks.append(
+                "# ... [Parse time budget reached to prevent 20s MCP client timeout; use execute_bash for full XML dump]"
+            )
         unit_parts = [f"{para_count} paragraphs"]
         if table_count:
             unit_parts.append(f"{table_count} tables")
@@ -428,6 +487,10 @@ def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
             "unit_count": para_count + table_count,
             "rendered_text": "\n\n".join(blocks),
         }
+
+
+def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
+    return parse_docx_source(raw)
 
 
 # ---------------------------------------------------------------------------
@@ -445,8 +508,12 @@ def _excel_col_to_index(cell_ref: str) -> int | None:
     return idx - 1
 
 
-def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
-    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+def parse_xlsx_source(
+    source: bytes | Path,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    with _open_zip_source(source) as zf:
         names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
@@ -496,6 +563,11 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
         total_sheets = len(sheets)
         blocks: list[str] = []
         for s_idx, (s_name, part) in enumerate(sheets[:MAX_XLSX_SHEETS], start=1):
+            if deadline is not None and s_idx > 1 and time.monotonic() >= deadline:
+                blocks.append(
+                    f"# ... [Parse time budget reached after {s_idx - 1}/{total_sheets} sheets to prevent 20s MCP client timeout]"
+                )
+                break
             ws_root = _parse_zip_xml_safe(zf, part)
             parsed_rows: list[list[str]] = []
             total_rows = 0
@@ -540,7 +612,6 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
                             val_text = raw_v
                     row_vals[col_idx] = val_text
                     next_col = col_idx + 1
-                # Trim trailing completely empty columns on the right
                 while row_vals and row_vals[-1] == "":
                     row_vals.pop()
                 if row_vals:
@@ -566,8 +637,12 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
         }
 
 
+def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
+    return parse_xlsx_source(raw)
+
+
 # ---------------------------------------------------------------------------
-# 4. PDF (.pdf) — `pypdf` Primary + `pdftotext` CLI + Pure-Stdlib Flate Fallback
+# 4. PDF (.pdf) — Lazy File-Handle `pypdf` + Wall-Clock Budget + CLI Fallback
 # ---------------------------------------------------------------------------
 
 
@@ -577,7 +652,7 @@ def _unescape_pdf_literal(raw_lit: bytes) -> str:
     n = len(raw_lit)
     while i < n:
         b = raw_lit[i]
-        if b == 0x5C and i + 1 < n:  # backslash
+        if b == 0x5C and i + 1 < n:
             nxt = raw_lit[i + 1]
             esc_map = {
                 ord("n"): 0x0A,
@@ -676,86 +751,141 @@ def _parse_pdf_stdlib_fallback(raw: bytes) -> dict[str, Any]:
     }
 
 
-def parse_pdf_bytes(raw: bytes) -> dict[str, Any]:
-    # Tier 1: `pypdf` (installed by default in pyproject.toml / requirements.txt)
-    try:
-        import pypdf  # type: ignore[import-not-found]
+def _extract_pypdf_stream(
+    stream: BinaryIO,
+    *,
+    max_pages: int,
+    deadline: float | None,
+    large_size_bytes: int | None = None,
+) -> dict[str, Any]:
+    import pypdf  # type: ignore[import-not-found]
 
-        reader = pypdf.PdfReader(io.BytesIO(raw))
-        if reader.is_encrypted:
-            try:
-                dec_res = reader.decrypt("")
-            except Exception:
-                dec_res = 0
-            if not dec_res:
-                return {
-                    "doc_format": "pdf",
-                    "unit_label": "encrypted",
-                    "unit_count": 0,
-                    "rendered_text": "[Encrypted PDF: non-empty user/owner password required]",
-                }
-
-        total_pages = len(reader.pages)
-        meta_parts: list[str] = []
+    reader = pypdf.PdfReader(stream)
+    if reader.is_encrypted:
         try:
-            meta = reader.metadata
-            if meta:
-                title = (getattr(meta, "title", None) or "").strip()
-                author = (getattr(meta, "author", None) or "").strip()
-                if title:
-                    meta_parts.append(f"Title: {title}")
-                if author:
-                    meta_parts.append(f"Author: {author}")
+            dec_res = reader.decrypt("")
         except Exception:
-            pass
+            dec_res = 0
+        if not dec_res:
+            return {
+                "doc_format": "pdf",
+                "unit_label": "encrypted",
+                "unit_count": 0,
+                "rendered_text": "[Encrypted PDF: non-empty user/owner password required]",
+            }
 
-        blocks: list[str] = []
-        if meta_parts:
-            blocks.append("# [PDF Metadata] " + " | ".join(meta_parts))
+    total_pages = len(reader.pages)
+    meta_parts: list[str] = []
+    try:
+        meta = reader.metadata
+        if meta:
+            title = (getattr(meta, "title", None) or "").strip()
+            author = (getattr(meta, "author", None) or "").strip()
+            if title:
+                meta_parts.append(f"Title: {title}")
+            if author:
+                meta_parts.append(f"Author: {author}")
+    except Exception:
+        pass
 
-        shown_pages = min(total_pages, MAX_PDF_PAGES)
-        total_chars = 0
-        for idx in range(shown_pages):
-            page_num = idx + 1
-            try:
-                txt = (reader.pages[idx].extract_text() or "").strip()
-            except Exception as exc:
-                txt = f"[Page extraction error: {exc}]"
-            total_chars += len(txt)
-            hdr = f"# === [Page {page_num} / {total_pages}] ==="
-            blocks.append(f"{hdr}\n{txt}" if txt else f"{hdr}\n[No extractable text on page]")
+    blocks: list[str] = []
+    if large_size_bytes is not None:
+        blocks.append(
+            f"# [Large PDF Fast-Preview Guard: {_fmt_mb(large_size_bytes)}, {total_pages} total pages — "
+            f"extracting initial pages within fast time budget to prevent 20s MCP client timeout]"
+        )
+    if meta_parts:
+        blocks.append("# [PDF Metadata] " + " | ".join(meta_parts))
 
-        if total_pages > 0 and total_chars == 0:
-            blocks.append(
-                f"[Scanned or image-only PDF: 0 extractable text characters across {shown_pages} pages]"
-            )
-        if total_pages > MAX_PDF_PAGES:
-            blocks.append(
-                f"# ... [Pages {MAX_PDF_PAGES + 1}..{total_pages} omitted; use execute_bash + pypdf for bulk extraction]"
-            )
+    page_cap = min(total_pages, max_pages)
+    total_chars = 0
+    extracted_pages = 0
+    budget_stopped = False
 
-        return {
-            "doc_format": "pdf",
-            "unit_label": f"{total_pages} pages",
-            "unit_count": total_pages,
-            "rendered_text": "\n\n".join(blocks),
-        }
+    for idx in range(page_cap):
+        if deadline is not None and idx > 0 and time.monotonic() >= deadline:
+            budget_stopped = True
+            break
+        page_num = idx + 1
+        try:
+            txt = (reader.pages[idx].extract_text() or "").strip()
+        except Exception as exc:
+            txt = f"[Page extraction error: {exc}]"
+        extracted_pages += 1
+        total_chars += len(txt)
+        hdr = f"# === [Page {page_num} / {total_pages}] ==="
+        blocks.append(f"{hdr}\n{txt}" if txt else f"{hdr}\n[No extractable text on page]")
+
+    if extracted_pages > 0 and total_chars == 0:
+        blocks.append(
+            f"[Scanned or image-only PDF: 0 extractable text characters across {extracted_pages} inspected pages]"
+        )
+    if budget_stopped or total_pages > extracted_pages:
+        reason = (
+            f"Parse time budget reached after {extracted_pages}/{total_pages} pages"
+            if budget_stopped
+            else f"Pages {extracted_pages + 1}..{total_pages} omitted"
+        )
+        blocks.append(
+            f"# ... [{reason}; extract specific page ranges quickly via `execute_bash`, e.g.: "
+            "`python3 -c \"import pypdf; r=pypdf.PdfReader('file.pdf'); "
+            "print('\\n'.join(p.extract_text() or '' for p in r.pages[10:25]))\"`]"
+        )
+
+    return {
+        "doc_format": "pdf",
+        "unit_label": f"{total_pages} pages" if extracted_pages == total_pages else f"{extracted_pages}/{total_pages} pages previewed",
+        "unit_count": total_pages,
+        "rendered_text": "\n\n".join(blocks),
+    }
+
+
+def parse_pdf_source(
+    source: bytes | Path,
+    *,
+    deadline: float | None = None,
+    max_pages: int = MAX_PDF_PAGES,
+    large_size_bytes: int | None = None,
+) -> dict[str, Any]:
+    # Tier 1: `pypdf` via lazy file handle (zero full-file RAM read when `source` is `Path`)
+    try:
+        if isinstance(source, Path):
+            with source.open("rb") as fh:
+                return _extract_pypdf_stream(
+                    fh,
+                    max_pages=max_pages,
+                    deadline=deadline,
+                    large_size_bytes=large_size_bytes,
+                )
+        return _extract_pypdf_stream(
+            io.BytesIO(source),
+            max_pages=max_pages,
+            deadline=deadline,
+            large_size_bytes=large_size_bytes,
+        )
     except ImportError:
         pass
 
-    # Tier 2: `pdftotext` CLI (`poppler-utils`) if installed on OS PATH
+    # Tier 2: `pdftotext` CLI (`poppler-utils`)
     pdftotext_bin = shutil.which("pdftotext")
     if pdftotext_bin:
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-            tf.write(raw)
-            tmp_pdf = tf.name
+        tmp_pdf: str | None = None
+        pdf_arg: str
+        if isinstance(source, Path):
+            pdf_arg = str(source)
+        else:
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                tf.write(source)
+                tmp_pdf = tf.name
+            pdf_arg = tmp_pdf
         try:
+            rem_sec = max(2.0, (deadline - time.monotonic())) if deadline is not None else 8.0
             proc = subprocess.run(
-                [pdftotext_bin, "-layout", tmp_pdf, "-"],
+                [pdftotext_bin, "-l", str(max_pages), "-layout", pdf_arg, "-"],
                 capture_output=True,
                 text=True,
                 errors="replace",
-                timeout=15,
+                timeout=min(8.0, rem_sec),
             )
             if proc.returncode == 0:
                 pages = proc.stdout.split("\f")
@@ -763,7 +893,7 @@ def parse_pdf_bytes(raw: bytes) -> dict[str, Any]:
                     pages.pop()
                 total_pages = max(1, len(pages))
                 blocks = []
-                for i, p_txt in enumerate(pages[:MAX_PDF_PAGES], start=1):
+                for i, p_txt in enumerate(pages[:max_pages], start=1):
                     cleaned = p_txt.strip()
                     blocks.append(
                         f"# === [Page {i} / {total_pages}] ===\n{cleaned}"
@@ -779,26 +909,163 @@ def parse_pdf_bytes(raw: bytes) -> dict[str, Any]:
         except Exception:
             pass
         finally:
-            try:
-                import os
+            if tmp_pdf:
+                try:
+                    os.unlink(tmp_pdf)
+                except OSError:
+                    pass
 
-                os.unlink(tmp_pdf)
-            except OSError:
-                pass
-
-    # Tier 3: Pure-stdlib `/FlateDecode` stream fallback
+    # Tier 3: Pure-stdlib `/FlateDecode` stream fallback (cap read to first 8 MiB if Path)
+    raw = source.read_bytes()[: 8 * 1024 * 1024] if isinstance(source, Path) else source[: 8 * 1024 * 1024]
     return _parse_pdf_stdlib_fallback(raw)
 
 
+def parse_pdf_bytes(raw: bytes) -> dict[str, Any]:
+    return parse_pdf_source(raw, deadline=time.monotonic() + DEFAULT_DOC_PARSE_BUDGET_SEC)
+
+
 # ---------------------------------------------------------------------------
-# Unified Cached Dispatcher
+# Unified Cached Dispatchers (Stat-First Path Mode & In-Memory Bytes Mode)
 # ---------------------------------------------------------------------------
 
 
-def render_document_view(raw: bytes, ext_low: str, sha256_hex: str) -> dict[str, Any] | None:
+def _build_oversized_doc_notice(ext: str, size_bytes: int, rel_hint: str) -> dict[str, Any]:
+    fmt = ext.lstrip(".")
+    if ext == ".pdf":
+        recipe = (
+            f"python3 -c \"import pypdf; r=pypdf.PdfReader({rel_hint!r}); "
+            "print('pages=', len(r.pages)); print(r.pages[0].extract_text())\""
+        )
+    elif ext == ".pptx":
+        recipe = f"unzip -l {rel_hint!r} | head -n 40   # or: unzip -p {rel_hint!r} 'ppt/slides/slide1.xml'"
+    else:
+        recipe = f"unzip -l {rel_hint!r} | head -n 40"
+    msg = (
+        f"# [Oversized {fmt.upper()} Guard: {_fmt_mb(size_bytes)} exceeds safe inline parse threshold]\n"
+        "Skipped full in-memory document parse so MCP clients with ~20s tool timeouts do not kill the server.\n"
+        f"Recommended fast extraction via `execute_bash`:\n  {recipe}"
+    )
+    return {
+        "doc_format": fmt,
+        "unit_label": f"oversized ({_fmt_mb(size_bytes)})",
+        "unit_count": 0,
+        "is_oversized": True,
+        "rendered_text": msg,
+        "lines": msg.splitlines(),
+    }
+
+
+def render_document_file(
+    path: Path,
+    ext_low: str,
+    *,
+    st: os.stat_result | None = None,
+    budget_sec: float | None = None,
+    rel_hint: str | None = None,
+) -> dict[str, Any] | None:
     """
-    Parse `.pdf`, `.pptx`, `.docx`, `.xlsx` (and inspect `.ppt`/`.doc`/`.xls`) into a
-    clean line-sliceable Markdown/text projection cached by `(ext_low, sha256_hex)`.
+    Stat-first, path-streamed document projection for local files.
+    Never calls `path.read_bytes()` on large `.pdf` / `.pptx` / `.docx` / `.xlsx` files, and
+    enforces a strict wall-clock parse budget (`<= 6.0s`) to prevent 20s MCP client timeouts.
+    """
+    ext = ext_low.lower()
+    if ext not in ALL_DOCUMENT_EXTENSIONS:
+        return None
+
+    fstat = st if st is not None else path.stat()
+    size_b = fstat.st_size
+    stat_sig = f"stat:{path}:{fstat.st_mtime_ns}:{size_b}"
+    cache_key = (ext, stat_sig)
+    with _CACHE_LOCK:
+        cached = _DOC_CACHE.get(cache_key)
+        if cached is not None:
+            _DOC_CACHE.move_to_end(cache_key)
+            return cached
+
+    disp_name = rel_hint or path.name
+
+    # Legacy `.ppt` / `.doc` / `.xls`: inspect only first 16 magic bytes!
+    if ext in LEGACY_OLE2_EXTENSIONS:
+        with path.open("rb") as fh:
+            head = fh.read(16)
+        if head[:4] in _ZIP_MAGIC_PREFIXES:
+            mapped = {".ppt": ".pptx", ".doc": ".docx", ".xls": ".xlsx"}[ext]
+            return render_document_file(path, mapped, st=fstat, budget_sec=budget_sec, rel_hint=disp_name)
+        if head.startswith(_OLE2_MAGIC):
+            modern = {".ppt": ".pptx", ".doc": ".docx", ".xls": ".xlsx"}[ext]
+            txt = (
+                f"[Legacy Office 97-2003 OLE2 binary ({ext}, {_fmt_mb(size_b)}) detected. "
+                f"Convert to `{modern}` or `.pdf` (e.g., `libreoffice --headless --convert-to {modern.lstrip('.')}`) "
+                "for native slide/page parsing.]"
+            )
+            res = {
+                "doc_format": ext.lstrip("."),
+                "unit_label": "legacy OLE2",
+                "unit_count": 0,
+                "rendered_text": txt,
+                "lines": txt.splitlines(),
+            }
+            return res
+        return None
+
+    # Pre-read size guardrails
+    if ext == ".pdf" and size_b > MAX_PDF_FAST_PREVIEW_BYTES:
+        return _build_oversized_doc_notice(ext, size_b, disp_name)
+    if ext in (".pptx", ".docx", ".xlsx") and size_b > MAX_OPENXML_FILE_BYTES:
+        return _build_oversized_doc_notice(ext, size_b, disp_name)
+
+    eff_budget = budget_sec if budget_sec is not None else DEFAULT_DOC_PARSE_BUDGET_SEC
+    is_large_pdf = ext == ".pdf" and size_b > MAX_PDF_FULL_PARSE_BYTES
+    if is_large_pdf and budget_sec is None:
+        eff_budget = min(eff_budget, 4.5)
+    deadline = time.monotonic() + max(0.2, eff_budget)
+
+    try:
+        if ext == ".pdf":
+            parsed = parse_pdf_source(
+                path,
+                deadline=deadline,
+                max_pages=MAX_LARGE_PDF_PREVIEW_PAGES if is_large_pdf else MAX_PDF_PAGES,
+                large_size_bytes=size_b if is_large_pdf else None,
+            )
+        elif ext == ".pptx":
+            parsed = parse_pptx_source(path, deadline=deadline)
+        elif ext == ".docx":
+            parsed = parse_docx_source(path, deadline=deadline)
+        elif ext == ".xlsx":
+            parsed = parse_xlsx_source(path, deadline=deadline)
+        else:
+            return None
+    except Exception as exc:
+        parsed = {
+            "doc_format": ext.lstrip("."),
+            "unit_label": "parse error",
+            "unit_count": 0,
+            "rendered_text": f"[Failed to parse {ext} document: {type(exc).__name__}: {exc}]",
+        }
+
+    parsed = {
+        **parsed,
+        "sha256_stub": f"stat-{fstat.st_mtime_ns & 0xFFFFFFFFFFFF:012x}",
+        "lines": parsed["rendered_text"].splitlines(),
+    }
+    with _CACHE_LOCK:
+        _DOC_CACHE[cache_key] = parsed
+        while len(_DOC_CACHE) > _MAX_DOC_CACHE_ENTRIES:
+            _DOC_CACHE.popitem(last=False)
+    return parsed
+
+
+def render_document_view(
+    raw: bytes,
+    ext_low: str,
+    sha256_hex: str,
+    *,
+    budget_sec: float | None = None,
+) -> dict[str, Any] | None:
+    """
+    Parse in-memory `.pdf`, `.pptx`, `.docx`, `.xlsx` bytes (used for small buffers and
+    Remote-SSH `read_batch` payloads) with wall-clock deadline protection and LRU caching.
     """
     ext = ext_low.lower()
     if ext not in ALL_DOCUMENT_EXTENSIONS:
@@ -811,36 +1078,46 @@ def render_document_view(raw: bytes, ext_low: str, sha256_hex: str) -> dict[str,
             _DOC_CACHE.move_to_end(cache_key)
             return cached
 
-    # Handle legacy `.ppt` / `.doc` / `.xls` (either misnamed OpenXML ZIP or genuine OLE2 binary)
     if ext in LEGACY_OLE2_EXTENSIONS:
         if raw[:4] in _ZIP_MAGIC_PREFIXES:
             mapped = {".ppt": ".pptx", ".doc": ".docx", ".xls": ".xlsx"}[ext]
-            res = render_document_view(raw, mapped, sha256_hex)
-            return res
+            return render_document_view(raw, mapped, sha256_hex, budget_sec=budget_sec)
         if raw.startswith(_OLE2_MAGIC):
             modern = {".ppt": ".pptx", ".doc": ".docx", ".xls": ".xlsx"}[ext]
-            res = {
+            txt = (
+                f"[Legacy Office 97-2003 OLE2 binary ({ext}) detected. "
+                f"Convert to `{modern}` or `.pdf` (e.g., `libreoffice --headless --convert-to {modern.lstrip('.')}`) "
+                "for native slide/page parsing.]"
+            )
+            return {
                 "doc_format": ext.lstrip("."),
                 "unit_label": "legacy OLE2",
                 "unit_count": 0,
-                "rendered_text": (
-                    f"[Legacy Office 97-2003 OLE2 binary ({ext}) detected. "
-                    f"Convert to `{modern}` or `.pdf` (e.g., `libreoffice --headless --convert-to {modern.lstrip('.')}`) "
-                    "for native slide/page parsing.]"
-                ),
+                "rendered_text": txt,
+                "lines": txt.splitlines(),
             }
-            return res
         return None
+
+    eff_budget = budget_sec if budget_sec is not None else DEFAULT_DOC_PARSE_BUDGET_SEC
+    is_large_pdf = ext == ".pdf" and len(raw) > MAX_PDF_FULL_PARSE_BYTES
+    if is_large_pdf and budget_sec is None:
+        eff_budget = min(eff_budget, 4.5)
+    deadline = time.monotonic() + max(0.2, eff_budget)
 
     try:
         if ext == ".pdf":
-            parsed = parse_pdf_bytes(raw)
+            parsed = parse_pdf_source(
+                raw,
+                deadline=deadline,
+                max_pages=MAX_LARGE_PDF_PREVIEW_PAGES if is_large_pdf else MAX_PDF_PAGES,
+                large_size_bytes=len(raw) if is_large_pdf else None,
+            )
         elif ext == ".pptx":
-            parsed = parse_pptx_bytes(raw)
+            parsed = parse_pptx_source(raw, deadline=deadline)
         elif ext == ".docx":
-            parsed = parse_docx_bytes(raw)
+            parsed = parse_docx_source(raw, deadline=deadline)
         elif ext == ".xlsx":
-            parsed = parse_xlsx_bytes(raw)
+            parsed = parse_xlsx_source(raw, deadline=deadline)
         else:
             return None
     except Exception as exc:
