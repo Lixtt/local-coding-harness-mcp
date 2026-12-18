@@ -42,6 +42,14 @@ def rotate_log_if_needed(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
         pass
 
 
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 def load_env() -> dict[str, str]:
     values = dict(os.environ)
     if ENV_FILE.is_file():
@@ -51,7 +59,7 @@ def load_env() -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key and not os.environ.get(key):
+                if key and (value != "" or key not in values):
                     values[key] = value
     return values
 
@@ -65,9 +73,11 @@ def log(message: str) -> None:
         pass
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _chmod_private(LOG_DIR, 0o700)
         rotate_log_if_needed(RUNNER_LOG)
         with RUNNER_LOG.open("a", encoding="utf-8") as handle:
             handle.write(line + "\n")
+        _chmod_private(RUNNER_LOG)
     except OSError:
         pass
 
@@ -114,7 +124,9 @@ def publish_url(base_url: str, secret: str) -> None:
     connector_url = f"{base_url.rstrip('/')}/{secret}/mcp"
     temporary = URL_FILE.with_name(URL_FILE.name + ".tmp")
     temporary.write_text(connector_url + "\n", encoding="utf-8")
+    _chmod_private(temporary)
     os.replace(temporary, URL_FILE)
+    _chmod_private(URL_FILE)
 
 
 def find_ssh() -> str:
@@ -176,6 +188,8 @@ def main() -> int:
             "ServerAliveInterval=20",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "TCPKeepAlive=yes",
             "-o",
             "ConnectTimeout=15",
             "-o",

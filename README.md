@@ -7,8 +7,9 @@
 - **全客户端通用化与多节点标识**：解除单一平台命名绑定，统一提供 `remote-access/` 远程接入与跨平台守护套件；支持 `HARNESS_NODE_NAME`（`--node-name`），在多台机器同时挂载至同一客户端时清晰区分节点身份与审计日志。
 - **完整 MCP `ToolAnnotations` 与高频文件工具**：全部 15 个核心工具（启用 CLI 调度时为 16 个）均显式声明 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint`；新增批量读取 `read_files`、防符号链接越界删除 `delete_path`、双端写边界移动/重命名 `move_path`。
 - **零静默假阴性与终端输出降噪**：`grep_search` 严格校验 `rg` 退出码与正则语法错误；`execute_bash` / `manage_task` 默认自动剥离 ConPTY/PTY 的 ANSI/OSC 控制序列（`strip_ansi=True`），并内置后台已结束任务的 TTL/数量自动回收与 `action="prune"`。
+- **无状态高可靠 Streamable HTTP 与日志全脱敏**：HTTP 模式默认启用 `stateless_http=True`（可通过 `HARNESS_STATELESS_HTTP=false` 切回有状态会话），消除云端多 Worker IP 并发调用或本地服务重启时的 `404 Session not found` 断连问题，单次工具调用仅需 1 次 HTTP 往返；Uvicorn 访问日志内置密钥过滤器，本地落盘日志与权限（POSIX `0600`）全程不留明文密钥。
 - **跨平台一键体检（`harness_ctl.py doctor`）与公网指纹收敛**：纯标准库运维 CLI 覆盖 Windows / Linux / macOS / WSL2；公网 `/healthz` 自动最小化为 `{"status": "ok"}`，仅本机直连回环返回版本与节点元数据。
-- **Windows ↔ WSL2 双模协作**：既支持从 Windows 实例直接通过 `\\wsl.localhost\<Distro>\...` 跨界读写并自动路由 `wsl.exe -d <Distro> --cd <path>`，也支持 Windows 与 WSL2 各起独立节点并存接入。
+- **Windows ↔ WSL2 双模协作与平滑接管**：既支持从 Windows 实例直接通过 `\\wsl.localhost\<Distro>\...` 跨界读写并自动路由 `wsl.exe -d <Distro> --cd <path>`，也支持通过 `remote-access\switch-to-wsl.ps1` 一键将常驻守护迁入原生 WSL2 `systemd --user`（自动注册无窗口开机唤醒任务 `LocalCodingHarnessWslBoot`，同时在 WSL2 内自动发现 Windows `pwsh.exe` / `powershell.exe` / `cmd.exe`）。
 
 ## ⚠️ 安全边界（必读）
 
@@ -146,9 +147,10 @@ python3 remote-access/harness_ctl.py doctor
 1. **单实例跨界模式（直接从 Windows 服务切入 WSL 目录）**：
    - Windows 上的服务可直接调用 `switch_workspace(workspace="\\\\wsl.localhost\\Ubuntu\\home\\<user>\\<repo>")`（或 `\\wsl$\...`）。
    - v0.4.0 检测到工作区位于 `\\wsl.localhost\<Distro>\...` 时，`execute_bash`（`shell="auto"` 或 `shell="wsl"`）与 `git_inspect` 会自动通过 `wsl.exe -d <Distro> --cd /home/<user>/<repo>` 路由到对应发行版原生执行，避免 Windows `git.exe` 跨 9P 的 `dubious ownership` 报错与 `cmd.exe` UNC 目录限制。适合轻量跨系统读写。
-2. **双实例原生并存模式（重度 Linux / CUDA / 大型仓库强烈推荐）**：
-   - Windows 进程通过 `\\wsl.localhost` 访问 ext4 走的是 9P 文件系统桥，遇到高频小文件读写与大型仓库扫描时，直接在 WSL2 内启动原生 Linux 实例（拥有原生 `posix-pty`、Linux `.venv`、`inotify` 与 5~20 倍 ext4 I/O 吞吐）体验最佳。
-   - 只需在 WSL2 内执行 `bootstrap.py --port 8766 --remote-port 18766 --node-name wsl2-ubuntu ...` 并用 `install_systemd_user_service.sh` 自启，即可按下方多机器方案与 Windows 宿主（`8765` / `18765`）同时接入客户端。
+2. **原生 WSL2 主力模式 / 双实例并存模式（重度 Linux / CUDA / 大型仓库强烈推荐）**：
+   - Windows 进程通过 `\\wsl.localhost` 访问 ext4 走的是 9P 文件系统桥，遇到高频小文件读写与大型仓库扫描时，直接在 WSL2 内启动原生 Linux 实例（拥有原生 `posix-pty`、Linux `.venv`、`inotify` 与 5~20 倍 ext4 I/O 吞吐，同时仍可直接读写 `/mnt/c`、`/mnt/d` 并调用 `shell="pwsh"`）体验最佳。
+   - **一键从 Windows 守护切换到 WSL2 原生守护**：在 WSL2 仓库装好 `install_systemd_user_service.sh --no-start` 后，在 Windows PowerShell 运行 `.\remote-access\switch-to-wsl.ps1`，即可自动停用并卸载 Windows 端计划任务、注册无窗口开机唤醒触发器 `LocalCodingHarnessWslBoot`，并在 WSL2 内启动双服务与 `doctor` 体检。
+   - 若需 Windows 与 WSL2 **同时在线**，只需在 WSL2 内执行 `bootstrap.py --port 8766 --remote-port 18766 --node-name wsl2-ubuntu ...` 并用 `install_systemd_user_service.sh` 自启，即可按下方多机器方案与 Windows 宿主（`8765` / `18765`）同时接入客户端。
 
 ## 多机器同时接入同一客户端 / 复用同一台 VPS
 
@@ -218,6 +220,7 @@ mcp.example.com {
 | `remote-access/ngrok_runner.py` | ngrok 备用隧道守护器（5 MB 日志轮转、`ngrok.pid`） |
 | `remote-access/gateway.ps1` | Windows 守护控制与体检入口（无硬编码端口/目录，基于 PID 树精准控制） |
 | `remote-access/install-windows-tasks.ps1` | Windows 无窗口计划任务注册/卸载与旧版 `LocalCodingHarnessGemini*` 自动迁移 |
+| `remote-access/switch-to-wsl.ps1` | Windows 后台计划任务一键平滑移交至原生 WSL2 `systemd --user`（含无窗口开机唤醒触发器） |
 | `remote-access/Caddyfile.example`、`relay.example.json` | 单机与多机 VPS Caddy 反代模板及中继配置模板 |
 | `scripts/` | Linux `systemd --user`、macOS `launchd` 双守护安装脚本及跨平台前台启动器 |
 | `bridges/`、`tunnels/`、`docker-compose.yml` | 可选第三方桥接器、快速隧道脚本与容器化编排模板 |

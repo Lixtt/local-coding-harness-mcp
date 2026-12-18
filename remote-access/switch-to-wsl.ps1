@@ -58,25 +58,42 @@ Write-Host 'Stopping Windows-side MCP server & SSH relay processes...' -Foregrou
 Start-Sleep -Seconds 2
 
 # 3. Start WSL2 systemd user services and run end-to-end Doctor check
+# Use `--exec /bin/bash -s` with stdin piping so neither PowerShell nor a user's default `zsh` login shell strips `$` variables.
 Write-Host "Starting WSL2 ($Distro) systemd user services..." -ForegroundColor Cyan
-$WslCmd = @"
+$WslScript = @'
 set -euo pipefail
-REPO_DIR=$WslRepoPath
-cd "`$REPO_DIR"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+RAW_REPO="${1:-~/workspace/local-coding-harness-mcp}"
+if [[ "$RAW_REPO" == "~" ]]; then
+  REPO_DIR="$HOME"
+elif [[ "$RAW_REPO" == "~/"* ]]; then
+  REPO_DIR="$HOME/${RAW_REPO#"~/"}"
+else
+  REPO_DIR="$RAW_REPO"
+fi
+if [[ ! -d "$REPO_DIR" ]]; then
+  echo "ERROR: WSL2 repository directory does not exist: $REPO_DIR" >&2
+  exit 2
+fi
+cd "$REPO_DIR"
 systemctl --user daemon-reload
 systemctl --user enable --now local-harness-mcp.service
 if [[ -f remote-access/relay.json ]]; then
   systemctl --user enable --now local-harness-relay.service
 fi
 sleep 3
-systemctl --user --no-pager status local-harness-mcp.service | head -n 12
+systemctl --user --no-pager status local-harness-mcp.service | head -n 12 || true
 if [[ -f remote-access/relay.json ]]; then
-  systemctl --user --no-pager status local-harness-relay.service | head -n 12
+  systemctl --user --no-pager status local-harness-relay.service | head -n 12 || true
 fi
-.venv/bin/python remote-access/harness_ctl.py doctor
-"@
-$WslCmdLf = $WslCmd -replace "`r`n", "`n"
-& wsl.exe -d $Distro -- bash -lc $WslCmdLf
+PY_BIN=".venv/bin/python"
+if [[ ! -x "$PY_BIN" ]]; then
+  PY_BIN="$(command -v python3 || command -v python)"
+fi
+"$PY_BIN" remote-access/harness_ctl.py doctor
+'@
+$WslScriptLf = $WslScript -replace "`r`n", "`n"
+$WslScriptLf | & wsl.exe -d $Distro --exec /bin/bash -s -- $WslRepoPath
 if ($LASTEXITCODE -ne 0) {
     throw "WSL2 service startup or Doctor check reported an issue (exit code $LASTEXITCODE)."
 }

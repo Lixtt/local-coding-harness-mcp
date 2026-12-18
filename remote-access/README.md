@@ -14,6 +14,7 @@
 | `relay_runner.py` | 跨平台 OpenSSH 反向隧道守护进程（自动重连、5 MB 日志轮转、`logs/relay.pid` 维护、自动发布 `current-url.txt`） |
 | `ngrok_runner.py` | 跨平台 ngrok 备用隧道守护进程（自动解析公网地址、5 MB 日志轮转、`logs/ngrok.pid` 维护） |
 | `install-windows-tasks.ps1` | Windows 无窗口登录自启计划任务注册/卸载（`LocalCodingHarnessServer` + `LocalCodingHarnessRelay`，自动平滑迁移并清理旧版 `LocalCodingHarnessGemini*` 任务） |
+| `switch-to-wsl.ps1` | 一键停用 Windows 端计划任务并移交至 WSL2 `systemd --user` 双守护，同时注册无窗口 `LocalCodingHarnessWslBoot` 登录自唤醒触发器 |
 | `gateway.ps1` | Windows 一站式服务控制（动态读取 `.env` 与 `relay.json`，基于 PID 树与项目路径精准启停，集成 `-Action Doctor`） |
 | `Caddyfile.example` / `relay.example.json` | VPS Caddy 反代配置模板（含单机、多机子域名、多机单域名路径前缀三种写法）与中继配置模板 |
 
@@ -125,6 +126,8 @@ Host my-relay-vps
 ```bash
 ./scripts/install_systemd_user_service.sh ~/projects/demo 8765 --with-relay
 systemctl --user status local-harness-mcp.service local-harness-relay.service
+# 若从已有 Windows 计划任务平滑切换至 WSL2 原生常驻（在 Windows PowerShell 中执行）：
+# .\remote-access\switch-to-wsl.ps1 -Distro Ubuntu -WslRepoPath "~/workspace/local-coding-harness-mcp"
 # 卸载双服务
 ./scripts/install_systemd_user_service.sh --uninstall
 ```

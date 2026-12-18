@@ -50,6 +50,14 @@ def rotate_log_if_needed(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
         pass
 
 
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 def load_env() -> dict[str, str]:
     values = dict(os.environ)
     if ENV_FILE.is_file():
@@ -59,7 +67,7 @@ def load_env() -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key and not os.environ.get(key):
+                if key and (value != "" or key not in values):
                     values[key] = value
     return values
 
@@ -176,7 +184,9 @@ def publish_url(public_url: str, secret: str) -> None:
     connector_url = f"{public_url}/{secret}/mcp"
     temporary = URL_FILE.with_name(URL_FILE.name + ".tmp")
     temporary.write_text(connector_url + "\n", encoding="utf-8")
+    _chmod_private(temporary)
     os.replace(temporary, URL_FILE)
+    _chmod_private(URL_FILE)
 
 
 def main() -> int:

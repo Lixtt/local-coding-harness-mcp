@@ -28,11 +28,15 @@ from harness_server import (  # noqa: E402
     CodingHarnessEngine,
     HarnessError,
     HarnessSecurityMiddleware,
+    SecretRedactingLogFilter,
     build_mcp_server,
     build_shell_invocation,
+    copy_uvicorn_log_config_with_redaction,
+    create_http_asgi_app,
     parse_args,
     parse_windows_wsl_unc_path,
     strip_ansi_sequences,
+    translate_cross_platform_path,
 )
 
 
@@ -524,6 +528,124 @@ class V040CoreAndToolingTests(unittest.TestCase):
         self.assertNotIn(secret, doc_out.getvalue())
         self.assertNotIn(secret, doc_err.getvalue())
         self.assertIn("[PASS] 1. .env & secret integrity", doc_out.getvalue())
+
+    def test_11_stateless_http_resilience_log_redaction_and_wsl_shell_polish(self) -> None:
+        import logging
+
+        # 1. `write_file(append=True)` returns accurate cumulative total_lines
+        f_res1 = self.engine.write_file("docs/log.txt", "line1\nline2\n")
+        self.assertEqual(f_res1["total_lines"], 2)
+        f_res2 = self.engine.write_file("docs/log.txt", "line3\nline4\nline5\n", append=True)
+        self.assertEqual(f_res2["total_lines"], 5)
+
+        # 2. `translate_cross_platform_path` translates `\\wsl.localhost\<Distro>\...` inside WSL2
+        translated_wsl = translate_cross_platform_path(
+            r"\\wsl.localhost\Ubuntu\home\alice\repo\main.py",
+            target_is_windows=False,
+            is_wsl=True,
+        )
+        self.assertEqual(translated_wsl, "/home/alice/repo/main.py")
+
+        # 3. `build_shell_invocation` prefers `bash` on `auto` even if login shell is `/usr/bin/zsh`,
+        #    unless `prefer_default_shell=True` (`--shell` explicitly configured).
+        posix_shells = {"bash": "/usr/bin/bash", "zsh": "/usr/bin/zsh", "sh": "/bin/sh"}
+        _, auto_lbl = build_shell_invocation(
+            "ls *.nonexistent 2>/dev/null || true",
+            "auto",
+            posix_shells,
+            "/usr/bin/zsh",
+            is_windows_host=False,
+            prefer_default_shell=False,
+        )
+        self.assertEqual(auto_lbl, "bash")
+
+        _, explicit_lbl = build_shell_invocation(
+            "echo hi",
+            "auto",
+            posix_shells,
+            "/usr/bin/zsh",
+            is_windows_host=False,
+            prefer_default_shell=True,
+        )
+        self.assertEqual(explicit_lbl, "zsh")
+
+        # 4. Uvicorn access-log secret redaction (5-tuple args used by `uvicorn.access`)
+        secret_val = "sec_99887766554433221100aabbccddeeff"
+        flt = SecretRedactingLogFilter([secret_val])
+        rec = logging.LogRecord(
+            name="uvicorn.access",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='%s - "%s %s HTTP/%s" %d',
+            args=("108.177.68.1:0", "POST", f"/{secret_val}/mcp", "1.1", 200),
+            exc_info=None,
+        )
+        flt.filter(rec)
+        formatted = rec.getMessage()
+        self.assertNotIn(secret_val, formatted)
+        self.assertIn("POST /<secret>/mcp HTTP/1.1", formatted)
+
+        log_cfg = copy_uvicorn_log_config_with_redaction(secret_val)
+        self.assertIn("secret_redactor", log_cfg.get("filters", {}))
+
+        # 5. Stateless Streamable HTTP app accepts tool calls with stale/arbitrary Mcp-Session-Id
+        mcp = build_mcp_server(self.engine)
+        asgi_app = create_http_asgi_app(
+            mcp,
+            url_secret=secret_val,
+            node_name="stateless-node",
+            stateless_http=True,
+        )
+
+        async def post_tool_with_stale_session() -> tuple[int, str]:
+            inner = asgi_app.app
+            sent: list[dict] = []
+            req_body = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "tools/call",
+                    "params": {"name": "find_files", "arguments": {"pattern": "*.py"}},
+                }
+            ).encode("utf-8")
+            delivered = False
+
+            async def receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": req_body, "more_body": False}
+                await asyncio.sleep(60)
+
+            async def send(msg):
+                sent.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "path": f"/{secret_val}/mcp",
+                "raw_path": f"/{secret_val}/mcp".encode("utf-8"),
+                "query_string": b"",
+                "client": ("203.0.113.9", 44300),
+                "headers": [
+                    (b"accept", b"application/json, text/event-stream"),
+                    (b"content-type", b"application/json"),
+                    (b"mcp-session-id", b"stale-worker-session-from-before-restart"),
+                ],
+            }
+            ctx = inner.router.lifespan_context(inner)
+            async with ctx:
+                await asgi_app(scope, receive, send)
+            status_code = next(m["status"] for m in sent if m["type"] == "http.response.start")
+            raw_out = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+            return status_code, raw_out.decode("utf-8", errors="replace")
+
+        code, body_text = asyncio.run(post_tool_with_stale_session())
+        self.assertEqual(code, 200)
+        self.assertIn("src/one.py", body_text)
 
 
 if __name__ == "__main__":

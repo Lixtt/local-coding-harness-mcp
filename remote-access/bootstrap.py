@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import secrets
 import socket
@@ -36,6 +37,14 @@ def _default_node_name() -> str:
     return raw or "local-node"
 
 
+def _chmod_private(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def _upsert_env_key(env_path: Path, key: str, value: str) -> None:
     lines = env_path.read_text(encoding="utf-8-sig").splitlines()
     out: list[str] = []
@@ -50,6 +59,7 @@ def _upsert_env_key(env_path: Path, key: str, value: str) -> None:
     if not updated:
         out.append(f"{key}={value}")
     env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _chmod_private(env_path)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -159,6 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         ]
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _chmod_private(env_path)
         print(
             f"Wrote {env_path} (node_name={node_name}, workspace={workspace}, mode={args.mode}, port={args.port})"
         )
@@ -175,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         }
         relay_path.parent.mkdir(parents=True, exist_ok=True)
         relay_path.write_text(json.dumps(relay, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(relay_path)
         print(
             f"Wrote relay configuration: {relay_path} (remote_port={args.remote_port}, target={args.ssh_target})"
         )

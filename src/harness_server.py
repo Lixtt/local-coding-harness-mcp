@@ -35,9 +35,12 @@ import configparser
 import difflib
 import errno
 import fnmatch
+import glob
 import hashlib
 import hmac
+import inspect
 import json
+import logging
 import os
 import platform
 import re
@@ -220,6 +223,22 @@ ShellName = Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "w
 # ======================================================================
 
 
+def _read_os_release_distro() -> str | None:
+    os_rel = Path("/etc/os-release")
+    if not os_rel.is_file():
+        return None
+    try:
+        fields: dict[str, str] = {}
+        for raw in os_rel.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                fields[k.strip()] = v.strip().strip('"').strip("'")
+        return fields.get("NAME") or fields.get("ID") or None
+    except OSError:
+        return None
+
+
 def detect_wsl2() -> tuple[bool, str | None]:
     if IS_WINDOWS:
         return False, None
@@ -227,7 +246,7 @@ def detect_wsl2() -> tuple[bool, str | None]:
     try:
         osrelease = Path("/proc/sys/kernel/osrelease").read_text(encoding="utf-8").lower()
         if "microsoft" in osrelease or "wsl" in osrelease:
-            return True, distro or "WSL"
+            return True, distro or _read_os_release_distro() or "WSL"
     except OSError:
         pass
     if distro:
@@ -280,6 +299,10 @@ def translate_cross_platform_path(
         return s
 
     if is_wsl:
+        # Convert `\\wsl.localhost\<Distro>\home\...` or `\\wsl$\<Distro>\...` -> `/home/...` inside WSL2
+        wsl_unc = parse_windows_wsl_unc_path(s)
+        if wsl_unc is not None:
+            return wsl_unc[1]
         # Convert `C:\Users\foo` or `C:/Users/foo` -> `/mnt/c/Users/foo` inside WSL2
         m = WIN_DRIVE_RE.match(s)
         if m:
@@ -326,7 +349,7 @@ def format_posix_relpath(target: Path, root: Path) -> str:
         return target.as_posix()
 
 
-def detect_available_shells(is_wsl: bool) -> dict[str, str]:
+def detect_available_shells(is_wsl: bool, wsl_mount_root: str = "/mnt") -> dict[str, str]:
     shells: dict[str, str] = {}
     if IS_WINDOWS:
         for name, candidates in [
@@ -353,14 +376,48 @@ def detect_available_shells(is_wsl: bool) -> dict[str, str]:
             if found:
                 shells[name] = found
         if is_wsl:
-            for name, exe in [
-                ("pwsh", "pwsh.exe"),
-                ("powershell", "powershell.exe"),
-                ("cmd", "cmd.exe"),
-            ]:
-                found = shutil.which(exe)
-                if found:
-                    shells[name] = found
+            mount_c = Path(wsl_mount_root.rstrip("/") + "/c")
+            win_candidates: list[tuple[str, list[str]]] = [
+                (
+                    "pwsh",
+                    [
+                        "pwsh.exe",
+                        *sorted(
+                            glob.glob(str(mount_c / "Program Files/PowerShell/*/pwsh.exe")),
+                            reverse=True,
+                        ),
+                        *sorted(
+                            glob.glob(
+                                str(mount_c / "Users/*/AppData/Local/Microsoft/WindowsApps/pwsh.exe")
+                            )
+                        ),
+                    ],
+                ),
+                (
+                    "powershell",
+                    [
+                        "powershell.exe",
+                        str(mount_c / "Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
+                    ],
+                ),
+                (
+                    "cmd",
+                    [
+                        "cmd.exe",
+                        str(mount_c / "Windows/System32/cmd.exe"),
+                    ],
+                ),
+            ]
+            for name, candidates in win_candidates:
+                for cand in candidates:
+                    found = (
+                        shutil.which(cand)
+                        if not os.path.isabs(cand)
+                        else (cand if os.path.exists(cand) else None)
+                    )
+                    if found:
+                        shells[name] = found
+                        break
     return shells
 
 
@@ -373,6 +430,7 @@ def build_shell_invocation(
     is_windows_host: bool = IS_WINDOWS,
     is_wsl_host: bool = False,
     run_cwd: Path | str | None = None,
+    prefer_default_shell: bool = False,
 ) -> tuple[list[str], str]:
     """
     Build deterministic `[executable, ...args]` invocation for any target shell
@@ -395,8 +453,11 @@ def build_shell_invocation(
                         chosen = candidate  # type: ignore[assignment]
                         break
         else:
+            # Prefer `bash` for `execute_bash(shell="auto")` so Bash idioms (`HEAD^`, URL `?`,
+            # `pkg[extra]`, 0-indexed arrays) never trip zsh `NOMATCH`, unless `--shell` was
+            # explicitly configured or `bash` is absent.
             base = Path(default_shell_path).name.lower()
-            if base in ("zsh", "bash", "sh") and base in available_shells:
+            if prefer_default_shell and base in ("zsh", "bash", "sh") and base in available_shells:
                 chosen = base  # type: ignore[assignment]
             else:
                 for candidate in ("bash", "zsh", "sh"):
@@ -680,7 +741,8 @@ class CodingHarnessEngine:
         self.is_macos = IS_MACOS
         self.is_wsl, self.wsl_distro = detect_wsl2()
         self.wsl_mount_root = get_wsl_automount_root() if self.is_wsl else "/mnt"
-        self.available_shells = detect_available_shells(self.is_wsl)
+        self.available_shells = detect_available_shells(self.is_wsl, self.wsl_mount_root)
+        self._explicit_default_shell = bool(default_shell)
         self.prefer_pipe_backend = prefer_pipe_backend
         self.hostname = platform.node() or socket.gethostname() or "localhost"
         self.node_name = (
@@ -1329,6 +1391,7 @@ class CodingHarnessEngine:
             else (False if line_ending == "lf" else ("\r\n" in content))
         )
 
+        final_text_for_count = content
         if target.exists():
             if target.is_dir():
                 raise HarnessError(f"Target is a directory: {self._rel(target)}")
@@ -1341,6 +1404,7 @@ class CodingHarnessEngine:
                     if line_ending == "auto":
                         uses_crlf = dec.uses_crlf
                     combined_lf = dec.text.replace("\r\n", "\n") + content.replace("\r\n", "\n")
+                    final_text_for_count = combined_lf
                     new_bytes = encode_text_bytes(
                         combined_lf,
                         encoding=encoding,
@@ -1378,7 +1442,7 @@ class CodingHarnessEngine:
 
         self._atomic_write_bytes(target, new_bytes)
         rec = self._record_read(target, new_bytes)
-        line_count = len(content.replace("\r\n", "\n").splitlines())
+        line_count = len(final_text_for_count.replace("\r\n", "\n").splitlines())
 
         self._audit(
             "write_file",
@@ -2060,6 +2124,7 @@ class CodingHarnessEngine:
             is_windows_host=self.is_windows,
             is_wsl_host=self.is_wsl,
             run_cwd=run_cwd,
+            prefer_default_shell=self._explicit_default_shell,
         )
 
         wait_ms = max(100, min(wait_ms_before_async, 30_000))
@@ -2168,6 +2233,13 @@ class CodingHarnessEngine:
         ):
             # Avoid Win32/CMD UNC current-directory errors when `wsl --cd` handles Linux CWD
             spawn_cwd = str(Path.home())
+        elif self.is_wsl and shell_label == "cmd":
+            mount_prefix = self.wsl_mount_root.rstrip("/") + "/"
+            if not spawn_cwd.startswith(mount_prefix):
+                # Avoid `CMD.EXE was started with UNC path` noise when CWD is on Linux ext4
+                win_c = Path(f"{mount_prefix}c")
+                if win_c.is_dir():
+                    spawn_cwd = str(win_c)
 
         # 1. Native Windows ConPTY via pywinpty
         if self.is_windows and HAS_WINPTY and not self.prefer_pipe_backend and WinPtyProcess is not None:
@@ -3260,16 +3332,85 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
     return mcp
 
 
+class SecretRedactingLogFilter(logging.Filter):
+    """Redact HARNESS_URL_SECRET and HARNESS_AUTH_TOKEN from Uvicorn access/error logs."""
+
+    def __init__(self, secrets_to_mask: list[str]) -> None:
+        super().__init__()
+        self._secrets = [s.strip() for s in secrets_to_mask if s and len(s.strip()) >= 6]
+
+    def _scrub(self, value: Any) -> Any:
+        if isinstance(value, str):
+            out = value
+            for sec in self._secrets:
+                if sec in out:
+                    out = out.replace(sec, "<secret>")
+            return out
+        return value
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not self._secrets:
+            return True
+        record.msg = self._scrub(record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._scrub(a) for a in record.args)
+        elif isinstance(record.args, dict):
+            record.args = {k: self._scrub(v) for k, v in record.args.items()}
+        return True
+
+
+def install_uvicorn_secret_redaction(*secrets_to_mask: str | None) -> SecretRedactingLogFilter:
+    valid = [s for s in secrets_to_mask if s and len(s.strip()) >= 6]
+    flt = SecretRedactingLogFilter(valid)
+    for logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
+        lg = logging.getLogger(logger_name)
+        lg.addFilter(flt)
+    return flt
+
+
+def copy_uvicorn_log_config_with_redaction(*secrets_to_mask: str | None) -> dict[str, Any]:
+    import copy
+    import uvicorn.config
+
+    cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    valid = [s for s in secrets_to_mask if s and len(s.strip()) >= 6]
+    if valid:
+        cfg.setdefault("filters", {})["secret_redactor"] = {
+            "()": SecretRedactingLogFilter,
+            "secrets_to_mask": valid,
+        }
+        for handler_cfg in cfg.get("handlers", {}).values():
+            if isinstance(handler_cfg, dict):
+                filters = list(handler_cfg.get("filters") or [])
+                if "secret_redactor" not in filters:
+                    filters.append("secret_redactor")
+                handler_cfg["filters"] = filters
+    return cfg
+
+
 def create_http_asgi_app(
     mcp: Any,
     bearer_token: str | None = None,
     url_secret: str | None = None,
     node_name: str | None = None,
+    stateless_http: bool = True,
 ) -> Any:
     if hasattr(mcp, "http_app"):
-        inner_app = mcp.http_app(path="/mcp")
+        kwargs: dict[str, Any] = {"path": "/mcp"}
+        try:
+            if "stateless_http" in inspect.signature(mcp.http_app).parameters:
+                kwargs["stateless_http"] = stateless_http
+        except (TypeError, ValueError):
+            pass
+        inner_app = mcp.http_app(**kwargs)
     elif hasattr(mcp, "streamable_http_app"):
-        inner_app = mcp.streamable_http_app()
+        kwargs = {}
+        try:
+            if "stateless_http" in inspect.signature(mcp.streamable_http_app).parameters:
+                kwargs["stateless_http"] = stateless_http
+        except (TypeError, ValueError):
+            pass
+        inner_app = mcp.streamable_http_app(**kwargs)
     else:
         raise RuntimeError(
             "Installed FastMCP version does not expose `http_app` or `streamable_http_app`."
@@ -3347,6 +3488,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("HARNESS_ENABLE_CLI_DISPATCH", "").lower() == "true",
         help="Expose `dispatch_local_agent` to trigger local gemini/claude/codex CLIs",
     )
+    parser.add_argument(
+        "--stateful-http",
+        action="store_true",
+        default=os.environ.get("HARNESS_STATELESS_HTTP", "true").strip().lower()
+        in ("0", "false", "no"),
+        help="Use stateful MCP HTTP session IDs instead of stateless Streamable HTTP (default: stateless)",
+    )
     return parser.parse_args(argv)
 
 
@@ -3386,11 +3534,14 @@ def main() -> None:
 
     import uvicorn
 
+    stateless_http = not args.stateful_http
+    install_uvicorn_secret_redaction(args.url_secret, args.auth_token)
     asgi_app = create_http_asgi_app(
         mcp,
         bearer_token=args.auth_token,
         url_secret=args.url_secret,
         node_name=engine.node_name,
+        stateless_http=stateless_http,
     )
     endpoint_hint = (
         f"http://{args.host}:{args.port}/<secret>/mcp"
@@ -3404,12 +3555,14 @@ def main() -> None:
         f"  Workspace : {engine.workspace_root}\n"
         f"  Shells    : {', '.join(engine.available_shells.keys())}\n"
         f"  Mode      : {engine.mode}\n"
+        f"  HTTP Mode : {'stateless (multi-worker resilient)' if stateless_http else 'stateful'}\n"
         f"  Endpoint  : {endpoint_hint}\n"
         f"  Health    : http://{args.host}:{args.port}/healthz\n"
         f"  Auth      : {'Bearer/Secret enabled' if (args.auth_token or args.url_secret) else 'NONE (loopback only)'}",
         file=sys.stderr,
     )
-    uvicorn.run(asgi_app, host=args.host, port=args.port, log_level="info")
+    log_cfg = copy_uvicorn_log_config_with_redaction(args.url_secret, args.auth_token)
+    uvicorn.run(asgi_app, host=args.host, port=args.port, log_level="info", log_config=log_cfg)
 
 
 if __name__ == "__main__":

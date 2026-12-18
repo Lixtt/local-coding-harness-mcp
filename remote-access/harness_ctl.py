@@ -41,6 +41,14 @@ PLACEHOLDER_SECRETS = {
 URL_SECRET_SEGMENT_RE = re.compile(r"(https?://[^\s/]+(?:/[^\s/]+)*?)/(sec_[A-Za-z0-9_-]+|[0-9a-fA-F]{24,})(/mcp\b)")
 
 
+def _chmod_private(path: Path) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
 def parse_env_file(env_path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
     if not env_path.is_file():
@@ -343,6 +351,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         ]
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _chmod_private(env_path)
         print(f"Created {env_path} with new secret and requested settings.")
         return 0
 
@@ -366,6 +375,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
             out_lines.append(f"{k}={v}")
 
     env_path.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+    _chmod_private(env_path)
     summary = ", ".join(f"{k}={v}" for k, v in updates.items())
     print(f"Updated {env_path} ({summary}). Existing secrets preserved.")
     return 0

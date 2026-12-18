@@ -37,6 +37,14 @@ def rotate_log_if_needed(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
         pass
 
 
+def _chmod_private(path: Path, mode: int = 0o600) -> None:
+    if os.name != "nt":
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+
+
 def load_env() -> dict[str, str]:
     values = dict(os.environ)
     if ENV_FILE.is_file():
@@ -46,21 +54,22 @@ def load_env() -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key:
-                    # .env values populate missing/empty vars; reload picks up Configure edits
-                    if not os.environ.get(key):
-                        values[key] = value
+                if key and (value != "" or key not in values):
+                    # Explicit .env settings take effect on every supervisor reload cycle
+                    values[key] = value
     return values
 
 
 def write_log(message: str) -> None:
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
+        _chmod_private(LOG_DIR, 0o700)
         rotate_log_if_needed(RUNNER_LOG)
         with RUNNER_LOG.open("a", encoding="utf-8") as handle:
             handle.write(
                 f"[{datetime.now().astimezone().isoformat(timespec='seconds')}] {message}\n"
             )
+        _chmod_private(RUNNER_LOG)
     except OSError:
         pass
 
@@ -128,6 +137,8 @@ def build_server_args(python: Path, script: Path, env: dict[str, str]) -> list[s
         args.append("--enable-cli-dispatch")
     if (env.get("HARNESS_ALLOW_OUTSIDE_WORKSPACE") or "").strip().lower() in ("1", "true", "yes"):
         args.append("--allow-outside-workspace")
+    if (env.get("HARNESS_STATELESS_HTTP") or "true").strip().lower() in ("0", "false", "no"):
+        args.append("--stateful-http")
     # Note: HARNESS_URL_SECRET and HARNESS_AUTH_TOKEN are passed via `env` rather than CLI argv
     # so secrets never appear in `ps aux` or `Win32_Process.CommandLine`.
     return args
@@ -164,6 +175,8 @@ def main() -> int:
         )
         try:
             with STDOUT_LOG.open("a", encoding="utf-8") as out, STDERR_LOG.open("a", encoding="utf-8") as err:
+                _chmod_private(STDOUT_LOG)
+                _chmod_private(STDERR_LOG)
                 err.write(
                     f"--- harness server start {datetime.now().astimezone().isoformat(timespec='seconds')} ---\n"
                 )
