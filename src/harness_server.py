@@ -4,11 +4,12 @@
 # dependencies = [
 #   "fastmcp>=2.6.0,<5.0.0",
 #   "uvicorn>=0.30.0",
+#   "pypdf>=5.0.0",
 #   "pywinpty>=2.0.13; sys_platform == 'win32'",
 # ]
 # ///
 """
-Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.5.2)
+Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.6.0)
 =================================================================================
 Modular implementation resides in `src/local_harness/`. This entrypoint preserves
 100% CLI, service-runner (`src/harness_server.py`), and `from harness_server import ...`
@@ -26,10 +27,12 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from local_harness import (  # noqa: E402, F401
+    ALL_DOCUMENT_EXTENSIONS,
     ANNOTATION_PROFILES,
     CATASTROPHIC_PATTERNS,
     CONTROL_SEQUENCES,
     DEFAULT_IGNORED_DIRS,
+    DOCUMENT_EXTENSIONS,
     HARNESS_VERSION,
     HAS_POSIX_PTY,
     HAS_WINPTY,
@@ -79,6 +82,7 @@ from local_harness import (  # noqa: E402, F401
     parse_structured_operations,
     parse_v4a_patch,
     parse_windows_wsl_unc_path,
+    render_document_view,
     strip_ansi_sequences,
     strip_windows_unc_prefix,
     translate_cross_platform_path,

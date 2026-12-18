@@ -8,10 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from .encoding import decode_text_bytes
+from .notebook import parse_ipynb_bytes, render_ipynb_view
 
 EXT_LANGUAGE_MAP: dict[str, str] = {
     ".py": "python",
     ".pyi": "python",
+    ".ipynb": "jupyter",
     ".ts": "typescript",
     ".tsx": "typescript",
     ".js": "javascript",
@@ -355,6 +357,78 @@ def format_symbol_lines(symbols: list[dict[str, Any]], indent: int = 0) -> list[
     return lines
 
 
+def _offset_symbol_lines(symbols: list[dict[str, Any]], line_offset: int) -> None:
+    for sym in symbols:
+        sym["line"] = int(sym["line"]) + line_offset
+        sym["end_line"] = int(sym.get("end_line") or sym["line"]) + line_offset
+        if sym.get("children"):
+            _offset_symbol_lines(sym["children"], line_offset)
+
+
+def flatten_matching_symbols(
+    symbols: list[dict[str, Any]],
+    query: str,
+    *,
+    rel_path: str,
+    text_lines: list[str],
+    parent_chain: str = "",
+) -> list[dict[str, Any]]:
+    """Recursively match `query` (exact, case-insensitive, or qualified `Class.method` / substring) across symbols."""
+    q = query.strip()
+    q_low = q.lower()
+    hits: list[dict[str, Any]] = []
+    for sym in symbols:
+        name = str(sym.get("name") or "")
+        qualified = f"{parent_chain}.{name}" if parent_chain else name
+        qual_low = qualified.lower()
+        name_low = name.lower()
+
+        score: int | None = None
+        if name == q or qualified == q:
+            score = 0
+        elif name_low == q_low or qual_low == q_low:
+            score = 1
+        elif q_low in qual_low:
+            score = 2
+
+        if score is not None:
+            s_ln = max(1, int(sym.get("line") or 1))
+            e_ln = max(s_ln, int(sym.get("end_line") or s_ln))
+            p_end = min(len(text_lines), e_ln, s_ln + 4)
+            preview = "\n".join(
+                f"  {ln_no:>4} | {text_lines[ln_no - 1][:140]}"
+                for ln_no in range(s_ln, p_end + 1)
+                if 1 <= ln_no <= len(text_lines)
+            )
+            hits.append(
+                {
+                    "score": score,
+                    "path": rel_path,
+                    "kind": sym.get("kind", "symbol"),
+                    "name": name,
+                    "qualified_name": qualified,
+                    "signature": sym.get("signature", name),
+                    "line": s_ln,
+                    "end_line": e_ln,
+                    "doc": sym.get("doc"),
+                    "preview": preview,
+                }
+            )
+
+        children = sym.get("children") or []
+        if children:
+            hits.extend(
+                flatten_matching_symbols(
+                    children,
+                    query,
+                    rel_path=rel_path,
+                    text_lines=text_lines,
+                    parent_chain=qualified,
+                )
+            )
+    return hits
+
+
 def extract_file_outline(
     path: Path,
     rel_path: str,
@@ -363,6 +437,49 @@ def extract_file_outline(
     include_private: bool = True,
 ) -> dict[str, Any]:
     raw = path.read_bytes()
+    ext = path.suffix.lower()
+    if ext == ".ipynb":
+        nb = parse_ipynb_bytes(raw)
+        if nb is not None:
+            nb_view = render_ipynb_view(nb)
+            rendered_lines = nb_view["rendered_text"].splitlines()
+            nb_symbols: list[dict[str, Any]] = []
+            k_lang = nb_view["kernel_language"]
+            for cspan in nb_view["cell_spans"]:
+                c_idx = cspan["cell_index"]
+                ctype = cspan["cell_type"]
+                c_src = cspan["source"]
+                offset = int(cspan["code_start_line"]) - 1
+                if ctype == "markdown":
+                    md_syms = _extract_markdown_headings(c_src, max_depth=max_depth)
+                    _offset_symbol_lines(md_syms, offset)
+                    for s_item in md_syms:
+                        s_item["signature"] = f"[Cell {c_idx}] {s_item['signature']}"
+                    nb_symbols.extend(md_syms)
+                elif ctype == "code" and c_src.strip():
+                    if k_lang in ("python", "py", "ipython"):
+                        c_syms, _ = _extract_python_ast_symbols(
+                            c_src, max_depth=max_depth, include_private=include_private
+                        )
+                    elif k_lang in REGEX_SYMBOL_PATTERNS:
+                        c_syms = _extract_regex_symbols(c_src, k_lang, include_private=include_private)
+                    else:
+                        c_syms = []
+                    _offset_symbol_lines(c_syms, offset)
+                    for s_item in c_syms:
+                        s_item["signature"] = f"[Cell {c_idx}] {s_item['signature']}"
+                    nb_symbols.extend(c_syms)
+            return {
+                "path": rel_path,
+                "language": f"jupyter ({k_lang})",
+                "total_lines": len(rendered_lines),
+                "cell_count": nb_view["cell_count"],
+                "symbol_count": count_symbols(nb_symbols),
+                "symbols": nb_symbols,
+                "rendered": "\n".join(format_symbol_lines(nb_symbols)),
+                "_text_lines": rendered_lines,
+            }
+
     dec = decode_text_bytes(raw)
     if dec is None:
         return {
@@ -374,8 +491,8 @@ def extract_file_outline(
         }
 
     text_lf = dec.text.replace("\r\n", "\n")
-    total_lines = len(text_lf.splitlines())
-    ext = path.suffix.lower()
+    text_lines = text_lf.splitlines()
+    total_lines = len(text_lines)
     lang = EXT_LANGUAGE_MAP.get(ext, "text")
     warning: str | None = None
 
@@ -399,6 +516,7 @@ def extract_file_outline(
         "symbol_count": count_symbols(symbols),
         "symbols": symbols,
         "rendered": "\n".join(format_symbol_lines(symbols)),
+        "_text_lines": text_lines,
     }
     if warning:
         res["parse_warning"] = warning

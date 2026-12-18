@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Comprehensive test suite for v0.5.2 Antigravity / Codex / Claude-Code architecture & toolset."""
+"""Comprehensive test suite for v0.6.0 Antigravity / Codex / Claude-Code architecture & toolset."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import json
 import os
@@ -91,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.5.2")
+        self.assertEqual(HARNESS_VERSION, "0.6.0")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.5.2")
+        self.assertEqual(info_a["version"], "0.6.0")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -343,11 +344,12 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
 
         # 5. Legacy v0.4.0 tool aliases (`switch_mode`, `move_path`, `delete_path`) remain callable
-        #    for un-refreshed MCP sessions without polluting `tools/list` (strictly 14 core tools)!
+        #    for un-refreshed MCP sessions without polluting `tools/list` (strictly 13 core tools)!
         listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
-        self.assertEqual(len(listed_names), 14)
+        self.assertEqual(len(listed_names), 13)
         self.assertNotIn("switch_mode", listed_names)
         self.assertNotIn("delete_path", listed_names)
+        self.assertNotIn("task_tracker", listed_names)
 
         (self.ws_a / "src" / "legacy_tmp.txt").write_text("legacy\n", encoding="utf-8")
         asyncio.run(mcp.call_tool("move_path", {"src": "src/legacy_tmp.txt", "dst": "src/legacy_moved.txt"}))
@@ -356,6 +358,11 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.assertFalse((self.ws_a / "src" / "legacy_moved.txt").exists())
         asyncio.run(mcp.call_tool("switch_mode", {"mode": "architect"}))
         self.assertEqual(self.engine.mode, "architect")
+        tt_res = asyncio.run(
+            mcp.call_tool("task_tracker", {"action": "write", "markdown_checklist": "- [x] compat\n"})
+        )
+        tt_blocks = tt_res.content if hasattr(tt_res, "content") else tt_res
+        self.assertIn("TASK TRACKER saved", tt_blocks[0].text)
 
     def test_08_v051_annotation_profiles_catalog_docstrings_outline_and_gitignore(self) -> None:
         # 1. Every tool's sentence-1 catalog summary must be free of mid-sentence dot truncation
@@ -570,6 +577,281 @@ diff --git a/src/service.py b/src/service.py
         self.assertTrue(st_fmt.startswith("[FS STAT: src/service.py | kind=file"))
         tl_fmt = format_tool_result("manage_task", self.engine.manage_task("list"), "compact")
         self.assertTrue(tl_fmt.startswith("[TASKS:"))
+
+    def test_10_v060_symbol_jump_ipynb_notebook_multimodal_images_and_persistent_env(self) -> None:
+        # 1. Workspace-wide symbol definition jump (`code_outline(symbol=...)`)
+        sym_hit = self.engine.code_outline(symbol="WorkerPool.start")
+        self.assertEqual(sym_hit["mode"], "symbol_search")
+        self.assertEqual(sym_hit["count"], 1)
+        self.assertEqual(sym_hit["matches"][0]["path"], "src/service.py")
+        self.assertEqual(sym_hit["matches"][0]["qualified_name"], "WorkerPool.start")
+        self.assertIn("async def start", sym_hit["matches"][0]["preview"])
+        sym_fmt = format_tool_result("code_outline", sym_hit, "compact")
+        self.assertIn("[SYMBOL SEARCH: 'WorkerPool.start'", sym_fmt)
+
+        # 2. Native Jupyter Notebook (`.ipynb`) clean rendering (base64 folded), outline & surgical cell edit
+        fake_b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" * 50
+        sample_nb = {
+            "nbformat": 4,
+            "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"language": "python", "name": "python3"}},
+            "cells": [
+                {"cell_type": "markdown", "metadata": {}, "source": ["# Strategy Backtest\n", " Sharpe summary.\n"]},
+                {
+                    "cell_type": "code",
+                    "execution_count": 1,
+                    "metadata": {},
+                    "source": ["def sharpe_ratio(ret: float, vol: float) -> float:\n", "    return ret / vol\n"],
+                    "outputs": [
+                        {
+                            "output_type": "display_data",
+                            "data": {"image/png": fake_b64_png, "text/plain": ["<Figure 800x400>"]},
+                            "metadata": {},
+                        }
+                    ],
+                },
+            ],
+        }
+        nb_path = self.ws_a / "research.ipynb"
+        nb_path.write_text(json.dumps(sample_nb, indent=1), encoding="utf-8")
+
+        nb_view = self.engine.view_file("research.ipynb")
+        self.assertTrue(nb_view["is_notebook"])
+        self.assertEqual(nb_view["cell_count"], 2)
+        self.assertIn("[Cell 1 | code | exec=1]", nb_view["content"])
+        self.assertIn("[Output image: image/png", nb_view["content"])
+        # Base64 blob MUST NOT pollute context!
+        self.assertNotIn(fake_b64_png[:40], nb_view["content"])
+
+        # Outline & symbol jump work across `.ipynb` cells too!
+        nb_sym = self.engine.code_outline(symbol="sharpe_ratio")
+        self.assertEqual(nb_sym["count"], 1)
+        self.assertEqual(nb_sym["matches"][0]["path"], "research.ipynb")
+
+        # Edit `.ipynb` cell source surgically without breaking JSON or wiping outputs
+        nb_edit = self.engine.edit_file(
+            "research.ipynb",
+            old_text="def sharpe_ratio(ret: float, vol: float) -> float:\n    return ret / vol",
+            new_text="def sharpe_ratio(ret: float, vol: float) -> float:\n    return ret / max(vol, 1e-8)",
+        )
+        self.assertTrue(nb_edit["is_notebook"])
+        saved_nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertIn("max(vol, 1e-8)", "".join(saved_nb["cells"][1]["source"]))
+        # Original output image inside cell 1 must remain intact on disk!
+        self.assertEqual(saved_nb["cells"][1]["outputs"][0]["data"]["image/png"], fake_b64_png)
+
+        # 3. Multimodal local image vision (`ImageContent`) & `view_file(stat_only=True)`
+        png_1x1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        (self.ws_a / "equity.png").write_bytes(png_1x1)
+        mcp = build_mcp_server(self.engine, output_format="compact")
+        img_call = asyncio.run(mcp.call_tool("view_file", {"path": "equity.png"}))
+        img_blocks = img_call.content if hasattr(img_call, "content") else img_call
+        self.assertEqual(len(img_blocks), 2)
+        self.assertIn("[IMAGE: equity.png | image/png | 1x1", img_blocks[0].text)
+        self.assertEqual(img_blocks[1].type, "image")
+        self.assertEqual(img_blocks[1].mimeType, "image/png")
+
+        stat_res = self.engine.view_file("src/service.py", stat_only=True)
+        self.assertEqual(stat_res["action"], "stat")
+        self.assertEqual(stat_res["kind"], "file")
+
+        # 4. Persistent session `cwd` and `env` via `harness_init` (with secret masking)
+        init_env = self.engine.harness_init(
+            cwd="src",
+            env={"HARNESS_CUSTOM_FLAG": "alpha_42", "MY_API_TOKEN": "super_secret_val"},
+            session_id="env_sess",
+        )
+        self.assertTrue(init_env["current_cwd"].endswith("src"))
+        self.assertEqual(init_env["persistent_env"]["HARNESS_CUSTOM_FLAG"], "alpha_42")
+        self.assertEqual(init_env["persistent_env"]["MY_API_TOKEN"], "<redacted>")
+
+        py_exe = f'& "{sys.executable}"' if self.engine.is_windows else f'"{sys.executable}"'
+        exec_env = self.engine.execute_bash(
+            f'{py_exe} -c "import os, pathlib; print(pathlib.Path.cwd().name, os.environ.get(\'HARNESS_CUSTOM_FLAG\'))"',
+            session_id="env_sess",
+        )
+        self.assertIn("src alpha_42", exec_env["output"])
+
+        # Unset env var with None and reset cwd="."
+        reset_env = self.engine.harness_init(
+            cwd=".",
+            env={"HARNESS_CUSTOM_FLAG": None},
+            session_id="env_sess",
+        )
+        self.assertNotIn("HARNESS_CUSTOM_FLAG", reset_env["persistent_env"])
+        self.assertEqual(Path(reset_env["current_cwd"]), self.ws_a)
+
+    def test_11_v060_rich_documents_pdf_pptx_docx_xlsx_and_edit_guard(self) -> None:
+        import zipfile
+
+        # 1. Build a real minimal OpenXML `.pptx` (2 slides, table + speaker notes)
+        pptx_path = self.ws_a / "architecture_deck.pptx"
+        with zipfile.ZipFile(pptx_path, "w") as zf:
+            zf.writestr(
+                "ppt/presentation.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst>'
+                "</p:presentation>",
+            )
+            zf.writestr(
+                "ppt/_rels/presentation.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="slide" Target="slides/slide1.xml"/>'
+                '<Relationship Id="rId2" Type="slide" Target="slides/slide2.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree>"
+                "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"title\"/></p:nvPr></p:nvSpPr>"
+                "<p:txBody><a:p><a:r><a:t>Science Harness Roadmap</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<p:sp><p:txBody><a:p><a:pPr lvl=\"1\"/><a:r><a:t>Zero-bloat 13 tools</a:t></a:r></a:p></p:txBody></p:sp>"
+                "</p:spTree></p:cSld></p:sld>",
+            )
+            zf.writestr(
+                "ppt/slides/_rels/slide1.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>'
+                "</Relationships>",
+            )
+            zf.writestr(
+                "ppt/notesSlides/notesSlide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree>"
+                "<p:sp><p:txBody><a:p><a:r><a:t>Emphasize WSL2 native PTY throughput</a:t></a:r></a:p></p:txBody></p:sp>"
+                "<p:sp><p:nvSpPr><p:nvPr><p:ph type=\"sldNum\"/></p:nvPr></p:nvSpPr>"
+                "<p:txBody><a:p><a:r><a:t>1</a:t></a:r></a:p></p:txBody></p:sp>"
+                "</p:spTree></p:cSld></p:notes>",
+            )
+            zf.writestr(
+                "ppt/slides/slide2.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree>"
+                "<p:graphicFrame><a:graphic><a:graphicData><a:tbl>"
+                "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Metric</a:t></a:r></a:p></a:txBody></a:tc>"
+                "<a:tc><a:txBody><a:p><a:r><a:t>Gain</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
+                "<a:tr><a:tc><a:txBody><a:p><a:r><a:t>Latency</a:t></a:r></a:p></a:txBody></a:tc>"
+                "<a:tc><a:txBody><a:p><a:r><a:t>12x</a:t></a:r></a:p></a:txBody></a:tc></a:tr>"
+                "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"
+                "</p:spTree></p:cSld></p:sld>",
+            )
+
+        pptx_res = self.engine.view_file("architecture_deck.pptx")
+        self.assertTrue(pptx_res["is_document"])
+        self.assertEqual(pptx_res["doc_format"], "pptx")
+        self.assertIn("Slide 1 / 2: Science Harness Roadmap", pptx_res["content"])
+        self.assertIn("- Zero-bloat 13 tools", pptx_res["content"])
+        self.assertIn("Emphasize WSL2 native PTY throughput", pptx_res["content"])
+        self.assertIn("| Latency | 12x |", pptx_res["content"])
+
+        # 2. Build a real minimal `.docx` (Heading + paragraph + table)
+        docx_path = self.ws_a / "spec.docx"
+        with zipfile.ZipFile(docx_path, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body>"
+                '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Design Spec</w:t></w:r></w:p>'
+                "<w:p><w:r><w:t>Supports multimodal and Office files.</w:t></w:r></w:p>"
+                "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Format</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:p><w:r><w:t>Status</w:t></w:r></w:p></w:tc></w:tr>"
+                "<w:tr><w:tc><w:p><w:r><w:t>PDF</w:t></w:r></w:p></w:tc>"
+                "<w:tc><w:p><w:r><w:t>Ready</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+                "</w:body></w:document>",
+            )
+        docx_res = self.engine.view_file("spec.docx")
+        self.assertIn("# Design Spec", docx_res["content"])
+        self.assertIn("| PDF | Ready |", docx_res["content"])
+
+        # 3. Build a real minimal `.xlsx` (sharedStrings + sparse column C)
+        xlsx_path = self.ws_a / "backtest.xlsx"
+        with zipfile.ZipFile(xlsx_path, "w") as zf:
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<si><t>Strategy</t></si><si><t>Sharpe</t></si><si><t>AlphaV6</t></si></sst>",
+            )
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Summary" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                "<sheetData>"
+                '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>'
+                '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="C2"><v>2.45</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+        xlsx_res = self.engine.view_file("backtest.xlsx")
+        self.assertIn("Sheet 1 / 1: Summary", xlsx_res["content"])
+        self.assertIn("| AlphaV6 |  | 2.45 |", xlsx_res["content"])
+
+        # 4. Build a real valid PDF with a text stream and test both `view_file` & `read_files` slice
+        pdf_stream = b"BT /F1 12 Tf 72 720 Td (Quantum Discovery Paper v0.6) Tj ET"
+        objs = [
+            b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+            b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+            f"4 0 obj << /Length {len(pdf_stream)} >>\nstream\n".encode("ascii")
+            + pdf_stream
+            + b"\nendstream\nendobj\n",
+            b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        ]
+        buf = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for ob in objs:
+            offsets.append(len(buf))
+            buf.extend(ob)
+        xref_pos = len(buf)
+        buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        buf.extend(
+            f"trailer << /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+                "ascii"
+            )
+        )
+        (self.ws_a / "paper.pdf").write_bytes(bytes(buf))
+
+        pdf_res = self.engine.view_file("paper.pdf")
+        self.assertTrue(pdf_res["is_document"])
+        self.assertEqual(pdf_res["doc_format"], "pdf")
+        self.assertIn("Quantum Discovery Paper v0.6", pdf_res["content"])
+
+        batch_docs = self.engine.read_files(["paper.pdf:1-5", "architecture_deck.pptx:1-4"])
+        self.assertEqual(batch_docs["succeeded"], 2)
+        self.assertIn("Quantum Discovery Paper v0.6", batch_docs["files"][0]["content"])
+
+        # 5. Guard against accidentally corrupting binary documents via `edit_file`
+        with self.assertRaises(HarnessError) as ctx:
+            self.engine.edit_file("architecture_deck.pptx", old_text="Roadmap", new_text="Plan")
+        self.assertIn("Cannot text-edit binary document", str(ctx.exception))
 
 
 if __name__ == "__main__":

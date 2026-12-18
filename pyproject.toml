@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.5.2"
+version = "0.6.0"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,6 +23,7 @@ classifiers = [
 dependencies = [
   "fastmcp>=2.6.0,<5.0.0",
   "uvicorn>=0.30.0",
+  "pypdf>=5.0.0",
   "pywinpty>=2.0.13; sys_platform == 'win32'",
 ]
 

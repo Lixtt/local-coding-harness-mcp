@@ -1,4 +1,4 @@
-"""FastMCP 14-tool orthogonal server definition, operational playbook instructions, ASGI app, and CLI."""
+"""FastMCP 13-tool orthogonal server definition, operational playbook instructions, ASGI app, and CLI."""
 
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.5.2) — Operational Playbook:
-1. ORIENT: Call `harness_init` first (pass `workspace` or `mode` to switch in one step; pass `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
-2. NAVIGATE CHEAPLY: Use `code_outline` on large files or directories to inspect classes/functions and exact line spans before reading; use `grep_search(context_lines=2)` or `files_only=True` to avoid extra round-trips; batch multi-file reads (including per-file line slices like `"src/foo.py:40-120"`) with `read_files`.
-3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (4-tier adaptive matching) for single-file edits, and `apply_patch` (accepts Codex V4A `*** Begin Patch`, standard Unified Git Diff `--- a/...` / `+++ b/...`, or structured `operations`) for multi-file atomic transactions.
+Local Coding Harness MCP (v0.6.0) — Operational Playbook:
+1. ORIENT & SESSION ENV: Call `harness_init` first (pass `workspace`, `mode`, persistent `cwd`, `env`, or `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
+2. NAVIGATE & INSPECT RICH FILES CHEAPLY: Jump directly to any class/function definition across the workspace with `code_outline(symbol='Name')`, or map files/directories with `code_outline(path=...)`. Use `grep_search(context_lines=2)` or `files_only=True`, and batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`. `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx` documents, renders `.ipynb` cells cleanly, inspects local images multimodally (`ImageContent`), and supports `stat_only=True`.
+3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (4-tier adaptive matching + native `.ipynb` cell editing) for single-file edits, and `apply_patch` (Codex V4A `*** Begin Patch`, standard Unified Git Diff `--- a/...` / `+++ b/...`, or structured `operations`) for multi-file atomic transactions.
 4. FILESYSTEM & GIT: Prefer `fs_manage` (`stat`, `mkdir`, `copy`, `move`, `delete`) over shell commands for file structure changes, and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
 5. TERMINAL & TASKS: Use `execute_bash` for builds/tests (long outputs preserve the bottom 80% error tail and spill full logs to `.harness/tmp/cmd_*.log`) and `manage_task` to interact with or prune background PTY processes.
 """
@@ -196,10 +196,12 @@ def build_mcp_server(
         workspace: str | None = None,
         mode: Literal["architect", "code_writer", "full"] | None = None,
         allowed_write_subpaths: list[str] | None = None,
+        cwd: str | None = None,
+        env: dict[str, str | None] | None = None,
         max_tree_entries: int = 120,
         session_id: str = "default",
     ) -> str:
-        """Inspect or switch workspace root, permission mode ('architect'|'code_writer'|'full'), write subpaths, and isolated `session_id`. Auto-discovers project instructions (AGENTS.md/CLAUDE.md/GEMINI.md), tech stack, shells, git summary, workspace tree, and active task.md."""
+        """Inspect or switch workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Auto-discovers project instructions (AGENTS.md/CLAUDE.md/GEMINI.md), tech stack, shells, git summary, and workspace tree."""
         return _run_safe(
             "harness_init",
             engine.harness_init,
@@ -207,6 +209,8 @@ def build_mcp_server(
             allowed_write_subpaths=allowed_write_subpaths,
             max_tree_entries=max_tree_entries,
             workspace=workspace,
+            cwd=cwd,
+            env=env,
             session_id=session_id,
         )
 
@@ -216,18 +220,50 @@ def build_mcp_server(
         start_line: int | None = None,
         end_line: int | None = None,
         max_lines: int = 400,
+        stat_only: bool = False,
         session_id: str = "default",
-    ) -> str:
-        """Read 1-indexed line slices of a file (or list directory entries). Preserves UTF-8/BOM/UTF-16/GB18030/CRLF metadata and registers the read-before-edit safety lock."""
-        return _run_safe(
-            "view_file",
-            engine.view_file,
-            path=path,
-            start_line=start_line,
-            end_line=end_line,
-            max_lines=max_lines,
-            session_id=session_id,
-        )
+    ) -> Any:
+        """Read 1-indexed line slices of source files, PDF/Office documents (PDF, PPTX, DOCX, XLSX), Jupyter Notebooks, local images (multimodal vision), directories, or metadata (`stat_only=True`). Preserves UTF-8/BOM/UTF-16/GB18030/CRLF metadata and registers the read-before-edit safety lock."""
+        try:
+            res = engine.view_file(
+                path=path,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+                stat_only=stat_only,
+                session_id=session_id,
+            )
+            if res.get("is_image") and res.get("image_base64"):
+                b64_data = res["image_base64"]
+                summary_res = {k: v for k, v in res.items() if k != "image_base64"}
+                hdr_text = format_tool_result("view_file", summary_res, output_format=resolved_format)
+                try:
+                    import mcp.types as mt
+                    try:
+                        from fastmcp.tools import ToolResult
+                    except ImportError:
+                        from fastmcp.tools.tool import ToolResult  # type: ignore[no-redef]
+
+                    return ToolResult(
+                        content=[
+                            mt.TextContent(type="text", text=hdr_text),
+                            mt.ImageContent(type="image", data=b64_data, mimeType=res["mime_type"]),
+                        ]
+                    )
+                except Exception:
+                    return hdr_text
+            return format_tool_result("view_file", res, output_format=resolved_format)
+        except Exception:
+            return _run_safe(
+                "view_file",
+                engine.view_file,
+                path=path,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+                stat_only=stat_only,
+                session_id=session_id,
+            )
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def read_files(
@@ -249,17 +285,19 @@ def build_mcp_server(
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def code_outline(
         path: str = ".",
+        symbol: str | None = None,
         max_depth: int = 2,
         include_private: bool = True,
         include_glob: str | None = None,
         max_files: int = 40,
         session_id: str = "default",
     ) -> str:
-        """Extract AST/structural symbol outlines (classes, methods, functions, signatures, and exact line ranges) for a single file or a multi-file directory RepoMap."""
+        """Extract AST/structural symbol outlines for a file/directory RepoMap, or pass `symbol` to jump directly to matching class/function definitions across the workspace."""
         return _run_safe(
             "code_outline",
             engine.code_outline,
             path=path,
+            symbol=symbol,
             max_depth=max_depth,
             include_private=include_private,
             include_glob=include_glob,
@@ -353,10 +391,11 @@ def build_mcp_server(
         new_text: str | None = None,
         replace_all: bool = False,
         edits: list[dict[str, Any]] | None = None,
+        cell_index: int | None = None,
         dry_run: bool = False,
         session_id: str = "default",
     ) -> str:
-        """Surgically edit an existing file using 3-tier adaptive matching (exact -> trailing-whitespace -> indentation-shift) while preserving BOM, encoding, and CRLF/LF."""
+        """Surgically edit an existing file or Jupyter Notebook cell using 4-tier adaptive matching while preserving BOM, encoding, CRLF/LF, and notebook cell outputs."""
         return _run_safe(
             "edit_file",
             engine.edit_file,
@@ -365,6 +404,7 @@ def build_mcp_server(
             new_text=new_text,
             replace_all=replace_all,
             edits=edits,
+            cell_index=cell_index,
             dry_run=dry_run,
             session_id=session_id,
         )
@@ -474,21 +514,6 @@ def build_mcp_server(
             strip_ansi=strip_ansi,
         )
 
-    @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
-    def task_tracker(
-        action: Literal["read", "write", "clear"] = "read",
-        markdown_checklist: str | None = None,
-        session_id: str = "default",
-    ) -> str:
-        """Read, write, or clear the persistent workspace task checklist across turns and sessions. Stores Markdown checklist items in `.harness/task.md` inside the active session workspace."""
-        return _run_safe(
-            "task_tracker",
-            engine.task_tracker,
-            action=action,
-            markdown_checklist=markdown_checklist,
-            session_id=session_id,
-        )
-
     if engine.enable_cli_dispatch:
 
         @mcp.tool(annotations=TERMINAL_EXEC_ANNOTATIONS)
@@ -508,18 +533,31 @@ def build_mcp_server(
                 session_id=session_id,
             )
 
-    # Transparent compatibility alias routing: `tools/list` exposes only the clean 14-tool v0.5.0
-    # surface, while un-refreshed client sessions calling legacy v0.4.0 tool names (`switch_workspace`,
-    # `switch_mode`, `delete_path`, `move_path`) are routed seamlessly to `harness_init` / `fs_manage`.
+    # Transparent compatibility alias routing: `tools/list` exposes only the clean 13-tool v0.6.0
+    # orthogonal surface, while un-refreshed client sessions calling legacy tool names (`switch_workspace`,
+    # `switch_mode`, `delete_path`, `move_path`, `task_tracker`) continue working seamlessly.
     if hasattr(mcp, "add_middleware"):
         try:
             import mcp.types as mt
             from fastmcp.server.middleware import Middleware
+            try:
+                from fastmcp.tools import ToolResult
+            except ImportError:
+                from fastmcp.tools.tool import ToolResult  # type: ignore[no-redef]
 
             class _LegacyToolAliasMiddleware(Middleware):
                 async def on_call_tool(self, context: Any, call_next: Any) -> Any:
                     msg = context.message
                     args = dict(msg.arguments or {})
+                    if msg.name == "task_tracker":
+                        txt = _run_safe(
+                            "task_tracker",
+                            engine.task_tracker,
+                            action=args.get("action", "read"),
+                            markdown_checklist=args.get("markdown_checklist"),
+                            session_id=args.get("session_id", "default"),
+                        )
+                        return ToolResult(content=[mt.TextContent(type="text", text=txt)])
                     if msg.name in ("switch_workspace", "switch_mode"):
                         new_msg = mt.CallToolRequestParams(name="harness_init", arguments=args)
                         return await call_next(context.copy(message=new_msg))

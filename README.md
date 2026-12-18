@@ -1,19 +1,23 @@
-# Local Coding Harness MCP (v0.5.2)
+# Local Coding Harness MCP (v0.6.0)
 
-> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code**: per-session workspace isolation (`session_id`), AST/multi-language `code_outline` RepoMaps, 4-tier adaptive `edit_file`, atomic multi-file `apply_patch` (accepting both Codex V4A `*** Begin Patch` and standard Unified Git Diffs), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, tail-priority PTY terminals (`ConPTY` / `POSIX PTY`), optional zero-popup `HARNESS_ANNOTATION_PROFILE=trusted`, and a stdlib-only `remote-access/` reverse-SSH + Caddy HTTPS relay suite with 5-step `doctor` diagnostics. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code** in **13 orthogonal tools**: per-session workspace/cwd/env isolation (`session_id`), workspace-wide symbol definition jump (`code_outline(symbol=...)`) & AST RepoMaps, native `.pdf` / `.pptx` / `.docx` / `.xlsx` document parsing, Jupyter `.ipynb` cell reading/editing & multimodal local image vision (`ImageContent`), 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, tail-priority PTY terminals (`ConPTY` / `POSIX PTY`), optional zero-popup `HARNESS_ANNOTATION_PROFILE=trusted`, and a stdlib-only `remote-access/` reverse-SSH + Caddy HTTPS relay suite with 5-step `doctor` diagnostics. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
 
-跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区隔离、AST/多语言符号大纲（RepoMap）、四级自适应智能编辑、双语法多文件原子补丁事务、带上下文代码检索、只读深度 Git 审查与尾优先日志溢写 PTY 终端。
+跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区与持久环境隔离、全库符号定义直达与 AST 符号大纲、PDF/PPTX/DOCX/XLSX 论文与办公文档原生解析、Jupyter `.ipynb` 原生清爽读写、本地图片多模态视觉直传、四级自适应智能编辑、双语法多文件原子补丁事务与尾优先日志溢写 PTY 终端。
 
-## v0.5.2 核心架构与特性
+## v0.6.0 核心架构与特性
 
-- **模块化微内核 + 多会话并发隔离（`session_id`）**：核心代码重构为高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；引入 `WorkspaceSession` 会话表，多聊天窗口同时挂载同一节点操作不同项目时，各自独立维护 `workspace_root`、`current_cwd`、`mode`、写白名单与已读文件安全锁，绝不互相踩踏。
+- **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
 - **项目上下文自动感知（Claude Code / Codex 风格）**：`harness_init` 自动探测并预览工作区内的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.harness/instructions.md` 以及构建栈标记（`pyproject.toml`、`uv.lock`、`package.json`、`Cargo.toml`、`go.mod` 等），第一轮即完成项目规范对齐。
-- **AST 符号大纲（`code_outline`）、分文件切片批量读取与模糊路径纠错**：单文件或整目录提取 Python `ast` 及 TS/JS/Go/Rust/C++/Java/PowerShell/Shell/Markdown 符号大纲与行号；`read_files` 支持 `["src/a.py:40-120", "src/b.py#L1-L50"]` 单次跨文件精准切片并登记安全锁；文件未命中时自动给出 `Did you mean: ...?` 模糊路径提示；`find_files` 原生支持递归 `**/` 与 `{py,ts}` 花括号通配符。
+- **全库符号定义直达（`code_outline(symbol=...)`）、分文件切片读取与模糊路径纠错**：`code_outline` 既能提取单文件/整目录 AST 符号图，也能通过 `symbol="ClassName.method"` 毫秒级跨全库直达类/函数定义行并附带 5 行源码预览；`read_files` 支持 `["src/a.py:40-120", "exp.ipynb:1-60"]` 单次跨文件精准切片；路径拼写偏差时自动给出 `Did you mean: ...?` 提示；`find_files` 原生支持 `**/` 与 `{py,ts}` 通配符。
+- **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（零新增工具）**：
+  - `view_file` / `read_files` 原生解析 **`.pdf`**（逐页文本 + 元数据 + 扫描件识别）、**`.pptx`**（按放映顺序提取每页标题、层级要点、表格与演讲者备注）、**`.docx`**（标题层级、列表与内联 Markdown 表格）与 **`.xlsx`**（多工作表共享字符串与列对齐表格），支持 `paper.pdf:1-120` 分页行切片与 SHA-256 内存缓存；
+  - 读取 **`.ipynb`** 时自动解析为 `# %% [Cell N | code]` 清爽源码视图并折叠巨型 base64 图片噪音，`edit_file` 原生支持按单元格精准改写 `.ipynb` 并保留输出与元数据；
+  - 读取 **`.png`/`.jpg`/`.webp`/`.gif`** 时直接通过 MCP `ImageContent` 回传多模态图像与像素尺寸，让大模型直接审阅科研图表、回测曲线或 UI 截图。
 - **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
   - `edit_file` 顺序执行 `exact`（精确）→ `rstrip`（行尾空白容错）→ `indent_shift`（缩进自动对齐）→ `line_num_stripped`（自动剥离误复制的 `12 | ` 行号前缀），未命中时直接附带最相近处 5 行带行号代码窗口，免额外 `view_file` 重试；
   - `apply_patch` 同时原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** End Patch`）、**标准 Git Unified Diff**（`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
-- **正交精简 14 工具集 + 免转义紧凑输出 + 旧工具透明兼容**：收敛冗余工具并内置 MCP `instructions` 操作手册；默认 `compact` 输出模式消除 JSON 双重引号/换行转义（省 ~30% Token，可通过 `HARNESS_OUTPUT_FORMAT=json` 切换）；同时通过 FastMCP 中间件透明兼容未刷新会话对旧版 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` 的调用。
-- **客户端免弹窗授权档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：针对 Gemini Web 等暂未提供“信任此 MCP 服务免确认”开关的客户端，支持通过 `harness_ctl.py configure --annotation-profile trusted` 开启个人开发机免弹窗全自动模式（类似 Codex `--full-auto`），而服务端内核仍严格执行 `architect`/`code_writer` 权限沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 与目录大纲默认自动遵守 `.gitignore` 并过滤 `logs/`、`*.egg-info`、`*.pid` 等运行态噪音。
+- **正交精简 13 核心工具集 + 免转义紧凑输出 + 旧工具透明兼容**：剔除与宿主重叠的计划表冗余工具，收敛为 13 个高正交核心原语并内置 MCP `instructions` 操作手册；默认 `compact` 输出省 ~30% Token；FastMCP 中间件透明兼容未刷新会话对旧版 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` / `task_tracker` 的调用。
+- **客户端免弹窗授权档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 开启个人开发机全部 13 个工具零弹窗自动放行（服务端仍严格执行 `architect`/`code_writer` 权限沙箱、先读后改 SHA-256 锁与高危命令熔断）；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
 - **无状态 Streamable HTTP、日志全脱敏与 Windows ↔ WSL2 双模协作**：默认 `stateless_http=True` 防多 Worker 并发/重启 `404` 断连；Uvicorn 访问日志内置密钥过滤与 POSIX `0600` 权限保护；支持 `remote-access\switch-to-wsl.ps1` 一键移交至 WSL2 `systemd --user` 并自动发现 Windows `pwsh.exe` / `cmd.exe`。
 
@@ -76,26 +80,25 @@ uv sync --no-install-project --python 3.12
 .venv/bin/python src/harness_server.py --transport stdio --workspace ~/projects/demo --mode code_writer
 ```
 
-## 正交 MCP 工具集（14 核心工具 + `ToolAnnotations`）
+## 正交 MCP 工具集（13 核心工具 + `ToolAnnotations`）
 
-所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 7 个只读工具免确认直连、7 个修改/终端工具触发客户端确认卡片；个人开发机切换为 `HARNESS_ANNOTATION_PROFILE=trusted` 后全部 14 个工具均可零弹窗自动放行，同时保留服务端全套安全沙箱）：
+所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 7 个只读工具免确认直连、6 个修改/终端工具触发客户端确认卡片；个人开发机切换为 `HARNESS_ANNOTATION_PROFILE=trusted` 后全部 13 个工具均可零弹窗自动放行，同时保留服务端全套安全沙箱）：
 
 | 工具名 | 功能说明 | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | :---: | :---: | :---: | :---: |
-| `harness_init` | 查看或一步切换工作区、权限档位、子路径白名单与 `session_id`；自动加载 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`、技术栈、Shell、目录树与 Git 状态 | `true` | `false` | `true` | `false` |
-| `view_file` | 按行号切片读取单文件或列目录（自动保留 UTF-8 BOM / UTF-16 / GB18030 / CRLF，登记编辑安全锁） | `true` | `false` | `true` | `false` |
-| `read_files` | 单次请求批量读取最多 64 个文件并全部登记编辑安全锁，显著减少远程隧道往返 | `true` | `false` | `true` | `false` |
-| `code_outline` | 提取单文件或整目录 RepoMap 的 AST/结构化符号大纲（类、方法、函数签名与精确起止行号） | `true` | `false` | `true` | `false` |
+| `harness_init` | 查看或一步切换工作区、权限档位、会话持久 `cwd`/`env`、写白名单与 `session_id`；自动加载 `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`、技术栈与目录树 | `true` | `false` | `true` | `false` |
+| `view_file` | 读取单文件切片、`.pdf`/`.pptx`/`.docx`/`.xlsx` 文档、`.ipynb` 单元格、本地图片多模态视觉（`ImageContent`）、列目录或只读查元信息（`stat_only=True`） | `true` | `false` | `true` | `false` |
+| `read_files` | 单次批量读取最多 64 个文件或内联区间切片（`path:10-80` / `.pdf` / `.pptx` / `.ipynb`）并全部登记编辑安全锁 | `true` | `false` | `true` | `false` |
+| `code_outline` | 提取文件/目录 AST 符号大纲（RepoMap，含 `.ipynb`），或传 `symbol` 跨全库直达类/函数定义行与代码预览 | `true` | `false` | `true` | `false` |
 | `grep_search` | `ripgrep` / Python 回退代码检索，支持 `context_lines` 上下文行、`files_only` 文件命中统计与 `exclude_glob` | `true` | `false` | `true` | `false` |
-| `find_files` | 通配符检索工作区文件，支持 `exclude_pattern` 与 `sort_by="mtime"`（最近修改优先） | `true` | `false` | `true` | `false` |
+| `find_files` | 智能通配符检索（支持递归 `**/`、`{a,b}` 花括号、`.gitignore` 过滤、`exclude_pattern` 与 `sort_by="mtime"`） | `true` | `false` | `true` | `false` |
 | `git_inspect` | 只读深度 Git 审查（`status` / `diff` / `staged_diff` / `log` / `show` / `branches` / `blame` / `stash`） | `true` | `false` | `true` | `false` |
-| `edit_file` | 三级自适应匹配修改单文件（精确 → 行尾空白归一化 → 缩进自动对齐，支持 `dry_run` 预演） | `false` | `false` | `false` | `false` |
-| `apply_patch` | 多文件原子事务补丁：支持 Codex V4A `*** Begin Patch` 语法与结构化 `operations`，失败全量自动回滚 | `false` | `false` | `false` | `false` |
+| `edit_file` | 四级自适应匹配修改单文件或 `.ipynb` 指定单元格（精确 → 行尾空白 → 缩进对齐 → 行号剥离，支持 `dry_run`） | `false` | `false` | `false` | `false` |
+| `apply_patch` | 多文件原子事务补丁：同时支持 Codex V4A `*** Begin Patch`、标准 Git Unified Diff 与结构化 `operations`，失败全量自动回滚 | `false` | `false` | `false` | `false` |
 | `write_file` | 创建新文件，或原子覆盖/追加已有文件（Windows 文件锁指数退避重试） | `false` | `true` | `false` | `false` |
 | `fs_manage` | 统一安全文件结构操作：`stat`、`mkdir`、`copy`、`move`、`delete`（防外部符号链接/Junction 越界穿透） | `false` | `true` | `false` | `false` |
 | `execute_bash` | 在 POSIX PTY / Windows ConPTY 执行命令（默认清洗 ANSI，尾优先 20/80 截断 + `.harness/tmp/cmd_*.log` 完整落盘） | `false` | `true` | `false` | `true` |
 | `manage_task` | 管理后台终端任务：`list`、`status`、`send_input`、`kill`（整棵进程树清理）及 `prune` | `false` | `true` | `false` | `false` |
-| `task_tracker` | 读取、更新或清空（`read` / `write` / `clear`）`.harness/task.md` 持久化执行检查点 | `false` | `false` | `true` | `false` |
 | `dispatch_local_agent`* | *（可选，需 `HARNESS_ENABLE_CLI_DISPATCH=true`）* 委派重度子任务给本机 `gemini` / `claude` / `codex` CLI | `false` | `true` | `false` | `true` |
 
 ## 三平台后台常驻自启与远程 HTTPS 接入
@@ -140,7 +143,7 @@ uv sync --no-install-project --python 3.12
 python3 remote-access/harness_ctl.py status
 python3 remote-access/harness_ctl.py show-url [--reveal]
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
-# 可选：开启客户端全部 14 个工具零弹窗自动放行（服务端沙箱依然生效），开启后重启 local-harness-mcp 服务生效
+# 可选：开启客户端全部 13 个工具零弹窗自动放行（服务端沙箱依然生效），开启后重启 local-harness-mcp 服务生效
 python3 remote-access/harness_ctl.py configure --annotation-profile trusted
 python3 remote-access/harness_ctl.py doctor
 ```
@@ -219,7 +222,7 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.5.2 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（四级匹配与 V4A/Unified 双语法补丁）、`outline.py`（AST 符号图）、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | v0.6.0 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（四级匹配与双语法补丁）、`outline.py`（AST 符号图与全库定义直达）、`notebook.py`（`.ipynb` 与图片多模态）、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（保持全部守护脚本与外部导入路径零破坏兼容） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持 `--node-name` 与多机 `--remote-port`） |
 | `remote-access/harness_ctl.py` | 跨平台运维与五步健康体检 CLI（`status` / `show-url` / `configure` / `doctor`） |

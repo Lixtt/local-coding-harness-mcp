@@ -1,4 +1,4 @@
-"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.2)."""
+"""Core multi-session Cross-Platform Coding Harness Engine (v0.6.0)."""
 
 from __future__ import annotations
 
@@ -558,12 +558,27 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
     # 1. Workspace, Session & Project Context Initialization
     # ------------------------------------------------------------------
 
+    _SENSITIVE_ENV_KEY_RE = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY")
+
+    @classmethod
+    def _mask_persistent_env(cls, env_map: dict[str, str]) -> dict[str, str]:
+        masked: dict[str, str] = {}
+        for k, v in env_map.items():
+            up = k.upper()
+            if any(tok in up for tok in cls._SENSITIVE_ENV_KEY_RE):
+                masked[k] = "<redacted>"
+            else:
+                masked[k] = v
+        return masked
+
     def harness_init(
         self,
         mode: HarnessMode | None = None,
         allowed_write_subpaths: list[str] | None = None,
         max_tree_entries: int = 120,
         workspace: str | None = None,
+        cwd: str | None = None,
+        env: dict[str, str | None] | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
@@ -587,10 +602,55 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     allowed_write_subpaths=allowed_write_subpaths,
                     session_id=sess.session_id,
                 )
+
+            if cwd is not None:
+                cleaned_cwd = cwd.strip()
+                if not cleaned_cwd or cleaned_cwd == ".":
+                    sess.current_cwd = sess.workspace_root
+                else:
+                    translated_cwd = translate_cross_platform_path(
+                        cleaned_cwd,
+                        target_is_windows=self.is_windows,
+                        is_wsl=self.is_wsl,
+                        wsl_mount_root=self.wsl_mount_root,
+                    )
+                    p_cwd = Path(translated_cwd).expanduser()
+                    cand_cwd = (
+                        (sess.workspace_root / p_cwd).resolve()
+                        if not p_cwd.is_absolute()
+                        else p_cwd.resolve()
+                    )
+                    if self.is_windows:
+                        cand_cwd = Path(strip_windows_unc_prefix(str(cand_cwd)))
+                    self._check_containment_and_write_policy(
+                        cand_cwd,
+                        cwd,
+                        for_write=False,
+                        workspace_root=sess.workspace_root,
+                        mode=sess.mode,
+                        allowed_write_subpaths=list(sess.allowed_write_subpaths),
+                    )
+                    if not cand_cwd.exists() or not cand_cwd.is_dir():
+                        raise HarnessError(
+                            f"Session cwd directory does not exist: {format_posix_relpath(cand_cwd, sess.workspace_root)}"
+                        )
+                    sess.current_cwd = cand_cwd
+
+            if env is not None:
+                for k_raw, v_raw in env.items():
+                    k_str = str(k_raw).strip()
+                    if not k_str:
+                        continue
+                    if v_raw is None:
+                        sess.persistent_env.pop(k_str, None)
+                    else:
+                        sess.persistent_env[k_str] = str(v_raw)
+
             ws_root = sess.workspace_root
             cur_cwd = sess.current_cwd
             cur_mode = sess.mode
             allowed_subs = [format_posix_relpath(p, ws_root) for p in sess.allowed_write_subpaths]
+            masked_env = self._mask_persistent_env(dict(sess.persistent_env))
             harness_dir = sess.harness_dir
             active_sessions = list(self._sessions.keys())
 
@@ -677,6 +737,7 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             "active_background_tasks": running_bg,
             "workspace_root": str(ws_root),
             "current_cwd": str(cur_cwd),
+            "persistent_env": masked_env,
             "runtime_environment": runtime_env,
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
             "mode": cur_mode,

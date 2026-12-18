@@ -1,13 +1,15 @@
-# AGENTS.md — Local Coding Harness MCP (v0.5.2)
+# AGENTS.md — Local Coding Harness MCP (v0.6.0)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package:
   - `engine.py`, `engine_files.py`, `engine_search_git.py`, `engine_terminal.py`: Multi-session `CodingHarnessEngine` mixins.
   - `patcher.py`: 4-tier adaptive hunk matcher (`exact` -> `rstrip` -> `indent_shift` -> `line_num_stripped`) & dual-grammar (`*** Begin Patch` V4A + standard Unified Git Diff) parser.
-  - `outline.py`: Python `ast` + multi-language structural symbol extractor (`code_outline` & directory RepoMap).
-  - `session.py`: `WorkspaceSession` isolation (`session_id`) & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` project context discovery.
+  - `outline.py`: Python `ast` + Jupyter + multi-language structural symbol extractor (`code_outline`, directory RepoMap, and `symbol=` workspace definition jump).
+  - `notebook.py`: Pure-stdlib Jupyter `.ipynb` clean cell renderer/editor & PNG/JPEG/WebP/GIF header dimension parser for multimodal `ImageContent` vision.
+  - `documents.py`: Rich document parser for `.pdf` (`pypdf` + CLI/stdlib fallbacks) and OpenXML `.pptx` / `.docx` / `.xlsx` (100% pure stdlib with SHA-256 LRU cache).
+  - `session.py`: `WorkspaceSession` isolation (`session_id`), persistent `cwd`/`env`, & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` project context discovery.
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
-  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 14 orthogonal MCP tools, `HARNESS_ANNOTATION_PROFILE=standard|trusted` popup control, and legacy alias middleware.
+  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 13 orthogonal MCP tools, `HARNESS_ANNOTATION_PROFILE=standard|trusted` popup control, and legacy alias middleware.
 - `src/harness_server.py`: Backward-compatible CLI & public re-export façade.
 - `remote-access/`: Stdlib-only bootstrap, `server_runner.py`, `relay_runner.py`, `ngrok_runner.py`, `harness_ctl.py` (`doctor`), and Windows/WSL2 cutover scripts.
 

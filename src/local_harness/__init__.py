@@ -1,7 +1,17 @@
-"""Local Coding Harness MCP (v0.5.2) — Modular cross-platform coding agent harness package."""
+"""Local Coding Harness MCP (v0.6.0) — Modular cross-platform coding agent harness package."""
 
 from __future__ import annotations
 
+from .documents import (
+    ALL_DOCUMENT_EXTENSIONS,
+    DOCUMENT_EXTENSIONS,
+    LEGACY_OLE2_EXTENSIONS,
+    parse_docx_bytes,
+    parse_pdf_bytes,
+    parse_pptx_bytes,
+    parse_xlsx_bytes,
+    render_document_view,
+)
 from .encoding import DecodedTextFile, decode_text_bytes, encode_text_bytes
 from .engine import CodingHarnessEngine
 from .exceptions import (
@@ -29,6 +39,14 @@ from .mcp_server import (
     create_http_asgi_app,
     main,
     parse_args,
+)
+from .notebook import (
+    IMAGE_MIME_BY_EXT,
+    MAX_INLINE_IMAGE_BYTES,
+    edit_ipynb_cells,
+    parse_image_dimensions,
+    parse_ipynb_bytes,
+    render_ipynb_view,
 )
 from .outline import extract_file_outline
 from .patcher import (
@@ -91,6 +109,20 @@ __all__ = [
     "parse_v4a_patch",
     "parse_structured_operations",
     "extract_file_outline",
+    "IMAGE_MIME_BY_EXT",
+    "MAX_INLINE_IMAGE_BYTES",
+    "parse_image_dimensions",
+    "parse_ipynb_bytes",
+    "render_ipynb_view",
+    "edit_ipynb_cells",
+    "DOCUMENT_EXTENSIONS",
+    "LEGACY_OLE2_EXTENSIONS",
+    "ALL_DOCUMENT_EXTENSIONS",
+    "parse_pdf_bytes",
+    "parse_pptx_bytes",
+    "parse_docx_bytes",
+    "parse_xlsx_bytes",
+    "render_document_view",
     "BackgroundTask",
     "HAS_POSIX_PTY",
     "HAS_WINPTY",

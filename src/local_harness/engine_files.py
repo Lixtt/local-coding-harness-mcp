@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import difflib
 import os
 import re
@@ -11,9 +12,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view
 from .encoding import decode_text_bytes, encode_text_bytes
 from .exceptions import IS_WINDOWS, HarnessError
-from .outline import EXT_LANGUAGE_MAP, extract_file_outline
+from .notebook import (
+    IMAGE_MIME_BY_EXT,
+    MAX_INLINE_IMAGE_BYTES,
+    edit_ipynb_cells,
+    parse_image_dimensions,
+    parse_ipynb_bytes,
+    render_ipynb_view,
+)
+from .outline import EXT_LANGUAGE_MAP, extract_file_outline, flatten_matching_symbols
 from .patcher import PatchOperation, apply_adaptive_hunk, parse_structured_operations, parse_v4a_patch
 from .platform_utils import is_path_within
 
@@ -51,8 +61,11 @@ class FileOperationsMixin:
         start_line: int | None = None,
         end_line: int | None = None,
         max_lines: int = 400,
+        stat_only: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        if stat_only:
+            return self.stat_path(path, session_id=session_id)
         inline_base, inline_s, inline_e = _split_inline_line_slice(path)
         target = self.resolve_path(path, for_write=False, session_id=session_id)
         if not target.exists() and inline_s is not None:
@@ -78,6 +91,120 @@ class FileOperationsMixin:
 
         raw = target.read_bytes()
         rec = self._record_read(target, raw, session_id=session_id)
+        ext_low = target.suffix.lower()
+
+        # 1. Multimodal image inspection (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`)
+        if ext_low in IMAGE_MIME_BY_EXT:
+            mime = IMAGE_MIME_BY_EXT[ext_low]
+            dims = parse_image_dimensions(raw, mime)
+            img_res: dict[str, Any] = {
+                "path": rel,
+                "is_binary": True,
+                "is_image": True,
+                "mime_type": mime,
+                "width": dims[0] if dims else None,
+                "height": dims[1] if dims else None,
+                "size_bytes": rec.size,
+                "sha256": rec.sha256[:16],
+            }
+            if rec.size <= MAX_INLINE_IMAGE_BYTES:
+                img_res["image_base64"] = base64.b64encode(raw).decode("ascii")
+            else:
+                img_res["note"] = (
+                    f"Image exceeds {MAX_INLINE_IMAGE_BYTES // (1024 * 1024)}MB inline limit; metadata returned."
+                )
+            self._audit("view_file", {"path": rel, "kind": "image", "mime": mime}, session_id=session_id)
+            return img_res
+
+        # 2. Native Jupyter Notebook (`.ipynb`) clean cell & output summary rendering
+        if ext_low == ".ipynb":
+            nb = parse_ipynb_bytes(raw)
+            if nb is not None:
+                nb_view = render_ipynb_view(nb)
+                all_lines = nb_view["rendered_text"].splitlines()
+                total_lines = len(all_lines)
+                s = max(1, start_line or 1)
+                max_lines = max(1, min(max_lines, 800))
+                if end_line is not None:
+                    e = min(total_lines, max(s, end_line))
+                    if e - s + 1 > max_lines:
+                        e = s + max_lines - 1
+                else:
+                    e = min(total_lines, s + max_lines - 1)
+                if total_lines == 0:
+                    numbered, s, e = "", 0, 0
+                else:
+                    width = len(str(max(e, 1)))
+                    numbered = "\n".join(
+                        f"{idx:>{width}} | {line}"
+                        for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                    )
+                self._audit(
+                    "view_file",
+                    {"path": rel, "kind": "ipynb", "cells": nb_view["cell_count"]},
+                    session_id=session_id,
+                )
+                return {
+                    "path": rel,
+                    "is_notebook": True,
+                    "cell_count": nb_view["cell_count"],
+                    "kernel_language": nb_view["kernel_language"],
+                    "total_lines": total_lines,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": e < total_lines,
+                    "encoding": "ipynb-json",
+                    "line_ending": "LF",
+                    "sha256": rec.sha256[:16],
+                    "content": numbered,
+                }
+
+        # 3. Rich documents (`.pdf`, `.pptx`, `.docx`, `.xlsx`, plus legacy OLE2 inspection)
+        if ext_low in ALL_DOCUMENT_EXTENSIONS:
+            doc_view = render_document_view(raw, ext_low, rec.sha256[:16])
+            if doc_view is not None:
+                all_lines = doc_view["lines"]
+                total_lines = len(all_lines)
+                s = max(1, start_line or 1)
+                max_lines = max(1, min(max_lines, 800))
+                if end_line is not None:
+                    e = min(total_lines, max(s, end_line))
+                    if e - s + 1 > max_lines:
+                        e = s + max_lines - 1
+                else:
+                    e = min(total_lines, s + max_lines - 1)
+                if total_lines == 0:
+                    numbered, s, e = "", 0, 0
+                else:
+                    width = len(str(max(e, 1)))
+                    numbered = "\n".join(
+                        f"{idx:>{width}} | {line}"
+                        for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                    )
+                self._audit(
+                    "view_file",
+                    {
+                        "path": rel,
+                        "kind": doc_view["doc_format"],
+                        "units": doc_view["unit_count"],
+                    },
+                    session_id=session_id,
+                )
+                return {
+                    "path": rel,
+                    "is_document": True,
+                    "doc_format": doc_view["doc_format"],
+                    "unit_label": doc_view["unit_label"],
+                    "unit_count": doc_view["unit_count"],
+                    "total_lines": total_lines,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": e < total_lines,
+                    "encoding": f"{doc_view['doc_format']} ({doc_view['unit_label']})",
+                    "line_ending": "LF",
+                    "sha256": rec.sha256[:16],
+                    "content": numbered,
+                }
 
         decoded = decode_text_bytes(raw)
         if decoded is None:
@@ -196,6 +323,87 @@ class FileOperationsMixin:
                 continue
 
             rec = self._record_read(target, raw, session_id=session_id)
+            ext_low = target.suffix.lower()
+            if ext_low == ".ipynb":
+                nb = parse_ipynb_bytes(raw)
+                if nb is not None:
+                    nb_view = render_ipynb_view(nb)
+                    all_lines = nb_view["rendered_text"].splitlines()
+                    total_lines = len(all_lines)
+                    if total_lines == 0:
+                        numbered, s, e = "", 0, 0
+                    else:
+                        eff_start = per_start if per_start is not None else s_base
+                        s = min(eff_start, total_lines)
+                        e = (
+                            min(total_lines, max(s, per_end), s + 799)
+                            if per_end is not None
+                            else min(total_lines, s + cap_lines - 1)
+                        )
+                        width = len(str(max(e, 1)))
+                        numbered = "\n".join(
+                            f"{idx:>{width}} | {line}"
+                            for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                        )
+                    succeeded += 1
+                    results.append(
+                        {
+                            "path": rel,
+                            "ok": True,
+                            "is_notebook": True,
+                            "cell_count": nb_view["cell_count"],
+                            "total_lines": total_lines,
+                            "shown_start_line": s,
+                            "shown_end_line": e,
+                            "has_more_after": e < total_lines,
+                            "encoding": f"ipynb ({nb_view['kernel_language']})",
+                            "line_ending": "LF",
+                            "sha256": rec.sha256[:16],
+                            "content": numbered,
+                        }
+                    )
+                    continue
+
+            if ext_low in ALL_DOCUMENT_EXTENSIONS:
+                doc_view = render_document_view(raw, ext_low, rec.sha256[:16])
+                if doc_view is not None:
+                    all_lines = doc_view["lines"]
+                    total_lines = len(all_lines)
+                    if total_lines == 0:
+                        numbered, s, e = "", 0, 0
+                    else:
+                        eff_start = per_start if per_start is not None else s_base
+                        s = min(eff_start, total_lines)
+                        e = (
+                            min(total_lines, max(s, per_end), s + 799)
+                            if per_end is not None
+                            else min(total_lines, s + cap_lines - 1)
+                        )
+                        width = len(str(max(e, 1)))
+                        numbered = "\n".join(
+                            f"{idx:>{width}} | {line}"
+                            for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                        )
+                    succeeded += 1
+                    results.append(
+                        {
+                            "path": rel,
+                            "ok": True,
+                            "is_document": True,
+                            "doc_format": doc_view["doc_format"],
+                            "unit_label": doc_view["unit_label"],
+                            "total_lines": total_lines,
+                            "shown_start_line": s,
+                            "shown_end_line": e,
+                            "has_more_after": e < total_lines,
+                            "encoding": f"{doc_view['doc_format']} ({doc_view['unit_label']})",
+                            "line_ending": "LF",
+                            "sha256": rec.sha256[:16],
+                            "content": numbered,
+                        }
+                    )
+                    continue
+
             decoded = decode_text_bytes(raw)
             if decoded is None:
                 succeeded += 1
@@ -261,6 +469,7 @@ class FileOperationsMixin:
     def code_outline(
         self,
         path: str = ".",
+        symbol: str | None = None,
         max_depth: int = 2,
         include_private: bool = True,
         include_glob: str | None = None,
@@ -275,6 +484,76 @@ class FileOperationsMixin:
         max_depth = max(1, min(int(max_depth), 5))
         max_files = max(1, min(int(max_files), 120))
 
+        # Workspace-wide (or single-file) fast symbol definition locator (`code_outline(symbol=...)`)
+        if symbol and symbol.strip():
+            sym_query = symbol.strip()
+            leaf_low = sym_query.split(".")[-1].strip().lower()
+            search_depth = max(max_depth, 3)
+            if target.is_file():
+                sym_files = [target]
+            else:
+                sym_files = self._walk_workspace_files(
+                    target,
+                    glob_pattern=include_glob,
+                    limit=max(300, max_files * 10),
+                    session_id=session_id,
+                )
+                if not include_glob:
+                    sym_files = [p for p in sym_files if p.suffix.lower() in EXT_LANGUAGE_MAP]
+
+            all_hits: list[dict[str, Any]] = []
+            scanned_cnt = 0
+            for fpath in sym_files:
+                try:
+                    raw_probe = fpath.read_bytes()
+                except OSError:
+                    continue
+                scanned_cnt += 1
+                # Fast C-level byte/string pre-filter avoids AST parsing files without the identifier
+                if leaf_low and leaf_low.encode("utf-8") not in raw_probe.lower():
+                    dec_probe = decode_text_bytes(raw_probe) if b"\x00" in raw_probe[:64] else None
+                    if dec_probe is None or leaf_low not in dec_probe.text.lower():
+                        continue
+                frel = self._rel(fpath, session_id=session_id)
+                try:
+                    fo = extract_file_outline(
+                        fpath,
+                        frel,
+                        max_depth=search_depth,
+                        include_private=include_private,
+                    )
+                except OSError:
+                    continue
+                if fo["language"] == "binary":
+                    continue
+                t_lines = fo.pop("_text_lines", [])
+                all_hits.extend(
+                    flatten_matching_symbols(
+                        fo["symbols"],
+                        sym_query,
+                        rel_path=frel,
+                        text_lines=t_lines,
+                    )
+                )
+
+            all_hits.sort(key=lambda h: (h["score"], h["path"], h["line"]))
+            truncated_hits = len(all_hits) > max_files
+            chosen_hits = [{k: v for k, v in h.items() if k != "score"} for h in all_hits[:max_files]]
+            self._audit(
+                "code_outline",
+                {"path": rel, "mode": "symbol_search", "symbol": sym_query, "matches": len(chosen_hits)},
+                session_id=session_id,
+            )
+            return {
+                "mode": "symbol_search",
+                "path": rel,
+                "symbol_query": sym_query,
+                "files_scanned": scanned_cnt,
+                "count": len(chosen_hits),
+                "truncated": truncated_hits,
+                "matches": chosen_hits,
+            }
+
         if target.is_file():
             out = extract_file_outline(
                 target,
@@ -282,6 +561,7 @@ class FileOperationsMixin:
                 max_depth=max_depth,
                 include_private=include_private,
             )
+            out.pop("_text_lines", None)
             out["mode"] = "file"
             self._audit(
                 "code_outline",
@@ -314,6 +594,7 @@ class FileOperationsMixin:
                 )
             except OSError:
                 continue
+            fo.pop("_text_lines", None)
             if fo["language"] == "binary":
                 continue
             total_symbols += fo["symbol_count"]
@@ -438,12 +719,78 @@ class FileOperationsMixin:
         new_text: str | None = None,
         replace_all: bool = False,
         edits: list[dict[str, Any]] | None = None,
+        cell_index: int | None = None,
         dry_run: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
         target = self.resolve_path(path, for_write=True, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
         original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
+        ext_low = target.suffix.lower()
+
+        if ext_low in ALL_DOCUMENT_EXTENSIONS:
+            raise HarnessError(
+                f"Cannot text-edit binary document '{rel}' ({ext_low}) with edit_file; "
+                "view_file renders a read-only text projection. Modify binary documents programmatically via execute_bash."
+            )
+
+        # Native Jupyter Notebook (`.ipynb`) cell-aware editing (preserves outputs, metadata & JSON validity)
+        if ext_low == ".ipynb":
+            nb = parse_ipynb_bytes(original_bytes)
+            wants_raw_json = old_text is not None and '"nbformat"' in old_text
+            if nb is not None and not wants_raw_json:
+                nb_hunks: list[dict[str, Any]] = []
+                if edits:
+                    nb_hunks.extend(edits)
+                elif new_text is not None and (old_text is not None or cell_index is not None):
+                    nb_hunks.append(
+                        {
+                            "old_text": old_text,
+                            "new_text": new_text,
+                            "replace_all": replace_all,
+                            "cell_index": cell_index,
+                        }
+                    )
+                else:
+                    raise HarnessError(
+                        "For `.ipynb` edits, provide (old_text, new_text), (cell_index, new_text), or `edits`."
+                    )
+                new_nb_bytes, rep_cnt, strats, nb_diff = edit_ipynb_cells(
+                    nb,
+                    nb_hunks,
+                    cell_index=cell_index,
+                    rel_path=rel,
+                )
+                new_sha = self._sha256_bytes(new_nb_bytes)[:16]
+                if not dry_run:
+                    self._atomic_write_bytes(target, new_nb_bytes)
+                    rec = self._record_read(target, new_nb_bytes, session_id=session_id)
+                    new_sha = rec.sha256[:16]
+                self._audit(
+                    "edit_file",
+                    {
+                        "path": rel,
+                        "kind": "ipynb",
+                        "hunks": len(nb_hunks),
+                        "replacements": rep_cnt,
+                        "strategies": strats,
+                        "dry_run": dry_run,
+                    },
+                    session_id=session_id,
+                )
+                return {
+                    "path": rel,
+                    "is_notebook": True,
+                    "dry_run": dry_run,
+                    "hunks_applied": len(nb_hunks),
+                    "replacements": rep_cnt,
+                    "match_strategies": strats,
+                    "encoding_preserved": "ipynb-json",
+                    "line_ending_preserved": "LF",
+                    "sha256": new_sha,
+                    "diff": nb_diff,
+                }
+
         decoded = decode_text_bytes(original_bytes)
         if decoded is None:
             raise HarnessError(f"Cannot apply text edit to binary file: {rel}")

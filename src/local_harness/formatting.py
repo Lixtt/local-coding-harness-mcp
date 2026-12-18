@@ -88,6 +88,10 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         f"shells    : {shells} (default={res.get('default_shell')}) | rg={res.get('ripgrep_available')}",
         f"git & env : {git_str} | stack=[{stack}] | sessions=[{sessions}] | bg_tasks={res.get('active_background_tasks', 0)}",
     ]
+    penv = res.get("persistent_env") or {}
+    if penv:
+        env_pairs = ", ".join(f"{k}={v}" for k, v in sorted(penv.items()))
+        lines.append(f"session_env: {env_pairs}")
 
     for doc in pctx.get("instruction_files") or []:
         trunc_tag = " (truncated)" if doc.get("truncated") else ""
@@ -107,18 +111,37 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
 
 
 def _fmt_view_file(res: dict[str, Any]) -> str:
+    if res.get("action") == "stat":
+        return _fmt_fs_manage(res)
     path = res.get("path", "")
     if res.get("is_directory"):
         entries = res.get("entries") or []
         return f"[DIR: {path} | {len(entries)} entries]\n" + "\n".join(entries)
+    if res.get("is_image"):
+        dims = (
+            f" | {res['width']}x{res['height']}"
+            if (res.get("width") and res.get("height"))
+            else ""
+        )
+        note = f" | {res['note']}" if res.get("note") else ""
+        return (
+            f"[IMAGE: {path} | {res.get('mime_type')}{dims} | {res.get('size_bytes')} bytes | "
+            f"sha256:{str(res.get('sha256', ''))[:16]}{note}]"
+        )
     if res.get("is_binary"):
         return (
             f"[BINARY FILE: {path} | {res.get('size_bytes')} bytes | "
             f"sha256:{str(res.get('sha256', ''))[:16]}]"
         )
+    if res.get("is_notebook"):
+        nb_tag = f"notebook ({res.get('cell_count')} cells, {res.get('kernel_language')}) | "
+    elif res.get("is_document"):
+        nb_tag = f"document:{res.get('doc_format')} ({res.get('unit_label')}) | "
+    else:
+        nb_tag = f"{res.get('encoding')} {res.get('line_ending')} | "
     hdr = (
         f"[FILE: {path} | lines {res.get('shown_start_line')}-{res.get('shown_end_line')} "
-        f"of {res.get('total_lines')} | {res.get('encoding')} {res.get('line_ending')} | "
+        f"of {res.get('total_lines')} | {nb_tag}"
         f"sha256:{res.get('sha256')} | more_below={str(res.get('has_more_after', False)).lower()}]"
     )
     content = res.get("content") or ""
@@ -150,6 +173,22 @@ def _fmt_read_files(res: dict[str, Any]) -> str:
 
 
 def _fmt_code_outline(res: dict[str, Any]) -> str:
+    if res.get("mode") == "symbol_search":
+        hdr = (
+            f"[SYMBOL SEARCH: {res.get('symbol_query')!r} | {res.get('count')} matches across "
+            f"{res.get('files_scanned')} files | truncated={str(res.get('truncated', False)).lower()}]"
+        )
+        matches = res.get("matches") or []
+        if not matches:
+            return hdr
+        blocks = [hdr]
+        for m in matches:
+            span = f"L{m['line']}-L{m['end_line']}" if m.get("end_line", m["line"]) > m["line"] else f"L{m['line']}"
+            blocks.append(f"\n{m['path']}:{span} ({m.get('kind')}) — {m.get('signature')}")
+            if m.get("preview"):
+                blocks.append(m["preview"])
+        return "\n".join(blocks)
+
     if res.get("mode") == "directory":
         hdr = (
             f"[REPO OUTLINE: {res.get('path')} | {res.get('files_scanned')} files | "
