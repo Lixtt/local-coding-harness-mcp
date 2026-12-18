@@ -1,37 +1,46 @@
 <#
 .SYNOPSIS
-  Install or Remove a Per-User Windows Scheduled Task for Local Coding Harness MCP (No Admin Required)
+  Compatibility wrapper for registering Windows Scheduled Tasks for Local Coding Harness MCP.
+  Delegates to `remote-access\install-windows-tasks.ps1` (windowless `pythonw.exe` Server + Relay tasks)
+  while preserving persistent `.env` configuration.
 .EXAMPLE
   .\scripts\install_windows_task.ps1 -Workspace "D:\Projects\my-repo" -Port 8765
   .\scripts\install_windows_task.ps1 -Uninstall
 #>
 param(
-    [string]$Workspace = (Get-Location).Path,
-    [int]$Port = 8765,
-    [string]$TaskName = "LocalCodingHarnessMCP",
+    [string]$Workspace = '',
+    [int]$Port = 0,
+    [string]$NodeName = '',
     [switch]$Uninstall
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = 'Stop'
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RemoteAccessDir = Join-Path $RepoRoot 'remote-access'
+$InstallTasksScript = Join-Path $RemoteAccessDir 'install-windows-tasks.ps1'
 
 if ($Uninstall) {
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Write-Host "[Windows Task] Removed scheduled task '$TaskName'." -ForegroundColor Yellow
+    & $InstallTasksScript -Uninstall
+    Unregister-ScheduledTask -TaskName 'LocalCodingHarnessMCP' -Confirm:$false -ErrorAction SilentlyContinue
     exit 0
 }
 
-$StartScript = Join-Path $PSScriptRoot "start_harness.ps1"
-$PwshExe = if (Get-Command pwsh -ErrorAction SilentlyContinue) { (Get-Command pwsh).Source } else { "powershell.exe" }
+$VenvPy = Join-Path $RepoRoot '.venv\Scripts\python.exe'
+$PyExe = if (Test-Path -LiteralPath $VenvPy) { $VenvPy } else { 'python' }
+$EnvFile = Join-Path $RepoRoot '.env'
 
-$Action = New-ScheduledTaskAction `
-    -Execute $PwshExe `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$StartScript`" -Workspace `"$Workspace`" -Port $Port"
+if (-not (Test-Path -LiteralPath $EnvFile)) {
+    $InitWs = if ($Workspace) { $Workspace } else { (Get-Location).Path }
+    $InitPort = if ($Port -gt 0) { $Port } else { 8765 }
+    $BootArgs = @((Join-Path $RemoteAccessDir 'bootstrap.py'), '--workspace', $InitWs, '--port', [string]$InitPort)
+    if ($NodeName) { $BootArgs += @('--node-name', $NodeName) }
+    & $PyExe @BootArgs
+} elseif ($Workspace -or ($Port -gt 0) -or $NodeName) {
+    $CfgArgs = @((Join-Path $RemoteAccessDir 'harness_ctl.py'), 'configure')
+    if ($Workspace) { $CfgArgs += @('--workspace', $Workspace) }
+    if ($Port -gt 0) { $CfgArgs += @('--port', [string]$Port) }
+    if ($NodeName) { $CfgArgs += @('--node-name', $NodeName) }
+    & $PyExe @CfgArgs
+}
 
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-Start-ScheduledTask -TaskName $TaskName
-
-Write-Host "[Windows Task] Installed and started '$TaskName' on port $Port for workspace '$Workspace'." -ForegroundColor Green
-Write-Host "To stop/remove: .\scripts\install_windows_task.ps1 -Uninstall"
+& $InstallTasksScript

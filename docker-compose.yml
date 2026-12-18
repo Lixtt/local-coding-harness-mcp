@@ -17,6 +17,7 @@ services:
              --host 0.0.0.0
              --port 8765"
     environment:
+      HARNESS_NODE_NAME: "${HARNESS_NODE_NAME:-docker-sandbox}"
       HARNESS_AUTH_TOKEN: "${HARNESS_AUTH_TOKEN:-}"
       HARNESS_URL_SECRET: "${HARNESS_URL_SECRET:-}"
     ports:

@@ -1,8 +1,0 @@
-# Copy to /etc/caddy/Caddyfile on the relay VPS and replace the domain.
-# Point the domain's DNS A/AAAA records at the VPS, allow inbound TCP 80 and 443,
-# and keep the reverse SSH relay running on the VPS loopback port 18765.
-mcp.example.com {
-    reverse_proxy 127.0.0.1:18765 {
-        flush_interval -1
-    }
-}

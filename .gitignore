@@ -9,13 +9,19 @@ venv/
 .env
 .env.*
 !.env.example
-gemini-access/ngrok.yml
-gemini-access/relay.json
-gemini-access/current-url.txt
-gemini-access/keys/
+remote-access/ngrok.yml
+remote-access/relay.json
+remote-access/current-url.txt
+remote-access/keys/
+remote-access/logs/
+remote-access/*.pid
+
+# Legacy runtime directory (ignored during/after migration)
+gemini-access/
 
 # Runtime logs and temporary files
 *.log
+*.pid
 logs/
 .harness/
 .pytest_cache/

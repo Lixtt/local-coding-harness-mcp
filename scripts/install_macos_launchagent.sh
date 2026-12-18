@@ -1,53 +1,119 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Install or Remove macOS LaunchAgent (`launchd`) for Local Coding Harness MCP
-# Supports Apple Silicon (/opt/homebrew) and Intel (/usr/local) Macs
+# Install or Remove macOS LaunchAgents (`launchd`) for Local Coding Harness MCP (v0.4.0)
+# - Compatible with macOS Bash 3.2+ on Apple Silicon (/opt/homebrew) and Intel (/usr/local)
+# - Reuses existing `.env` (calls `remote-access/bootstrap.py` once if absent; never rotates secrets)
+# - Automatically installs `com.local.harness-relay` alongside `com.local.coding-harness-mcp`
+#   whenever `remote-access/relay.json` exists or `--with-relay` is passed.
+#
 # Usage:
-#   ./scripts/install_macos_launchagent.sh [/path/to/workspace] [port]
+#   ./scripts/install_macos_launchagent.sh [/path/to/workspace] [port] [--with-relay] [--node-name NAME]
 #   ./scripts/install_macos_launchagent.sh --uninstall
 # ==============================================================================
 set -euo pipefail
 
-export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 
-LABEL="com.local.coding-harness-mcp"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ENV_FILE="${REPO_ROOT}/.env"
+RELAY_CONFIG="${REPO_ROOT}/remote-access/relay.json"
+
+SERVER_LABEL="com.local.coding-harness-mcp"
+RELAY_LABEL="com.local.harness-relay"
 AGENTS_DIR="${HOME}/Library/LaunchAgents"
-PLIST_PATH="${AGENTS_DIR}/${LABEL}.plist"
+SERVER_PLIST="${AGENTS_DIR}/${SERVER_LABEL}.plist"
+RELAY_PLIST="${AGENTS_DIR}/${RELAY_LABEL}.plist"
 LOG_DIR="${HOME}/Library/Logs"
-LOG_FILE="${LOG_DIR}/local-coding-harness-mcp.log"
+SERVER_LOG="${LOG_DIR}/local-coding-harness-mcp.log"
+RELAY_LOG="${LOG_DIR}/local-harness-relay.log"
 UID_VAL="$(id -u)"
 
-if [[ "${1:-}" == "--uninstall" ]]; then
-  launchctl bootout "gui/${UID_VAL}/${LABEL}" 2>/dev/null || launchctl unload "${PLIST_PATH}" 2>/dev/null || true
-  rm -f "${PLIST_PATH}"
-  echo "[macOS launchd] Uninstalled ${LABEL}."
+UNINSTALL=0
+WITH_RELAY=0
+NODE_NAME=""
+POS_WORKSPACE=""
+POS_PORT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    --with-relay)
+      WITH_RELAY=1
+      shift
+      ;;
+    --node-name)
+      NODE_NAME="${2:-}"
+      shift 2
+      ;;
+    *)
+      if [[ -z "${POS_WORKSPACE}" ]]; then
+        POS_WORKSPACE="$1"
+      elif [[ -z "${POS_PORT}" ]]; then
+        POS_PORT="$1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ "${UNINSTALL}" -eq 1 ]]; then
+  for lbl in "${RELAY_LABEL}" "${SERVER_LABEL}"; do
+    plist="${AGENTS_DIR}/${lbl}.plist"
+    launchctl bootout "gui/${UID_VAL}/${lbl}" 2>/dev/null || launchctl unload "${plist}" 2>/dev/null || true
+    rm -f "${plist}"
+  done
+  echo "[macOS launchd] Uninstalled ${SERVER_LABEL} and ${RELAY_LABEL}."
   exit 0
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-WORKSPACE="${1:-$(pwd)}"
-PORT="${2:-8765}"
+if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+else
+  PYTHON_BIN="$(command -v python3 || command -v python)"
+fi
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  BOOT_WS="${POS_WORKSPACE:-$(pwd)}"
+  BOOT_PORT="${POS_PORT:-8765}"
+  if [[ -n "${NODE_NAME}" ]]; then
+    "${PYTHON_BIN}" "${REPO_ROOT}/remote-access/bootstrap.py" \
+      --workspace "${BOOT_WS}" --port "${BOOT_PORT}" --node-name "${NODE_NAME}"
+  else
+    "${PYTHON_BIN}" "${REPO_ROOT}/remote-access/bootstrap.py" \
+      --workspace "${BOOT_WS}" --port "${BOOT_PORT}"
+  fi
+else
+  if [[ -n "${POS_WORKSPACE}" || -n "${POS_PORT}" || -n "${NODE_NAME}" ]]; then
+    CFG_CMD=("${PYTHON_BIN}" "${REPO_ROOT}/remote-access/harness_ctl.py" configure)
+    if [[ -n "${POS_WORKSPACE}" ]]; then
+      CFG_CMD+=(--workspace "${POS_WORKSPACE}")
+    fi
+    if [[ -n "${POS_PORT}" ]]; then
+      CFG_CMD+=(--port "${POS_PORT}")
+    fi
+    if [[ -n "${NODE_NAME}" ]]; then
+      CFG_CMD+=(--node-name "${NODE_NAME}")
+    fi
+    "${CFG_CMD[@]}"
+  fi
+fi
 
 mkdir -p "${AGENTS_DIR}" "${LOG_DIR}"
 
-PYTHON_BIN="$(command -v python3 || command -v python)"
-URL_SECRET="${HARNESS_URL_SECRET:-$("${PYTHON_BIN}" -c "import secrets; print('sec_' + secrets.token_hex(16))")}"
-AUTH_TOKEN="${HARNESS_AUTH_TOKEN:-$("${PYTHON_BIN}" -c "import secrets; print(secrets.token_hex(32))")}"
-
-cat > "${PLIST_PATH}" <<EOF
+cat > "${SERVER_PLIST}" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${LABEL}</string>
+  <string>${SERVER_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/bash</string>
-    <string>${REPO_ROOT}/scripts/start_harness.sh</string>
-    <string>${WORKSPACE}</string>
-    <string>code_writer</string>
-    <string>${PORT}</string>
+    <string>${PYTHON_BIN}</string>
+    <string>${REPO_ROOT}/remote-access/server_runner.py</string>
   </array>
   <key>WorkingDirectory</key>
   <string>${REPO_ROOT}</string>
@@ -57,38 +123,70 @@ cat > "${PLIST_PATH}" <<EOF
     <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>LANG</key>
     <string>en_US.UTF-8</string>
-    <key>HARNESS_WORKSPACE</key>
-    <string>${WORKSPACE}</string>
-    <key>HARNESS_PORT</key>
-    <string>${PORT}</string>
-    <key>HARNESS_URL_SECRET</key>
-    <string>${URL_SECRET}</string>
-    <key>HARNESS_AUTH_TOKEN</key>
-    <string>${AUTH_TOKEN}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <dict>
-    <key>SuccessfulExit</key>
-    <false/>
-  </dict>
+  <true/>
   <key>StandardOutPath</key>
-  <string>${LOG_FILE}</string>
+  <string>${SERVER_LOG}</string>
   <key>StandardErrorPath</key>
-  <string>${LOG_FILE}</string>
+  <string>${SERVER_LOG}</string>
 </dict>
 </plist>
 EOF
 
-launchctl bootout "gui/${UID_VAL}/${LABEL}" 2>/dev/null || true
-if ! launchctl bootstrap "gui/${UID_VAL}" "${PLIST_PATH}" 2>/dev/null; then
-  launchctl load -w "${PLIST_PATH}"
+launchctl bootout "gui/${UID_VAL}/${SERVER_LABEL}" 2>/dev/null || true
+if ! launchctl bootstrap "gui/${UID_VAL}" "${SERVER_PLIST}" 2>/dev/null; then
+  launchctl load -w "${SERVER_PLIST}"
+fi
+echo "[macOS launchd] Installed and started ${SERVER_LABEL}"
+
+INSTALL_RELAY="${WITH_RELAY}"
+if [[ -f "${RELAY_CONFIG}" ]]; then
+  INSTALL_RELAY=1
 fi
 
-echo "[macOS launchd] Installed and started ${LABEL}"
-echo "  Workspace       : ${WORKSPACE}"
-echo "  Secret Path URL : http://127.0.0.1:${PORT}/${URL_SECRET}/mcp"
-echo "  Bearer Token    : ${AUTH_TOKEN}"
-echo "  Log File        : ${LOG_FILE}"
-echo "  Uninstall       : ./scripts/install_macos_launchagent.sh --uninstall"
+if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
+  cat > "${RELAY_PLIST}" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${RELAY_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${PYTHON_BIN}</string>
+    <string>${REPO_ROOT}/remote-access/relay_runner.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${REPO_ROOT}/remote-access</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:${HOME}/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${RELAY_LOG}</string>
+  <key>StandardErrorPath</key>
+  <string>${RELAY_LOG}</string>
+</dict>
+</plist>
+EOF
+
+  launchctl bootout "gui/${UID_VAL}/${RELAY_LABEL}" 2>/dev/null || true
+  if ! launchctl bootstrap "gui/${UID_VAL}" "${RELAY_PLIST}" 2>/dev/null; then
+    launchctl load -w "${RELAY_PLIST}"
+  fi
+  echo "[macOS launchd] Installed and started ${RELAY_LABEL}"
+fi
+
+echo "  Status / URL : ${PYTHON_BIN} ${REPO_ROOT}/remote-access/harness_ctl.py status"
+echo "  Reveal URL   : ${PYTHON_BIN} ${REPO_ROOT}/remote-access/harness_ctl.py show-url --reveal"
+echo "  Health Check : ${PYTHON_BIN} ${REPO_ROOT}/remote-access/harness_ctl.py doctor"
+echo "  Uninstall    : ./scripts/install_macos_launchagent.sh --uninstall"

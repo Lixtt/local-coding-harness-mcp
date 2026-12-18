@@ -1,0 +1,48 @@
+# ==============================================================================
+# Caddyfile Example for Local Coding Harness MCP (VPS Reverse SSH Relay)
+# Copy to /etc/caddy/Caddyfile on your Linux VPS and replace the domain(s).
+# Ensure DNS A/AAAA records point to the VPS and allow inbound TCP 80 & 443.
+# NEVER expose loopback relay ports (18765, 18766, ...) directly to the public internet.
+# ==============================================================================
+
+# --- Option 1: Single Machine ---
+mcp.example.com {
+    reverse_proxy 127.0.0.1:18765 {
+        flush_interval -1
+    }
+}
+
+# --- Option 2: Multi-Machine on One VPS (Subdomain per Machine - Recommended) ---
+# Machine A: remote_port=18765, public_base_url="https://win.mcp.example.com"
+# Machine B: remote_port=18766, public_base_url="https://mac.mcp.example.com"
+#
+# win.mcp.example.com {
+#     reverse_proxy 127.0.0.1:18765 {
+#         flush_interval -1
+#     }
+# }
+#
+# mac.mcp.example.com {
+#     reverse_proxy 127.0.0.1:18766 {
+#         flush_interval -1
+#     }
+# }
+
+# --- Option 3: Multi-Machine on One Domain (Path Prefix via `handle_path`) ---
+# Machine A: remote_port=18765, public_base_url="https://mcp.example.com/node-a"
+# Machine B: remote_port=18766, public_base_url="https://mcp.example.com/node-b"
+# Note: `handle_path` strips `/node-a` before forwarding `/<HARNESS_URL_SECRET>/mcp`
+# to the corresponding loopback tunnel!
+#
+# mcp.example.com {
+#     handle_path /node-a/* {
+#         reverse_proxy 127.0.0.1:18765 {
+#             flush_interval -1
+#         }
+#     }
+#     handle_path /node-b/* {
+#         reverse_proxy 127.0.0.1:18766 {
+#             flush_interval -1
+#         }
+#     }
+# }

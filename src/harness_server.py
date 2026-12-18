@@ -44,6 +44,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -58,6 +59,19 @@ from typing import Any, Callable, Literal
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
+HARNESS_VERSION = "0.4.0"
+MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024
+
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+)
+
+
+def strip_ansi_sequences(text: str) -> str:
+    """Remove ANSI/VT100/ConPTY CSI & OSC terminal control sequences while preserving readable text."""
+    return ANSI_ESCAPE_RE.sub("", text)
 
 
 def enrich_service_path() -> None:
@@ -177,6 +191,25 @@ CONTROL_SEQUENCES: dict[str, bytes] = {
 }
 
 WIN_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+WSL_UNC_RE = re.compile(
+    r"^(?:\\\\|//)(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)(?:[\\/](.*))?$",
+    re.IGNORECASE,
+)
+
+
+def parse_windows_wsl_unc_path(path_str: str) -> tuple[str, str] | None:
+    """
+    If `path_str` is a Windows 9P WSL UNC path (`\\\\wsl.localhost\\<Distro>\\...`
+    or `\\\\wsl$\\<Distro>\\...`), return `(distro_name, posix_path_inside_wsl)`.
+    """
+    cleaned = strip_windows_unc_prefix(path_str.strip())
+    m = WSL_UNC_RE.match(cleaned)
+    if not m:
+        return None
+    distro = m.group(1)
+    tail = (m.group(2) or "").replace("\\", "/").strip("/")
+    posix_path = f"/{tail}" if tail else "/"
+    return distro, posix_path
 
 HarnessMode = Literal["architect", "code_writer", "full"]
 ShellName = Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"]
@@ -339,19 +372,28 @@ def build_shell_invocation(
     *,
     is_windows_host: bool = IS_WINDOWS,
     is_wsl_host: bool = False,
+    run_cwd: Path | str | None = None,
 ) -> tuple[list[str], str]:
     """
     Build deterministic `[executable, ...args]` invocation for any target shell
      across Windows, WSL2, and Linux, forcing UTF-8 output on PowerShell and CMD.
     Returns `(argv, resolved_shell_label)`.
     """
+    wsl_unc = (
+        parse_windows_wsl_unc_path(str(run_cwd))
+        if (is_windows_host and run_cwd is not None)
+        else None
+    )
     chosen = shell_choice
     if chosen == "auto":
         if is_windows_host:
-            for candidate in ("pwsh", "powershell", "cmd"):
-                if candidate in available_shells:
-                    chosen = candidate  # type: ignore[assignment]
-                    break
+            if wsl_unc is not None and "wsl" in available_shells:
+                chosen = "wsl"
+            else:
+                for candidate in ("pwsh", "powershell", "cmd"):
+                    if candidate in available_shells:
+                        chosen = candidate  # type: ignore[assignment]
+                        break
         else:
             base = Path(default_shell_path).name.lower()
             if base in ("zsh", "bash", "sh") and base in available_shells:
@@ -396,6 +438,12 @@ def build_shell_invocation(
         exe = available_shells.get("wsl")
         if not exe:
             raise HarnessError("`wsl.exe` is not available on this Windows host.")
+        if wsl_unc is not None:
+            distro_name, linux_cwd = wsl_unc
+            return (
+                [exe, "-d", distro_name, "--cd", linux_cwd, "--", "bash", "-lc", command],
+                "wsl",
+            )
         return ([exe, "--", "bash", "-lc", command], "wsl")
 
     if chosen in ("bash", "zsh", "sh"):
@@ -554,17 +602,20 @@ class BackgroundTask:
                 self._truncated_head_bytes += overflow
                 self._read_cursor = max(0, self._read_cursor - overflow)
 
-    def read_new_output(self) -> str:
+    def read_new_output(self, *, strip_ansi: bool = False) -> str:
         with self._lock:
             new_bytes = bytes(self._chunks[self._read_cursor :])
             self._read_cursor = len(self._chunks)
-        return new_bytes.decode("utf-8", errors="replace")
+        text = new_bytes.decode("utf-8", errors="replace")
+        return strip_ansi_sequences(text) if strip_ansi else text
 
-    def read_all_output(self, max_chars: int = 24_000) -> str:
+    def read_all_output(self, max_chars: int = 24_000, *, strip_ansi: bool = False) -> str:
         with self._lock:
             raw = bytes(self._chunks)
             truncated = self._truncated_head_bytes
         text = raw.decode("utf-8", errors="replace")
+        if strip_ansi:
+            text = strip_ansi_sequences(text)
         if len(text) > max_chars:
             half = max_chars // 2
             omitted = len(text) - max_chars
@@ -619,14 +670,25 @@ class CodingHarnessEngine:
         enable_cli_dispatch: bool = False,
         default_shell: str | None = None,
         prefer_pipe_backend: bool = False,
+        node_name: str | None = None,
+        max_retained_completed_tasks: int = 32,
+        completed_task_ttl_sec: float = 1800.0,
     ) -> None:
         enrich_service_path()
+        self._state_lock = threading.RLock()
         self.is_windows = IS_WINDOWS
         self.is_macos = IS_MACOS
         self.is_wsl, self.wsl_distro = detect_wsl2()
         self.wsl_mount_root = get_wsl_automount_root() if self.is_wsl else "/mnt"
         self.available_shells = detect_available_shells(self.is_wsl)
         self.prefer_pipe_backend = prefer_pipe_backend
+        self.hostname = platform.node() or socket.gethostname() or "localhost"
+        self.node_name = (
+            (node_name or os.environ.get("HARNESS_NODE_NAME") or self.hostname).strip()
+            or self.hostname
+        )
+        self.max_retained_completed_tasks = max(1, int(max_retained_completed_tasks))
+        self.completed_task_ttl_sec = max(0.0, float(completed_task_ttl_sec))
 
         raw_ws_str = translate_cross_platform_path(
             str(workspace_root),
@@ -691,19 +753,72 @@ class CodingHarnessEngine:
 
     def _audit(self, tool: str, summary: dict[str, Any]) -> None:
         try:
-            self.harness_dir.mkdir(parents=True, exist_ok=True)
+            with self._state_lock:
+                harness_dir = self.harness_dir
+                audit_path = self.audit_log_path
+                current_mode = self.mode
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            if audit_path.exists() and audit_path.stat().st_size >= MAX_AUDIT_LOG_BYTES:
+                backup = audit_path.with_name(audit_path.name + ".1")
+                os.replace(audit_path, backup)
             entry = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "mode": self.mode,
+                "node": self.node_name,
+                "mode": current_mode,
                 "tool": tool,
                 **summary,
             }
-            with self.audit_log_path.open("a", encoding="utf-8") as f:
+            with audit_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
             pass
 
+    def _check_containment_and_write_policy(
+        self,
+        candidate: Path,
+        raw_path: str | Path,
+        *,
+        for_write: bool,
+        workspace_root: Path,
+        mode: HarnessMode,
+        allowed_write_subpaths: list[Path],
+    ) -> None:
+        if not self.allow_outside_workspace:
+            if not is_path_within(
+                candidate, workspace_root, windows_semantics=self.is_windows
+            ):
+                raise HarnessError(
+                    f"Path '{raw_path}' resolves to '{candidate}', which is outside "
+                    f"workspace root '{workspace_root}'."
+                )
+
+        if for_write:
+            if mode == "architect":
+                raise HarnessError(
+                    "Write denied: harness is currently in 'architect' (read-only) mode. "
+                    "Call switch_mode(mode='code_writer' or 'full') if writes are intended."
+                )
+            if mode == "code_writer" and allowed_write_subpaths:
+                if not any(
+                    is_path_within(candidate, sub, windows_semantics=self.is_windows)
+                    for sub in allowed_write_subpaths
+                ):
+                    allowed_str = ", ".join(
+                        format_posix_relpath(s, workspace_root)
+                        for s in allowed_write_subpaths
+                    )
+                    raise HarnessError(
+                        f"Write denied: '{format_posix_relpath(candidate, workspace_root)}' is outside "
+                        f"allowed write subpaths [{allowed_str}]."
+                    )
+
     def resolve_path(self, raw_path: str | Path, *, for_write: bool = False) -> Path:
+        with self._state_lock:
+            ws_root = self.workspace_root
+            cwd = self.current_cwd
+            mode = self.mode
+            allowed_subs = list(self.allowed_write_subpaths)
+
         translated = translate_cross_platform_path(
             str(raw_path),
             target_is_windows=self.is_windows,
@@ -712,44 +827,65 @@ class CodingHarnessEngine:
         )
         p = Path(translated).expanduser()
         if not p.is_absolute():
-            resolved = (self.current_cwd / p).resolve()
+            resolved = (cwd / p).resolve()
         else:
             resolved = p.resolve()
 
         if self.is_windows:
             resolved = Path(strip_windows_unc_prefix(str(resolved)))
 
-        if not self.allow_outside_workspace:
-            if not is_path_within(
-                resolved, self.workspace_root, windows_semantics=self.is_windows
-            ):
-                raise HarnessError(
-                    f"Path '{raw_path}' resolves to '{resolved}', which is outside "
-                    f"workspace root '{self.workspace_root}'."
-                )
-
-        if for_write:
-            if self.mode == "architect":
-                raise HarnessError(
-                    "Write denied: harness is currently in 'architect' (read-only) mode. "
-                    "Call switch_mode(mode='code_writer' or 'full') if writes are intended."
-                )
-            if self.mode == "code_writer" and self.allowed_write_subpaths:
-                if not any(
-                    is_path_within(resolved, sub, windows_semantics=self.is_windows)
-                    for sub in self.allowed_write_subpaths
-                ):
-                    allowed_str = ", ".join(
-                        self._rel(s) for s in self.allowed_write_subpaths
-                    )
-                    raise HarnessError(
-                        f"Write denied: '{self._rel(resolved)}' is outside "
-                        f"allowed write subpaths [{allowed_str}]."
-                    )
+        self._check_containment_and_write_policy(
+            resolved,
+            raw_path,
+            for_write=for_write,
+            workspace_root=ws_root,
+            mode=mode,
+            allowed_write_subpaths=allowed_subs,
+        )
         return resolved
 
+    def _resolve_entry_path(self, raw_path: str | Path, *, for_write: bool = False) -> Path:
+        """
+        Resolve parent directory symlinks while preserving the final path component as-is
+        if it is a symlink/junction (preventing delete_path/move_path from traversing into symlink targets).
+        """
+        with self._state_lock:
+            ws_root = self.workspace_root
+            cwd = self.current_cwd
+            mode = self.mode
+            allowed_subs = list(self.allowed_write_subpaths)
+
+        translated = translate_cross_platform_path(
+            str(raw_path),
+            target_is_windows=self.is_windows,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
+        p = Path(translated).expanduser()
+        lexical = Path(os.path.normpath(str(cwd / p if not p.is_absolute() else p)))
+        if lexical.parent == lexical:
+            entry = lexical.resolve()
+        else:
+            parent_resolved = lexical.parent.resolve()
+            entry = parent_resolved / lexical.name
+
+        if self.is_windows:
+            entry = Path(strip_windows_unc_prefix(str(entry)))
+
+        self._check_containment_and_write_policy(
+            entry,
+            raw_path,
+            for_write=for_write,
+            workspace_root=ws_root,
+            mode=mode,
+            allowed_write_subpaths=allowed_subs,
+        )
+        return entry
+
     def _rel(self, path: Path) -> str:
-        return format_posix_relpath(path, self.workspace_root)
+        with self._state_lock:
+            ws_root = self.workspace_root
+        return format_posix_relpath(path, ws_root)
 
     @staticmethod
     def _sha256_bytes(data: bytes) -> str:
@@ -866,24 +1002,30 @@ class CodingHarnessEngine:
         max_tree_entries: int = 120,
         workspace: str | None = None,
     ) -> dict[str, Any]:
-        if workspace is not None:
-            self.switch_workspace(
-                workspace=workspace,
-                mode=mode,
-                allowed_write_subpaths=allowed_write_subpaths,
-            )
-        elif mode is not None:
-            self.switch_mode(mode=mode, allowed_write_subpaths=allowed_write_subpaths)
+        with self._state_lock:
+            if workspace is not None:
+                self.switch_workspace(
+                    workspace=workspace,
+                    mode=mode,
+                    allowed_write_subpaths=allowed_write_subpaths,
+                )
+            elif mode is not None:
+                self.switch_mode(mode=mode, allowed_write_subpaths=allowed_write_subpaths)
+            ws_root = self.workspace_root
+            cur_cwd = self.current_cwd
+            cur_mode = self.mode
+            allowed_subs = [format_posix_relpath(p, ws_root) for p in self.allowed_write_subpaths]
+            harness_dir = self.harness_dir
 
         tree_entries: list[str] = []
         truncated = False
-        for root, dirs, files in os.walk(self.workspace_root):
+        for root, dirs, files in os.walk(ws_root):
             dirs[:] = sorted(
                 d
                 for d in dirs
                 if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".harness")
             )
-            rel_root_str = self._rel(Path(root))
+            rel_root_str = format_posix_relpath(Path(root), ws_root)
             is_top = rel_root_str in ("", ".")
             for d in dirs:
                 entry = f"{d}/" if is_top else f"{rel_root_str}/{d}/"
@@ -904,8 +1046,8 @@ class CodingHarnessEngine:
             if truncated:
                 break
 
-        git_summary = self._quick_git_summary()
-        task_file = self.harness_dir / "task.md"
+        git_summary = self._quick_git_summary(ws_root)
+        task_file = harness_dir / "task.md"
         active_task_md = (
             task_file.read_text(encoding="utf-8", errors="replace")
             if task_file.exists()
@@ -926,14 +1068,15 @@ class CodingHarnessEngine:
             pty_backend = "posix-pty" if (HAS_POSIX_PTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
 
         result = {
-            "workspace_root": str(self.workspace_root),
-            "current_cwd": str(self.current_cwd),
+            "version": HARNESS_VERSION,
+            "node_name": self.node_name,
+            "hostname": self.hostname,
+            "workspace_root": str(ws_root),
+            "current_cwd": str(cur_cwd),
             "runtime_environment": runtime_env,
             "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
-            "mode": self.mode,
-            "allowed_write_subpaths": [
-                self._rel(p) for p in self.allowed_write_subpaths
-            ],
+            "mode": cur_mode,
+            "allowed_write_subpaths": allowed_subs,
             "default_shell": self.default_shell,
             "available_shells": list(self.available_shells.keys()),
             "terminal_backend": pty_backend,
@@ -944,7 +1087,7 @@ class CodingHarnessEngine:
             "workspace_tree_truncated": truncated,
             "active_task_checklist": active_task_md,
         }
-        self._audit("harness_init", {"mode": self.mode, "env": runtime_env})
+        self._audit("harness_init", {"mode": cur_mode, "env": runtime_env})
         return result
 
     def switch_mode(
@@ -956,22 +1099,25 @@ class CodingHarnessEngine:
             raise HarnessError(
                 f"Invalid mode '{mode}'. Expected architect, code_writer, or full."
             )
-        self.mode = mode
-        resolved_subs: list[Path] = []
-        if allowed_write_subpaths:
-            for sub in allowed_write_subpaths:
-                resolved_subs.append(self.resolve_path(sub, for_write=False))
-        self.allowed_write_subpaths = resolved_subs
+        with self._state_lock:
+            resolved_subs: list[Path] = []
+            if allowed_write_subpaths:
+                for sub in allowed_write_subpaths:
+                    resolved_subs.append(self.resolve_path(sub, for_write=False))
+            self.mode = mode
+            self.allowed_write_subpaths = resolved_subs
+            rel_subs = [self._rel(p) for p in resolved_subs]
         self._audit(
             "switch_mode",
             {
                 "new_mode": mode,
-                "allowed_write_subpaths": [self._rel(p) for p in resolved_subs],
+                "allowed_write_subpaths": rel_subs,
             },
         )
         return {
-            "mode": self.mode,
-            "allowed_write_subpaths": [self._rel(p) for p in resolved_subs],
+            "node_name": self.node_name,
+            "mode": mode,
+            "allowed_write_subpaths": rel_subs,
         }
 
     def switch_workspace(
@@ -989,59 +1135,89 @@ class CodingHarnessEngine:
             wsl_mount_root=self.wsl_mount_root,
         )
         p = Path(translated).expanduser()
-        if not p.is_absolute():
-            resolved = (self.workspace_root / p).resolve()
-        else:
-            resolved = p.resolve()
-        if self.is_windows:
-            resolved = Path(strip_windows_unc_prefix(str(resolved)))
-        if not resolved.exists():
-            raise HarnessError(f"Workspace directory does not exist: {resolved}")
-        if not resolved.is_dir():
-            raise HarnessError(f"Workspace path is not a directory: {resolved}")
+        with self._state_lock:
+            base_ws = self.workspace_root
+            if not p.is_absolute():
+                resolved = (base_ws / p).resolve()
+            else:
+                resolved = p.resolve()
+            if self.is_windows:
+                resolved = Path(strip_windows_unc_prefix(str(resolved)))
+            if not resolved.exists():
+                raise HarnessError(f"Workspace directory does not exist: {resolved}")
+            if not resolved.is_dir():
+                raise HarnessError(f"Workspace path is not a directory: {resolved}")
 
-        previous_workspace = str(self.workspace_root)
-        self.workspace_root = resolved
-        self.current_cwd = resolved
-        self.case_insensitive_fs = detect_case_insensitive_fs(self.workspace_root)
-        self.harness_dir = self.workspace_root / ".harness"
-        self.audit_log_path = self.harness_dir / "audit.jsonl"
+            previous_workspace = str(self.workspace_root)
+            self.workspace_root = resolved
+            self.current_cwd = resolved
+            self.case_insensitive_fs = detect_case_insensitive_fs(self.workspace_root)
+            self.harness_dir = self.workspace_root / ".harness"
+            self.audit_log_path = self.harness_dir / "audit.jsonl"
 
-        if mode is not None:
-            self.switch_mode(mode=mode, allowed_write_subpaths=allowed_write_subpaths)
-        elif allowed_write_subpaths is not None:
-            resolved_subs: list[Path] = []
-            for sub in allowed_write_subpaths:
-                resolved_subs.append(self.resolve_path(sub, for_write=False))
-            self.allowed_write_subpaths = resolved_subs
-        else:
-            self.allowed_write_subpaths = []
+            if mode is not None:
+                self.switch_mode(mode=mode, allowed_write_subpaths=allowed_write_subpaths)
+            elif allowed_write_subpaths is not None:
+                resolved_subs: list[Path] = []
+                for sub in allowed_write_subpaths:
+                    resolved_subs.append(self.resolve_path(sub, for_write=False))
+                self.allowed_write_subpaths = resolved_subs
+            else:
+                self.allowed_write_subpaths = []
+
+            cur_mode = self.mode
+            rel_subs = [self._rel(s) for s in self.allowed_write_subpaths]
 
         self._audit(
             "switch_workspace",
             {
                 "previous_workspace": previous_workspace,
-                "workspace_root": str(self.workspace_root),
-                "mode": self.mode,
-                "allowed_write_subpaths": [self._rel(s) for s in self.allowed_write_subpaths],
+                "workspace_root": str(resolved),
+                "mode": cur_mode,
+                "allowed_write_subpaths": rel_subs,
             },
         )
         return {
+            "node_name": self.node_name,
             "previous_workspace": previous_workspace,
-            "workspace_root": str(self.workspace_root),
-            "current_cwd": str(self.current_cwd),
-            "mode": self.mode,
-            "allowed_write_subpaths": [self._rel(s) for s in self.allowed_write_subpaths],
-            "git": self._quick_git_summary(),
+            "workspace_root": str(resolved),
+            "current_cwd": str(resolved),
+            "mode": cur_mode,
+            "allowed_write_subpaths": rel_subs,
+            "git": self._quick_git_summary(resolved),
         }
 
-    def _quick_git_summary(self) -> dict[str, Any]:
-        if shutil.which("git") is None:
-            return {"available": False}
+    def _quick_git_summary(self, ws_root: Path | None = None) -> dict[str, Any]:
+        target_root = ws_root or self.workspace_root
+        wsl_unc = (
+            parse_windows_wsl_unc_path(str(target_root))
+            if self.is_windows
+            else None
+        )
+        if wsl_unc is not None and "wsl" in self.available_shells:
+            distro_name, linux_root = wsl_unc
+            git_cmd = [
+                self.available_shells["wsl"],
+                "-d",
+                distro_name,
+                "--cd",
+                linux_root,
+                "--",
+                "git",
+                "status",
+                "--porcelain",
+                "-b",
+            ]
+            git_cwd = str(Path.home())
+        else:
+            if shutil.which("git") is None:
+                return {"available": False}
+            git_cmd = ["git", "status", "--porcelain", "-b"]
+            git_cwd = str(target_root)
         try:
             proc = subprocess.run(
-                ["git", "status", "--porcelain", "-b"],
-                cwd=str(self.workspace_root),
+                git_cmd,
+                cwd=git_cwd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -1360,6 +1536,322 @@ class CodingHarnessEngine:
             )
         return "Call view_file to verify current file lines."
 
+    def read_files(
+        self,
+        paths: list[str],
+        max_lines_per_file: int = 200,
+    ) -> dict[str, Any]:
+        if not paths:
+            raise HarnessError("`paths` cannot be empty.")
+        if len(paths) > 64:
+            raise HarnessError(
+                f"`paths` batch too large ({len(paths)} > 64). Split into smaller batches."
+            )
+        cap_lines = max(1, min(int(max_lines_per_file), 800))
+
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+
+        for raw_p in paths:
+            if not str(raw_p).strip():
+                failed += 1
+                results.append({"path": str(raw_p), "ok": False, "error": "Empty path."})
+                continue
+            target = self.resolve_path(raw_p, for_write=False)
+            rel = self._rel(target)
+            if not target.exists():
+                failed += 1
+                results.append({"path": rel, "ok": False, "error": f"File not found: {rel}"})
+                continue
+            if target.is_dir():
+                entries = sorted(
+                    f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir()
+                )
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_directory": True,
+                        "entries": entries[:500],
+                    }
+                )
+                continue
+
+            try:
+                raw = target.read_bytes()
+            except OSError as exc:
+                failed += 1
+                results.append({"path": rel, "ok": False, "error": str(exc)})
+                continue
+
+            rec = self._record_read(target, raw)
+            decoded = decode_text_bytes(raw)
+            if decoded is None:
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "size_bytes": rec.size,
+                        "sha256": rec.sha256[:16],
+                        "note": "Binary file detected; line view skipped.",
+                    }
+                )
+                continue
+
+            all_lines = decoded.text.replace("\r\n", "\n").splitlines()
+            total_lines = len(all_lines)
+            if total_lines == 0:
+                numbered = ""
+                s, e = 0, 0
+            else:
+                s = 1
+                e = min(total_lines, cap_lines)
+                width = len(str(max(e, 1)))
+                selected = all_lines[:e]
+                numbered = "\n".join(
+                    f"{idx:>{width}} | {line}"
+                    for idx, line in enumerate(selected, start=1)
+                )
+
+            succeeded += 1
+            results.append(
+                {
+                    "path": rel,
+                    "ok": True,
+                    "total_lines": total_lines,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": e < total_lines,
+                    "encoding": f"{decoded.encoding}{'+bom' if decoded.has_utf8_bom else ''}",
+                    "line_ending": "CRLF" if decoded.uses_crlf else "LF",
+                    "sha256": rec.sha256[:16],
+                    "content": numbered,
+                }
+            )
+
+        self._audit(
+            "read_files",
+            {"requested": len(paths), "succeeded": succeeded, "failed": failed},
+        )
+        return {
+            "count": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "files": results,
+        }
+
+    @staticmethod
+    def _is_link_or_junction(path: Path) -> bool:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None:
+            try:
+                if isjunction(str(path)):
+                    return True
+            except OSError:
+                pass
+        if IS_WINDOWS:
+            try:
+                st = os.lstat(path)
+                reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _forget_read_records_under(self, target: Path, *, recursive: bool = False) -> None:
+        key = self._path_key(target)
+        self._read_records.pop(key, None)
+        if recursive:
+            prefix = key.rstrip("\\/") + os.sep
+            for k in [existing for existing in self._read_records if existing.startswith(prefix)]:
+                self._read_records.pop(k, None)
+
+    def delete_path(
+        self,
+        path: str,
+        recursive: bool = False,
+    ) -> dict[str, Any]:
+        if not path or not path.strip():
+            raise HarnessError("`path` cannot be empty.")
+        target = self._resolve_entry_path(path, for_write=True)
+        with self._state_lock:
+            ws_root = self.workspace_root
+
+        if self._path_key(target) == self._path_key(ws_root):
+            raise HarnessError("Refusing to delete workspace root directory itself.")
+        if not self.allow_outside_workspace and is_path_within(
+            ws_root, target, windows_semantics=self.is_windows
+        ):
+            raise HarnessError("Refusing to delete workspace root or its ancestor directory.")
+
+        if not os.path.lexists(target) and not self._is_link_or_junction(target):
+            raise HarnessError(f"Path does not exist: {self._rel(target)}")
+
+        rel = self._rel(target)
+        is_link = self._is_link_or_junction(target)
+
+        if is_link:
+            st = os.lstat(target)
+            if self.is_windows and (
+                stat.S_ISDIR(st.st_mode)
+                or getattr(os.path, "isjunction", lambda _: False)(str(target))
+            ):
+                os.rmdir(target)
+            else:
+                try:
+                    os.unlink(target)
+                except (IsADirectoryError, PermissionError):
+                    if self.is_windows:
+                        os.rmdir(target)
+                    else:
+                        raise
+            kind = "symlink"
+            self._forget_read_records_under(target, recursive=False)
+        elif target.is_dir():
+            if not recursive:
+                if any(target.iterdir()):
+                    raise HarnessError(
+                        f"Directory '{rel}' is not empty. Pass recursive=True to delete recursively."
+                    )
+                target.rmdir()
+            else:
+                def _handle_remove_readonly(func: Any, fpath: str, exc_info: Any) -> None:
+                    p_obj = Path(fpath)
+                    if not self._is_link_or_junction(p_obj):
+                        os.chmod(fpath, stat.S_IWRITE)
+                    func(fpath)
+
+                shutil.rmtree(target, onerror=_handle_remove_readonly)
+            kind = "directory"
+            self._forget_read_records_under(target, recursive=True)
+        else:
+            try:
+                target.unlink()
+            except PermissionError:
+                if self.is_windows:
+                    os.chmod(target, stat.S_IWRITE)
+                    target.unlink()
+                else:
+                    raise
+            kind = "file"
+            self._forget_read_records_under(target, recursive=False)
+
+        with self._state_lock:
+            if not self.current_cwd.exists():
+                self.current_cwd = self.workspace_root
+
+        self._audit("delete_path", {"path": rel, "kind": kind, "recursive": recursive})
+        return {
+            "path": rel,
+            "deleted": True,
+            "kind": kind,
+            "recursive": recursive,
+        }
+
+    def move_path(
+        self,
+        src: str,
+        dst: str,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        if not src or not src.strip():
+            raise HarnessError("`src` cannot be empty.")
+        if not dst or not dst.strip():
+            raise HarnessError("`dst` cannot be empty.")
+
+        src_path = self._resolve_entry_path(src, for_write=True)
+        dst_path = self._resolve_entry_path(dst, for_write=True)
+
+        with self._state_lock:
+            ws_root = self.workspace_root
+
+        if self._path_key(src_path) == self._path_key(ws_root):
+            raise HarnessError("Refusing to move workspace root directory itself.")
+        if self._path_key(dst_path) == self._path_key(ws_root):
+            raise HarnessError("Refusing to overwrite workspace root directory itself.")
+
+        if not os.path.lexists(src_path) and not self._is_link_or_junction(src_path):
+            raise HarnessError(f"Source path does not exist: {self._rel(src_path)}")
+
+        if str(src_path) == str(dst_path):
+            raise HarnessError("Source and destination paths are identical.")
+
+        same_key = self._path_key(src_path) == self._path_key(dst_path)
+        src_is_link = self._is_link_or_junction(src_path)
+        src_is_real_dir = not src_is_link and src_path.is_dir()
+
+        if (
+            src_is_real_dir
+            and not same_key
+            and is_path_within(dst_path, src_path, windows_semantics=self.is_windows)
+        ):
+            raise HarnessError(
+                f"Cannot move directory '{self._rel(src_path)}' into a subdirectory of itself."
+            )
+
+        dst_existed = not same_key and (
+            os.path.lexists(dst_path) or self._is_link_or_junction(dst_path)
+        )
+        if dst_existed:
+            if not overwrite:
+                raise HarnessError(
+                    f"Destination '{self._rel(dst_path)}' already exists. "
+                    "Pass overwrite=True to replace it."
+                )
+            dst_is_link = self._is_link_or_junction(dst_path)
+            if not dst_is_link and dst_path.is_dir():
+                raise HarnessError(
+                    f"Destination '{self._rel(dst_path)}' is an existing directory; "
+                    "delete it explicitly with delete_path first."
+                )
+            if dst_is_link:
+                st = os.lstat(dst_path)
+                if self.is_windows and (
+                    stat.S_ISDIR(st.st_mode)
+                    or getattr(os.path, "isjunction", lambda _: False)(str(dst_path))
+                ):
+                    os.rmdir(dst_path)
+                else:
+                    os.unlink(dst_path)
+            else:
+                dst_path.unlink()
+            self._forget_read_records_under(dst_path, recursive=False)
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(src_path, dst_path)
+        except OSError:
+            shutil.move(str(src_path), str(dst_path))
+
+        src_key = self._path_key(src_path)
+        dst_key = self._path_key(dst_path)
+        if src_key != dst_key and src_key in self._read_records:
+            self._read_records[dst_key] = self._read_records.pop(src_key)
+
+        rel_src = self._rel(src_path)
+        rel_dst = self._rel(dst_path)
+        with self._state_lock:
+            if not self.current_cwd.exists():
+                self.current_cwd = self.workspace_root
+
+        self._audit(
+            "move_path",
+            {"src": rel_src, "dst": rel_dst, "overwritten": dst_existed},
+        )
+        return {
+            "src": rel_src,
+            "dst": rel_dst,
+            "moved": True,
+            "overwritten": dst_existed,
+        }
+
     # ------------------------------------------------------------------
     # 3. Code & File Search (Ripgrep + Pure Python Fallback)
     # ------------------------------------------------------------------
@@ -1376,6 +1868,8 @@ class CodingHarnessEngine:
         if not query:
             raise HarnessError("`query` cannot be empty.")
         search_root = self.resolve_path(path, for_write=False)
+        if not search_root.exists():
+            raise HarnessError(f"Search path does not exist: {self._rel(search_root)}")
         max_results = max(1, min(max_results, 300))
 
         rg_bin = shutil.which("rg")
@@ -1400,32 +1894,43 @@ class CodingHarnessEngine:
                 errors="replace",
                 timeout=15,
             )
-            for raw_line in proc.stdout.splitlines():
-                try:
-                    evt = json.loads(raw_line)
-                except json.JSONDecodeError:
-                    continue
-                if evt.get("type") != "match":
-                    continue
-                data = evt["data"]
-                fpath = Path(data["path"]["text"]).resolve()
-                if self.is_windows:
-                    fpath = Path(strip_windows_unc_prefix(str(fpath)))
-                line_text = data["lines"]["text"].rstrip("\r\n")
-                matches.append(
-                    {
-                        "path": self._rel(fpath),
-                        "line": data["line_number"],
-                        "text": line_text[:300],
-                    }
+            if proc.returncode not in (0, 1):
+                detail = (proc.stderr or proc.stdout or "").strip()
+                if not detail:
+                    detail = f"ripgrep exited with status {proc.returncode}"
+                raise HarnessError(
+                    f"grep_search failed (rg exit code {proc.returncode}): {detail}"
                 )
-                if len(matches) >= max_results:
-                    truncated = True
-                    break
+            if proc.returncode == 0:
+                for raw_line in proc.stdout.splitlines():
+                    try:
+                        evt = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    if evt.get("type") != "match":
+                        continue
+                    data = evt["data"]
+                    fpath = Path(data["path"]["text"]).resolve()
+                    if self.is_windows:
+                        fpath = Path(strip_windows_unc_prefix(str(fpath)))
+                    line_text = data["lines"]["text"].rstrip("\r\n")
+                    matches.append(
+                        {
+                            "path": self._rel(fpath),
+                            "line": data["line_number"],
+                            "text": line_text[:300],
+                        }
+                    )
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
             engine_used = "ripgrep"
         else:
             flags = 0 if case_sensitive else re.IGNORECASE
-            pattern = re.compile(query if is_regex else re.escape(query), flags)
+            try:
+                pattern = re.compile(query if is_regex else re.escape(query), flags)
+            except re.error as exc:
+                raise HarnessError(f"Invalid regular expression {query!r}: {exc}") from exc
             files_to_scan = (
                 [search_root]
                 if search_root.is_file()
@@ -1527,6 +2032,7 @@ class CodingHarnessEngine:
         wait_ms_before_async: int = 5000,
         shell: ShellName = "auto",
         env_overrides: dict[str, str] | None = None,
+        strip_ansi: bool = True,
     ) -> dict[str, Any]:
         if self.mode == "architect":
             raise HarnessError(
@@ -1553,6 +2059,7 @@ class CodingHarnessEngine:
             default_shell_path=self.default_shell,
             is_windows_host=self.is_windows,
             is_wsl_host=self.is_wsl,
+            run_cwd=run_cwd,
         )
 
         wait_ms = max(100, min(wait_ms_before_async, 30_000))
@@ -1591,7 +2098,7 @@ class CodingHarnessEngine:
                 reader.join(timeout=0.5)
                 self._cleanup_task_handles(bg_task)
                 duration_ms = int((time.time() - bg_task.started_at) * 1000)
-                output = bg_task.read_all_output()
+                output = bg_task.read_all_output(strip_ansi=strip_ansi)
                 self._audit(
                     "execute_bash",
                     {
@@ -1616,9 +2123,10 @@ class CodingHarnessEngine:
             time.sleep(0.03)
 
         with self._tasks_lock:
+            self._gc_completed_tasks_locked()
             self._tasks[task_id] = bg_task
 
-        initial_output = bg_task.read_new_output()
+        initial_output = bg_task.read_new_output(strip_ansi=strip_ansi)
         self._audit(
             "execute_bash",
             {
@@ -1652,9 +2160,18 @@ class CodingHarnessEngine:
         run_cwd: Path,
         env: dict[str, str],
     ) -> BackgroundTask:
+        spawn_cwd = str(run_cwd)
+        if (
+            self.is_windows
+            and spawn_cwd.startswith("\\\\")
+            and shell_label in ("wsl", "cmd")
+        ):
+            # Avoid Win32/CMD UNC current-directory errors when `wsl --cd` handles Linux CWD
+            spawn_cwd = str(Path.home())
+
         # 1. Native Windows ConPTY via pywinpty
         if self.is_windows and HAS_WINPTY and not self.prefer_pipe_backend and WinPtyProcess is not None:
-            wproc = WinPtyProcess.spawn(argv, cwd=str(run_cwd), env=env)
+            wproc = WinPtyProcess.spawn(argv, cwd=spawn_cwd, env=env)
             return BackgroundTask(
                 task_id=task_id,
                 command=command,
@@ -1677,7 +2194,7 @@ class CodingHarnessEngine:
                 pass
             proc = subprocess.Popen(
                 argv,
-                cwd=str(run_cwd),
+                cwd=spawn_cwd,
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -1700,7 +2217,7 @@ class CodingHarnessEngine:
 
         # 3. Universal Unbuffered OS-Pipe Fallback (Windows without pywinpty, or forced pipe mode)
         popen_kwargs: dict[str, Any] = {
-            "cwd": str(run_cwd),
+            "cwd": spawn_cwd,
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
@@ -1867,15 +2384,82 @@ class CodingHarnessEngine:
                     pass
                 task.poll()
 
+    def _gc_completed_tasks_locked(
+        self,
+        *,
+        force_all: bool = False,
+        exclude_task_id: str | None = None,
+    ) -> list[str]:
+        """
+        Clean up completed background tasks when `force_all=True`, when their completion age
+        exceeds `completed_task_ttl_sec`, or when retained completed tasks exceed
+        `max_retained_completed_tasks`. Caller must hold `self._tasks_lock`.
+        """
+        now = time.time()
+        completed: list[tuple[str, BackgroundTask]] = []
+        for tid, t in list(self._tasks.items()):
+            rc = t.poll()
+            if rc is not None:
+                if t.ended_at is None:
+                    t.ended_at = now
+                self._cleanup_task_handles(t)
+                if tid != exclude_task_id:
+                    completed.append((tid, t))
+
+        completed.sort(key=lambda pair: (pair[1].ended_at or pair[1].started_at, pair[1].started_at))
+        pruned: list[str] = []
+
+        if force_all:
+            for tid, t in completed:
+                self._cleanup_task_handles(t)
+                self._tasks.pop(tid, None)
+                pruned.append(tid)
+            return pruned
+
+        survivors: list[tuple[str, BackgroundTask]] = []
+        for tid, t in completed:
+            age = now - (t.ended_at or now)
+            if age >= self.completed_task_ttl_sec:
+                self._cleanup_task_handles(t)
+                self._tasks.pop(tid, None)
+                pruned.append(tid)
+            else:
+                survivors.append((tid, t))
+
+        overflow = len(survivors) - self.max_retained_completed_tasks
+        if overflow > 0:
+            for tid, t in survivors[:overflow]:
+                self._cleanup_task_handles(t)
+                self._tasks.pop(tid, None)
+                pruned.append(tid)
+
+        return pruned
+
     def manage_task(
         self,
-        action: Literal["list", "status", "send_input", "kill"],
+        action: Literal["list", "status", "send_input", "kill", "prune"],
         task_id: str | None = None,
         input_text: str | None = None,
         control_key: Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None = None,
+        strip_ansi: bool = True,
     ) -> dict[str, Any]:
         with self._tasks_lock:
+            if action == "prune":
+                pruned = self._gc_completed_tasks_locked(force_all=True)
+                remaining = len(self._tasks)
+                self._audit(
+                    "manage_task_prune",
+                    {"pruned_count": len(pruned), "remaining_tasks": remaining},
+                )
+                return {
+                    "action": "prune",
+                    "pruned_count": len(pruned),
+                    "pruned_task_ids": pruned,
+                    "remaining_tasks": remaining,
+                }
+
             if action == "list":
+                self._gc_completed_tasks_locked()
                 items = []
                 for tid, t in self._tasks.items():
                     t.poll()
@@ -1896,6 +2480,7 @@ class CodingHarnessEngine:
                     )
                 return {"tasks": items}
 
+            self._gc_completed_tasks_locked(exclude_task_id=task_id)
             if not task_id or task_id not in self._tasks:
                 raise HarnessError(
                     f"Unknown task_id: {task_id!r}. Call manage_task(action='list')."
@@ -1912,8 +2497,8 @@ class CodingHarnessEngine:
                 "backend": task.backend,
                 "status": "running" if rc is None else "completed",
                 "exit_code": rc,
-                "new_output": task.read_new_output(),
-                "recent_output": task.read_all_output(max_chars=8000),
+                "new_output": task.read_new_output(strip_ansi=strip_ansi),
+                "recent_output": task.read_all_output(max_chars=8000, strip_ansi=strip_ansi),
             }
 
         if action == "send_input":
@@ -1963,7 +2548,7 @@ class CodingHarnessEngine:
                 "task_id": task_id,
                 "status": "running" if rc is None else "completed",
                 "exit_code": rc,
-                "new_output": task.read_new_output(),
+                "new_output": task.read_new_output(strip_ansi=strip_ansi),
             }
 
         if action == "kill":
@@ -1976,7 +2561,7 @@ class CodingHarnessEngine:
                 "task_id": task_id,
                 "status": "killed",
                 "exit_code": task.exit_code,
-                "final_output": task.read_new_output(),
+                "final_output": task.read_new_output(strip_ansi=strip_ansi),
             }
 
         raise HarnessError(f"Unsupported action: {action}")
@@ -1991,35 +2576,62 @@ class CodingHarnessEngine:
         target: str | None = None,
         max_lines: int = 300,
     ) -> dict[str, Any]:
-        if shutil.which("git") is None:
+        with self._state_lock:
+            ws_root = self.workspace_root
+
+        wsl_unc = (
+            parse_windows_wsl_unc_path(str(ws_root))
+            if self.is_windows
+            else None
+        )
+        use_wsl_git = wsl_unc is not None and "wsl" in self.available_shells
+        if not use_wsl_git and shutil.which("git") is None:
             raise HarnessError("`git` binary is not installed on this machine.")
 
-        cmd = ["git", "-c", "core.quotepath=false"]
+        git_args = ["git", "-c", "core.quotepath=false"]
         if subcommand == "status":
-            cmd.extend(["status", "-sb"])
+            git_args.extend(["status", "-sb"])
         elif subcommand == "diff":
-            cmd.append("diff")
+            git_args.append("diff")
             if target:
                 resolved = self.resolve_path(target, for_write=False)
-                cmd.extend(["--", str(resolved)])
+                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                git_args.extend(["--", rel_t])
         elif subcommand == "staged_diff":
-            cmd.extend(["diff", "--staged"])
+            git_args.extend(["diff", "--staged"])
             if target:
                 resolved = self.resolve_path(target, for_write=False)
-                cmd.extend(["--", str(resolved)])
+                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                git_args.extend(["--", rel_t])
         elif subcommand == "log":
-            cmd.extend(["log", "-n", "20", "--oneline", "--decorate"])
+            git_args.extend(["log", "-n", "20", "--oneline", "--decorate"])
         elif subcommand == "show":
             ref = target or "HEAD"
             if ref.startswith("-"):
                 raise HarnessError("Invalid git ref.")
-            cmd.extend(["show", "--stat", ref])
+            git_args.extend(["show", "--stat", ref])
         else:
             raise HarnessError(f"Unsupported git subcommand: {subcommand}")
 
+        if use_wsl_git and wsl_unc is not None:
+            distro_name, linux_root = wsl_unc
+            cmd = [
+                self.available_shells["wsl"],
+                "-d",
+                distro_name,
+                "--cd",
+                linux_root,
+                "--",
+                *git_args,
+            ]
+            run_dir = str(Path.home())
+        else:
+            cmd = git_args
+            run_dir = str(ws_root)
+
         proc = subprocess.run(
             cmd,
-            cwd=str(self.workspace_root),
+            cwd=run_dir,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2122,18 +2734,19 @@ class CodingHarnessEngine:
                     "status": "completed",
                     "agent": agent,
                     "exit_code": bg_task.exit_code,
-                    "output": bg_task.read_all_output(),
+                    "output": bg_task.read_all_output(strip_ansi=True),
                 }
             time.sleep(0.05)
 
         with self._tasks_lock:
+            self._gc_completed_tasks_locked()
             self._tasks[task_id] = bg_task
         return {
             "status": "running",
             "agent": agent,
             "task_id": task_id,
-            "output_so_far": bg_task.read_new_output(),
-            "hint": "Use manage_task(action='status'|'kill', task_id=...) to monitor.",
+            "output_so_far": bg_task.read_new_output(strip_ansi=True),
+            "hint": "Use manage_task(action='status'|'kill'|'prune', task_id=...) to monitor.",
         }
 
 
@@ -2147,15 +2760,55 @@ class HarnessSecurityMiddleware:
     Pure ASGI middleware (zero body buffering, preserving Streamable HTTP / SSE streams).
     """
 
+    _LOOPBACK_HOSTS = {"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"}
+
     def __init__(
         self,
         app: Callable[..., Any],
         bearer_token: str | None = None,
         url_secret: str | None = None,
+        node_name: str | None = None,
     ) -> None:
         self.app = app
         self.bearer_token = bearer_token.strip() if bearer_token else None
         self.url_secret = url_secret.strip().strip("/") if url_secret else None
+        resolved_node = (
+            node_name
+            or os.environ.get("HARNESS_NODE_NAME")
+            or platform.node()
+            or socket.gethostname()
+            or "localhost"
+        )
+        self.node_name = resolved_node.strip() or "localhost"
+
+    @classmethod
+    def _is_direct_loopback(cls, scope: dict[str, Any]) -> bool:
+        client = scope.get("client")
+        if not client or not isinstance(client, (tuple, list)) or len(client) < 1:
+            return False
+        client_host = str(client[0] or "").strip().lower()
+        if client_host not in cls._LOOPBACK_HOSTS:
+            return False
+
+        # If a reverse proxy (Caddy / nginx / ngrok / Cloudflare) forwarded a remote request
+        # over a loopback SSH tunnel, treat it as external to minimize public fingerprinting.
+        headers = {
+            k.decode("latin1").lower(): v.decode("latin1").strip()
+            for k, v in scope.get("headers", [])
+        }
+        xff = headers.get("x-forwarded-for", "")
+        if xff:
+            hops = [h.strip().lower() for h in xff.split(",") if h.strip()]
+            if any(h not in cls._LOOPBACK_HOSTS for h in hops):
+                return False
+        for proxy_hdr in ("x-real-ip", "cf-connecting-ip"):
+            val = headers.get(proxy_hdr, "").lower()
+            if val and val not in cls._LOOPBACK_HOSTS:
+                return False
+        if headers.get("forwarded") or headers.get("x-forwarded-host") or headers.get("x-forwarded-proto"):
+            if not xff:
+                return False
+        return True
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -2164,15 +2817,17 @@ class HarnessSecurityMiddleware:
 
         path: str = scope.get("path", "/")
         if path == "/healthz":
-            await self._send_json(
-                send,
-                200,
-                {
-                    "status": "ok",
-                    "service": "local-coding-harness-mcp",
-                    "platform": platform.system(),
-                },
-            )
+            payload: dict[str, Any] = {"status": "ok"}
+            if self._is_direct_loopback(scope):
+                payload.update(
+                    {
+                        "service": "local-coding-harness-mcp",
+                        "version": HARNESS_VERSION,
+                        "node_name": self.node_name,
+                        "platform": platform.system(),
+                    }
+                )
+            await self._send_json(send, 200, payload)
             return
 
         matched_url_secret = False
@@ -2240,6 +2895,27 @@ class HarnessSecurityMiddleware:
 # ======================================================================
 
 
+def _make_tool_annotations(
+    *,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+) -> Any:
+    raw = {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+    try:
+        from mcp.types import ToolAnnotations
+
+        return ToolAnnotations(**raw)
+    except Exception:
+        return raw
+
+
 def build_mcp_server(engine: CodingHarnessEngine) -> Any:
     try:
         from fastmcp import FastMCP
@@ -2254,6 +2930,43 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
 
     mcp = FastMCP("local-coding-harness")
 
+    READ_ONLY_ANNOTATIONS = _make_tool_annotations(
+        read_only=True,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    )
+    STATE_SWITCH_ANNOTATIONS = _make_tool_annotations(
+        read_only=False,
+        destructive=False,
+        idempotent=True,
+        open_world=False,
+    )
+    SURGICAL_EDIT_ANNOTATIONS = _make_tool_annotations(
+        read_only=False,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+    )
+    DESTRUCTIVE_FS_ANNOTATIONS = _make_tool_annotations(
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=False,
+    )
+    TERMINAL_EXEC_ANNOTATIONS = _make_tool_annotations(
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=True,
+    )
+    TASK_CONTROL_ANNOTATIONS = _make_tool_annotations(
+        read_only=False,
+        destructive=True,
+        idempotent=False,
+        open_world=False,
+    )
+
     def _run_safe(fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
         try:
             res = fn(**kwargs)
@@ -2263,20 +2976,51 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
                 {"ok": False, "error": str(err)}, ensure_ascii=False, indent=2
             )
         except PermissionError as exc:
+            target_hint = str(kwargs.get("path") or kwargs.get("src") or ".")
             return json.dumps(
-                {"ok": False, "error": format_os_permission_error(exc, str(kwargs.get("path", ".")))},
+                {"ok": False, "error": format_os_permission_error(exc, target_hint)},
+                ensure_ascii=False,
+                indent=2,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Subprocess timed out after {exc.timeout}s.",
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        except UnicodeError as exc:
+            return json.dumps(
+                {"ok": False, "error": f"Unicode encoding/decoding error: {exc}"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        except OSError as exc:
+            return json.dumps(
+                {"ok": False, "error": f"OS I/O error ({type(exc).__name__}): {exc}"},
+                ensure_ascii=False,
+                indent=2,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Unexpected internal error ({type(exc).__name__}): {exc}",
+                },
                 ensure_ascii=False,
                 indent=2,
             )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def harness_init(
         mode: Literal["architect", "code_writer", "full"] | None = None,
         allowed_write_subpaths: list[str] | None = None,
         max_tree_entries: int = 120,
         workspace: str | None = None,
     ) -> str:
-        """Initialize or inspect the workspace, OS/WSL2 runtime, available shells, git status, active task.md, and permission mode. Optionally switch workspace and/or mode at the same time."""
+        """Initialize or inspect the workspace, node identity, OS/WSL2 runtime, available shells, git status, active task.md, and permission mode. Read-only when called without workspace/mode parameters; optionally switches workspace and/or mode when specified."""
         return _run_safe(
             engine.harness_init,
             mode=mode,
@@ -2285,7 +3029,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             workspace=workspace,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
     def switch_mode(
         mode: Literal["architect", "code_writer", "full"],
         allowed_write_subpaths: list[str] | None = None,
@@ -2297,7 +3041,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             allowed_write_subpaths=allowed_write_subpaths,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
     def switch_workspace(
         workspace: str,
         mode: Literal["architect", "code_writer", "full"] | None = None,
@@ -2311,7 +3055,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             allowed_write_subpaths=allowed_write_subpaths,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def view_file(
         path: str,
         start_line: int | None = None,
@@ -2327,7 +3071,19 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             max_lines=max_lines,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def read_files(
+        paths: list[str],
+        max_lines_per_file: int = 200,
+    ) -> str:
+        """Batch-read multiple files in a single round-trip (up to 64 files), automatically recording read locks for subsequent edit_file/write_file calls."""
+        return _run_safe(
+            engine.read_files,
+            paths=paths,
+            max_lines_per_file=max_lines_per_file,
+        )
+
+    @mcp.tool(annotations=SURGICAL_EDIT_ANNOTATIONS)
     def edit_file(
         path: str,
         old_text: str | None = None,
@@ -2345,7 +3101,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             edits=edits,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
     def write_file(
         path: str,
         content: str,
@@ -2363,7 +3119,33 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             line_ending=line_ending,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
+    def delete_path(
+        path: str,
+        recursive: bool = False,
+    ) -> str:
+        """Safely delete a file, symlink/junction (without following external link targets), empty directory, or directory tree (`recursive=True`) within allowed write boundaries."""
+        return _run_safe(
+            engine.delete_path,
+            path=path,
+            recursive=recursive,
+        )
+
+    @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
+    def move_path(
+        src: str,
+        dst: str,
+        overwrite: bool = False,
+    ) -> str:
+        """Safely move or rename a file, symlink, or directory within the workspace, enforcing write boundaries on both `src` and `dst`."""
+        return _run_safe(
+            engine.move_path,
+            src=src,
+            dst=dst,
+            overwrite=overwrite,
+        )
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def grep_search(
         query: str,
         path: str = ".",
@@ -2383,7 +3165,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             max_results=max_results,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def find_files(
         pattern: str = "*",
         path: str = ".",
@@ -2397,39 +3179,43 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             max_results=max_results,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=TERMINAL_EXEC_ANNOTATIONS)
     def execute_bash(
         command: str,
         cwd: str | None = None,
         wait_ms_before_async: int = 5000,
         shell: Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"] = "auto",
+        strip_ansi: bool = True,
     ) -> str:
-        """Execute a command in POSIX PTY (Linux/WSL2) or ConPTY (Windows). Choose `shell` ('auto', 'bash', 'pwsh', 'powershell', 'cmd', 'wsl'). Backgrounds automatically if still running after `wait_ms_before_async`."""
+        """Execute a command in POSIX PTY (Linux/WSL2/macOS) or ConPTY (Windows). Choose `shell` ('auto', 'bash', 'zsh', 'sh', 'pwsh', 'powershell', 'cmd', 'wsl'). Strips ANSI escape noise by default and backgrounds automatically if still running after `wait_ms_before_async`."""
         return _run_safe(
             engine.execute_bash,
             command=command,
             cwd=cwd,
             wait_ms_before_async=wait_ms_before_async,
             shell=shell,
+            strip_ansi=strip_ansi,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=TASK_CONTROL_ANNOTATIONS)
     def manage_task(
-        action: Literal["list", "status", "send_input", "kill"],
+        action: Literal["list", "status", "send_input", "kill", "prune"],
         task_id: str | None = None,
         input_text: str | None = None,
         control_key: Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None = None,
+        strip_ansi: bool = True,
     ) -> str:
-        """Manage background terminal tasks across Windows/WSL2/Linux: list tasks, read incremental PTY output, send stdin/Ctrl-C, or kill the entire process tree."""
+        """Manage background terminal tasks across Windows/WSL2/Linux/macOS: list tasks, read incremental PTY output, send stdin/Ctrl-C, kill the entire process tree, or prune completed tasks."""
         return _run_safe(
             engine.manage_task,
             action=action,
             task_id=task_id,
             input_text=input_text,
             control_key=control_key,
+            strip_ansi=strip_ansi,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def git_inspect(
         subcommand: Literal["status", "diff", "staged_diff", "log", "show"] = "status",
         target: str | None = None,
@@ -2443,7 +3229,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
             max_lines=max_lines,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
     def task_tracker(
         action: Literal["read", "write"] = "read",
         markdown_checklist: str | None = None,
@@ -2457,7 +3243,7 @@ def build_mcp_server(engine: CodingHarnessEngine) -> Any:
 
     if engine.enable_cli_dispatch:
 
-        @mcp.tool()
+        @mcp.tool(annotations=TERMINAL_EXEC_ANNOTATIONS)
         def dispatch_local_agent(
             agent: Literal["gemini", "claude", "codex"],
             prompt: str,
@@ -2478,6 +3264,7 @@ def create_http_asgi_app(
     mcp: Any,
     bearer_token: str | None = None,
     url_secret: str | None = None,
+    node_name: str | None = None,
 ) -> Any:
     if hasattr(mcp, "http_app"):
         inner_app = mcp.http_app(path="/mcp")
@@ -2492,17 +3279,23 @@ def create_http_asgi_app(
         inner_app,
         bearer_token=bearer_token,
         url_secret=url_secret,
+        node_name=node_name,
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Local Coding Harness MCP Server (Windows / WSL2 / Linux)"
+        description="Local Coding Harness MCP Server (Windows / WSL2 / Linux / macOS)"
     )
     parser.add_argument(
         "--workspace",
         default=os.environ.get("HARNESS_WORKSPACE", os.getcwd()),
         help="Root directory that the harness is allowed to access (default: current dir)",
+    )
+    parser.add_argument(
+        "--node-name",
+        default=os.environ.get("HARNESS_NODE_NAME"),
+        help="Human-readable machine identifier for multi-node deployments (default: HARNESS_NODE_NAME or hostname)",
     )
     parser.add_argument(
         "--mode",
@@ -2554,7 +3347,7 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("HARNESS_ENABLE_CLI_DISPATCH", "").lower() == "true",
         help="Expose `dispatch_local_agent` to trigger local gemini/claude/codex CLIs",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:
@@ -2583,6 +3376,7 @@ def main() -> None:
         allow_outside_workspace=args.allow_outside_workspace,
         enable_cli_dispatch=args.enable_cli_dispatch,
         default_shell=args.shell,
+        node_name=args.node_name,
     )
     mcp = build_mcp_server(engine)
 
@@ -2596,14 +3390,16 @@ def main() -> None:
         mcp,
         bearer_token=args.auth_token,
         url_secret=args.url_secret,
+        node_name=engine.node_name,
     )
     endpoint_hint = (
-        f"http://{args.host}:{args.port}/{args.url_secret.strip('/')}/mcp"
+        f"http://{args.host}:{args.port}/<secret>/mcp"
         if args.url_secret
         else f"http://{args.host}:{args.port}/mcp"
     )
     print(
-        f"[Local Coding Harness MCP v0.2]\n"
+        f"[Local Coding Harness MCP v{HARNESS_VERSION}]\n"
+        f"  Node      : {engine.node_name}\n"
         f"  Runtime   : {'Windows Native' if engine.is_windows else ('WSL2 (' + str(engine.wsl_distro) + ')' if engine.is_wsl else sys.platform)}\n"
         f"  Workspace : {engine.workspace_root}\n"
         f"  Shells    : {', '.join(engine.available_shells.keys())}\n"
