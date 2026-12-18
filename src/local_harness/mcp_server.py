@@ -28,10 +28,10 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.5.1) — Operational Playbook:
+Local Coding Harness MCP (v0.5.2) — Operational Playbook:
 1. ORIENT: Call `harness_init` first (pass `workspace` or `mode` to switch in one step; pass `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
-2. NAVIGATE CHEAPLY: Use `code_outline` on large files or directories to inspect classes/functions and exact line spans before reading; use `grep_search(context_lines=2)` or `files_only=True` to avoid extra round-trips; batch multi-file reads with `read_files`.
-3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (3-tier exact / whitespace / indentation-adaptive matching) for single-file edits, and `apply_patch` (Codex V4A `*** Begin Patch` grammar or structured `operations`) for multi-file atomic transactions.
+2. NAVIGATE CHEAPLY: Use `code_outline` on large files or directories to inspect classes/functions and exact line spans before reading; use `grep_search(context_lines=2)` or `files_only=True` to avoid extra round-trips; batch multi-file reads (including per-file line slices like `"src/foo.py:40-120"`) with `read_files`.
+3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (4-tier adaptive matching) for single-file edits, and `apply_patch` (accepts Codex V4A `*** Begin Patch`, standard Unified Git Diff `--- a/...` / `+++ b/...`, or structured `operations`) for multi-file atomic transactions.
 4. FILESYSTEM & GIT: Prefer `fs_manage` (`stat`, `mkdir`, `copy`, `move`, `delete`) over shell commands for file structure changes, and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
 5. TERMINAL & TASKS: Use `execute_bash` for builds/tests (long outputs preserve the bottom 80% error tail and spill full logs to `.harness/tmp/cmd_*.log`) and `manage_task` to interact with or prune background PTY processes.
 """
@@ -236,7 +236,7 @@ def build_mcp_server(
         start_line: int = 1,
         session_id: str = "default",
     ) -> str:
-        """Batch-read up to 64 files in a single round-trip, automatically registering read-before-edit locks on every read file."""
+        """Batch-read up to 64 files (or per-file line slices like 'path:10-80') in a single round-trip, registering read-before-edit locks on every read file."""
         return _run_safe(
             "read_files",
             engine.read_files,
@@ -306,7 +306,7 @@ def build_mcp_server(
         respect_gitignore: bool = True,
         session_id: str = "default",
     ) -> str:
-        """Find workspace files matching glob `pattern` (with optional `exclude_pattern`, gitignore filtering, and `sort_by='mtime'` for most recently modified files first). Respects `.gitignore` rules automatically when `respect_gitignore=True`."""
+        """Find workspace files matching glob `pattern` (supports recursive `**/`, `{a,b}` braces, `exclude_pattern`, gitignore filtering, and `sort_by='mtime'`). Respects `.gitignore` rules automatically when `respect_gitignore=True`."""
         return _run_safe(
             "find_files",
             engine.find_files,
@@ -376,7 +376,7 @@ def build_mcp_server(
         dry_run: bool = False,
         session_id: str = "default",
     ) -> str:
-        """Apply an atomic multi-file patch transaction with automatic rollback on failure. Accepts Codex V4A `patch_text` ('*** Begin Patch' ... '*** Add/Update/Delete File:' ... '*** End Patch') OR structured `operations`."""
+        """Apply an atomic multi-file patch transaction with automatic rollback on failure. Accepts Codex V4A `patch_text` ('*** Begin Patch' ... '*** End Patch'), standard Unified Git Diff ('--- a/...' / '+++ b/...'), OR structured `operations`."""
         return _run_safe(
             "apply_patch",
             engine.apply_patch,

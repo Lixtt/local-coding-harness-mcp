@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# macOS, Linux & WSL2 Foreground Launcher for Local Coding Harness MCP (v0.4.0)
+# macOS, Linux & WSL2 Foreground Launcher for Local Coding Harness MCP
 # Compatible with macOS Bash 3.2+, Linux Bash 4/5, and WSL2.
 # Reuses persistent `.env` (bootstrapping once via `remote-access/bootstrap.py` if missing).
 # Usage:

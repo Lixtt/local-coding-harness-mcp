@@ -14,6 +14,8 @@ param(
     [string]$Workspace = '',
     [ValidateSet('', 'architect', 'code_writer', 'full')]
     [string]$Mode = '',
+    [ValidateSet('', 'standard', 'trusted')]
+    [string]$AnnotationProfile = '',
     [int]$Port = 0,
     [string]$NodeName = '',
     [switch]$Reveal
@@ -196,10 +198,11 @@ if ($Action -eq 'Configure') {
     $CfgArgs = @('-X', 'utf8', $HarnessCtl, 'configure')
     if ($Workspace) { $CfgArgs += @('--workspace', $Workspace) }
     if ($Mode) { $CfgArgs += @('--mode', $Mode) }
+    if ($AnnotationProfile) { $CfgArgs += @('--annotation-profile', $AnnotationProfile) }
     if ($Port -gt 0) { $CfgArgs += @('--port', [string]$Port) }
     if ($NodeName) { $CfgArgs += @('--node-name', $NodeName) }
     if ($CfgArgs.Count -le 4) {
-        throw 'Provide at least one of -Workspace, -Mode, -Port, or -NodeName when using -Action Configure.'
+        throw 'Provide at least one of -Workspace, -Mode, -AnnotationProfile, -Port, or -NodeName when using -Action Configure.'
     }
     & $Py @CfgArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

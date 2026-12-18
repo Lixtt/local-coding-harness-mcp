@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 import difflib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 from .exceptions import HarnessError
+
+_VIEW_LINE_GUTTER_RE = re.compile(r"^\s*\d+\s*\|\s?(.*)$")
+_UNIFIED_HUNK_HDR_RE = re.compile(r"^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@\s*(.*)$")
+_UNIFIED_META_PREFIXES = (
+    "diff --git ",
+    "index ",
+    "new file mode ",
+    "deleted file mode ",
+    "old mode ",
+    "new mode ",
+    "similarity index ",
+    "dissimilarity index ",
+    "rename from ",
+    "rename to ",
+)
 
 
 @dataclass
@@ -46,18 +62,22 @@ def closest_line_hint(text: str, old_block: str) -> str:
         return "Call view_file to verify exact indentation and whitespace."
     best_ratio = 0.0
     best_line_no = 0
-    best_line = ""
-    for idx, line in enumerate(text.splitlines(), start=1):
+    all_lines = text.splitlines()
+    for idx, line in enumerate(all_lines, start=1):
         ratio = difflib.SequenceMatcher(None, first_non_empty, line.strip()).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best_line_no = idx
-            best_line = line
     if best_ratio >= 0.55:
+        w_start = max(1, best_line_no - 2)
+        w_end = min(len(all_lines), best_line_no + 2)
+        snippet = "\n".join(
+            f"  {ln_no:>4} | {all_lines[ln_no - 1][:120]}"
+            for ln_no in range(w_start, w_end + 1)
+        )
         return (
             f"Closest match for first line is at line {best_line_no} "
-            f"(similarity {best_ratio:.0%}): {best_line[:100]!r}. "
-            "Check exact lines via view_file."
+            f"(similarity {best_ratio:.0%}):\n{snippet}"
         )
     return "Call view_file to verify current file lines."
 
@@ -105,13 +125,15 @@ def apply_adaptive_hunk(
     anchor: str | None = None,
     hunk_index: int = 1,
     rel_path: str = "",
+    _allow_gutter_strip: bool = True,
 ) -> tuple[str, int, str]:
     """
-    Apply a single SEARCH/REPLACE hunk using 3-tier adaptive matching:
-      1. `exact`        : Exact LF-normalized substring match.
-      2. `rstrip`       : Trailing-whitespace-insensitive line-window match.
-      3. `indent_shift` : Relative-indentation-preserving match (auto-shifts `new_block` indentation
-                          by the exact delta when strictly 1 unique match exists).
+    Apply a single SEARCH/REPLACE hunk using 4-tier adaptive matching:
+      1. `exact`             : Exact LF-normalized substring match.
+      2. `rstrip`            : Trailing-whitespace-insensitive line-window match.
+      3. `indent_shift`      : Relative-indentation-preserving match (auto-shifts `new_block` indentation
+                               by the exact delta when strictly 1 unique match exists).
+      4. `line_num_stripped` : Automatically strips accidental `12 | ` line-number gutters copied from `view_file`.
     Returns `(updated_working_lf, replacements_count, strategy_used)`.
     """
     old_block = old_block_raw.replace("\r\n", "\n").lstrip("\ufeff")
@@ -256,13 +278,59 @@ def apply_adaptive_hunk(
                     f"locations in '{rel_path}' (at lines {cand_lines}). Provide exact indentation or more context."
                 )
 
+    # --- Tier 4: Recover if agent accidentally copied `12 | ` line-number prefixes from `view_file` ---
+    if _allow_gutter_strip and non_empty_o and all(_VIEW_LINE_GUTTER_RE.match(ln) for ln in non_empty_o):
+        o_clean = [
+            (_VIEW_LINE_GUTTER_RE.sub(r"\1", ln) if _VIEW_LINE_GUTTER_RE.match(ln) else "")
+            for ln in o_lines
+        ]
+        n_non_empty_all = [ln for ln in n_lines if ln.strip()]
+        if n_non_empty_all and all(_VIEW_LINE_GUTTER_RE.match(ln) for ln in n_non_empty_all):
+            n_clean = [
+                (_VIEW_LINE_GUTTER_RE.sub(r"\1", ln) if _VIEW_LINE_GUTTER_RE.match(ln) else "")
+                for ln in n_lines
+            ]
+        else:
+            n_clean = n_lines
+        updated_lf, rep_cnt, _ = apply_adaptive_hunk(
+            working_lf,
+            "\n".join(o_clean),
+            "\n".join(n_clean),
+            replace_all=replace_all,
+            anchor=anchor,
+            hunk_index=hunk_index,
+            rel_path=rel_path,
+            _allow_gutter_strip=False,
+        )
+        return updated_lf, rep_cnt, "line_num_stripped"
+
     hint = closest_line_hint(working_lf, old_block)
     raise HarnessError(f"Edit #{hunk_index} failed: `old_text` not found in '{rel_path}'. {hint}")
+
+
+def _clean_hunk_anchor(raw_after_at_at: str) -> str | None:
+    hdr = raw_after_at_at.strip()
+    m = _UNIFIED_HUNK_HDR_RE.match(hdr)
+    if m:
+        hdr = m.group(1).strip()
+    elif hdr.endswith("@@"):
+        hdr = hdr[:-2].strip()
+    return hdr or None
+
+
+def _strip_unified_diff_path(raw_spec: str, prefix_char: str) -> str:
+    p = raw_spec.split("\t", 1)[0].strip()
+    if p == "/dev/null":
+        return "/dev/null"
+    if p.startswith(f"{prefix_char}/"):
+        return p[2:]
+    return p
 
 
 def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
     """
     Parse Codex-style V4A multi-file patch text (`*** Begin Patch` ... `*** End Patch`)
+    OR standard Unified Git Diff (`--- a/path` / `+++ b/path` / `@@ -l,c +l,c @@`)
     into structured `PatchOperation` items.
     """
     cleaned = patch_text.replace("\r\n", "\n").strip()
@@ -285,6 +353,19 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
     i = start_idx
     n = len(lines)
 
+    def _is_next_unified_file_header(idx: int) -> bool:
+        return (
+            idx + 1 < n
+            and lines[idx].startswith("--- ")
+            and lines[idx + 1].startswith("+++ ")
+        )
+
+    def _is_file_section_boundary(idx: int) -> bool:
+        if idx >= n:
+            return True
+        ln = lines[idx]
+        return ln.startswith("*** ") or ln.startswith("diff --git ") or _is_next_unified_file_header(idx)
+
     while i < n:
         line = lines[i]
         stripped = line.strip()
@@ -293,6 +374,92 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
             continue
         if stripped == "*** End Patch":
             break
+        if any(line.startswith(pref) for pref in _UNIFIED_META_PREFIXES):
+            i += 1
+            continue
+
+        if _is_next_unified_file_header(i):
+            src_p = _strip_unified_diff_path(lines[i][4:], "a")
+            dst_p = _strip_unified_diff_path(lines[i + 1][4:], "b")
+            i += 2
+            if src_p == "/dev/null":
+                if not dst_p or dst_p == "/dev/null":
+                    raise HarnessError(f"Patch line {i}: invalid unified diff target path.")
+                add_lines: list[str] = []
+                while not _is_file_section_boundary(i):
+                    raw_ln = lines[i]
+                    if raw_ln.startswith("@@") or raw_ln == "\\ No newline at end of file":
+                        i += 1
+                        continue
+                    if raw_ln.startswith("+"):
+                        add_lines.append(raw_ln[1:])
+                    elif raw_ln == "":
+                        add_lines.append("")
+                    else:
+                        raise HarnessError(
+                            f"Patch line {i + 1} (new file '{dst_p}'): expected '+' prefix, got {raw_ln[:40]!r}."
+                        )
+                    i += 1
+                content = "\n".join(add_lines) + ("\n" if add_lines else "")
+                ops.append(PatchOperation(op="create", path=dst_p, content=content, overwrite=False))
+                continue
+
+            if dst_p == "/dev/null":
+                while not _is_file_section_boundary(i):
+                    i += 1
+                ops.append(PatchOperation(op="delete", path=src_p))
+                continue
+
+            u_hunks: list[V4AHunk] = []
+            u_anchor: str | None = None
+            u_old: list[str] = []
+            u_new: list[str] = []
+            u_changed = False
+
+            def _flush_unified_hunk() -> None:
+                nonlocal u_old, u_new, u_changed
+                if u_old or u_new:
+                    if not u_changed:
+                        raise HarnessError(
+                            f"Unified diff for '{src_p}' contains a context-only hunk with no '-' or '+' lines."
+                        )
+                    u_hunks.append(V4AHunk(old_text="\n".join(u_old), new_text="\n".join(u_new), anchor=u_anchor))
+                u_old, u_new, u_changed = [], [], False
+
+            while not _is_file_section_boundary(i):
+                raw_ln = lines[i]
+                if raw_ln.startswith("@@"):
+                    _flush_unified_hunk()
+                    u_anchor = _clean_hunk_anchor(raw_ln[2:])
+                elif raw_ln == "\\ No newline at end of file":
+                    pass
+                elif raw_ln == "":
+                    u_old.append("")
+                    u_new.append("")
+                elif raw_ln.startswith(" "):
+                    u_old.append(raw_ln[1:])
+                    u_new.append(raw_ln[1:])
+                elif raw_ln.startswith("-"):
+                    u_old.append(raw_ln[1:])
+                    u_changed = True
+                elif raw_ln.startswith("+"):
+                    u_new.append(raw_ln[1:])
+                    u_changed = True
+                else:
+                    raise HarnessError(
+                        f"Patch line {i + 1} (unified diff '{src_p}'): expected ' ', '+', '-', or '@@', got {raw_ln[:40]!r}."
+                    )
+                i += 1
+
+            _flush_unified_hunk()
+            move_dst = dst_p if dst_p != src_p else None
+            if u_hunks:
+                ops.append(PatchOperation(op="edit", path=src_p, dst=move_dst, hunks=u_hunks))
+            elif move_dst:
+                ops.append(PatchOperation(op="move", path=src_p, dst=move_dst))
+            else:
+                raise HarnessError(f"Unified diff for '{src_p}' specified no hunks.")
+            continue
 
         if stripped.startswith("*** Add File:"):
             path = stripped[len("*** Add File:") :].strip()
@@ -363,10 +530,7 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
                 raw_ln = lines[i]
                 if raw_ln.startswith("@@"):
                     _flush_hunk()
-                    hdr = raw_ln[2:].strip()
-                    if hdr.endswith("@@"):
-                        hdr = hdr[:-2].strip()
-                    cur_anchor = hdr or None
+                    cur_anchor = _clean_hunk_anchor(raw_ln[2:])
                     i += 1
                     continue
                 if raw_ln == "\\ No newline at end of file":

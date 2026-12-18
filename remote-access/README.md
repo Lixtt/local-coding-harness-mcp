@@ -57,7 +57,7 @@ VPS Caddy (TLS 自动续期 + flush_interval -1 流式反代)
 SSH 反向隧道 (本机主动连出 ssh -N -T -R 127.0.0.1:18765:127.0.0.1:8765)
    │  Local Loopback 127.0.0.1:<HARNESS_PORT> (默认 8765)
    ▼
-Local Coding Harness MCP Server (v0.4.0)
+Local Coding Harness MCP Server
 ```
 
 ### A1. VPS 端配置 Caddy

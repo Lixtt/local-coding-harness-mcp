@@ -5,24 +5,23 @@
 # ==============================================================================
 services:
   coding-harness-mcp:
-    image: python:3.12-slim
-    working_dir: /app
+    build: .
     command: >
-      sh -c "apt-get update && apt-get install -y --no-install-recommends git ripgrep bash &&
-             pip install --no-cache-dir 'fastmcp>=2.6.0,<5.0.0' 'uvicorn>=0.30.0' &&
-             python3 /app/src/harness_server.py
-             --workspace /workspace
-             --mode ${HARNESS_MODE:-code_writer}
-             --transport http
-             --host 0.0.0.0
-             --port 8765"
+      --workspace /workspace
+      --mode ${HARNESS_MODE:-code_writer}
+      --output-format ${HARNESS_OUTPUT_FORMAT:-compact}
+      --annotation-profile ${HARNESS_ANNOTATION_PROFILE:-standard}
+      --transport http
+      --host 0.0.0.0
+      --port 8765
     environment:
       HARNESS_NODE_NAME: "${HARNESS_NODE_NAME:-docker-sandbox}"
+      HARNESS_OUTPUT_FORMAT: "${HARNESS_OUTPUT_FORMAT:-compact}"
+      HARNESS_ANNOTATION_PROFILE: "${HARNESS_ANNOTATION_PROFILE:-standard}"
       HARNESS_AUTH_TOKEN: "${HARNESS_AUTH_TOKEN:-}"
       HARNESS_URL_SECRET: "${HARNESS_URL_SECRET:-}"
     ports:
       - "127.0.0.1:${HARNESS_PORT:-8765}:8765"
     volumes:
-      - ./src:/app/src:ro
       - ${HARNESS_WORKSPACE:-.}:/workspace
     restart: unless-stopped

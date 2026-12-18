@@ -1,9 +1,9 @@
-# AGENTS.md — Local Coding Harness MCP (v0.5.1)
+# AGENTS.md — Local Coding Harness MCP (v0.5.2)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package:
   - `engine.py`, `engine_files.py`, `engine_search_git.py`, `engine_terminal.py`: Multi-session `CodingHarnessEngine` mixins.
-  - `patcher.py`: 3-tier adaptive hunk matcher (`exact` -> `rstrip` -> `indent_shift`) & Codex V4A `*** Begin Patch` parser.
+  - `patcher.py`: 4-tier adaptive hunk matcher (`exact` -> `rstrip` -> `indent_shift` -> `line_num_stripped`) & dual-grammar (`*** Begin Patch` V4A + standard Unified Git Diff) parser.
   - `outline.py`: Python `ast` + multi-language structural symbol extractor (`code_outline` & directory RepoMap).
   - `session.py`: `WorkspaceSession` isolation (`session_id`) & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` project context discovery.
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).

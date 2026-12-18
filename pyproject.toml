@@ -4,19 +4,51 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.5.1"
+version = "0.5.2"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
+keywords = ["mcp", "coding-agent", "harness", "fastmcp", "wsl2", "pty", "codex", "claude-code"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+]
 dependencies = [
   "fastmcp>=2.6.0,<5.0.0",
   "uvicorn>=0.30.0",
   "pywinpty>=2.0.13; sys_platform == 'win32'",
 ]
 
+[project.urls]
+Homepage = "https://github.com/Lixtt/local-coding-harness-mcp"
+Repository = "https://github.com/Lixtt/local-coding-harness-mcp.git"
+Issues = "https://github.com/Lixtt/local-coding-harness-mcp/issues"
+
 [project.scripts]
 local-harness-mcp = "harness_server:main"
+
+[tool.hatch.build]
+exclude = [
+  ".env",
+  ".env.*",
+  ".harness",
+  "logs",
+  "tools",
+  "gemini-access",
+  "remote-access/relay.json",
+  "remote-access/ngrok.yml",
+  "remote-access/current-url.txt",
+  "remote-access/keys",
+  "remote-access/logs",
+  "remote-access/*.pid",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/local_harness"]

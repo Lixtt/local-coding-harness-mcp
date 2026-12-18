@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive test suite for v0.5.1 Antigravity / Codex / Claude-Code architecture & toolset."""
+"""Comprehensive test suite for v0.5.2 Antigravity / Codex / Claude-Code architecture & toolset."""
 
 from __future__ import annotations
 
@@ -91,9 +91,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.5.1")
+        self.assertEqual(HARNESS_VERSION, "0.5.2")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.5.1")
+        self.assertEqual(info_a["version"], "0.5.2")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -482,6 +482,94 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         argv = runner_mod.build_server_args(Path(sys.executable), REPO_ROOT / "src/harness_server.py", parsed_env)
         self.assertIn("--annotation-profile", argv)
         self.assertEqual(argv[argv.index("--annotation-profile") + 1], "trusted")
+
+    def test_09_v052_ergonomics_inline_slices_fuzzy_hints_unified_diff_globs_and_formatting(self) -> None:
+        # 1. `read_files` per-file inline line-range slicing (`path:start-end` & `path#Lstart-Lend`) + edit lock
+        batch = self.engine.read_files(["src/service.py:3-7", "src/client.ts#L1-L3"])
+        self.assertEqual(batch["succeeded"], 2)
+        s_first, s_second = batch["files"]
+        self.assertEqual((s_first["shown_start_line"], s_first["shown_end_line"]), (3, 7))
+        self.assertEqual((s_second["shown_start_line"], s_second["shown_end_line"]), (1, 3))
+        # Full-file read lock must still be registered even when only a slice was viewed!
+        r_gutter = self.engine.edit_file(
+            "src/service.py",
+            old_text=" 11 |     def _private_helper(self) -> int:\n 12 |         return self.size * 2",
+            new_text=" 11 |     def _private_helper(self) -> int:\n 12 |         return self.size * 3",
+        )
+        self.assertEqual(r_gutter["match_strategies"], ["line_num_stripped"])
+        self.assertIn("self.size * 3", (self.ws_a / "src" / "service.py").read_text(encoding="utf-8"))
+
+        # 2. Fuzzy "Did you mean?" path hints when intermediate directory is omitted or filename has a typo
+        with self.assertRaises(HarnessError) as ctx_miss:
+            self.engine.view_file("service.py")
+        self.assertIn("Did you mean: src/service.py?", str(ctx_miss.exception))
+
+        with self.assertRaises(HarnessError) as ctx_typo:
+            self.engine.code_outline("src/servce.py")
+        self.assertIn("src/service.py", str(ctx_typo.exception))
+
+        # 3. 5-line numbered context snippet embedded directly in hunk-mismatch error
+        with self.assertRaises(HarnessError) as ctx_hunk:
+            self.engine.edit_file(
+                "src/service.py",
+                old_text="    def _private_helper(self) -> int:\n        return self.size * 999",
+                new_text="    def _private_helper(self) -> int:\n        return 0",
+            )
+        self.assertIn("15 |     def _private_helper", str(ctx_hunk.exception))
+        self.assertIn("16 |         return self.size * 3", str(ctx_hunk.exception))
+
+        # 4. Standard Unified Git Diff (`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`) in `apply_patch`
+        unified_patch = """\
+diff --git a/src/new_helper.py b/src/new_helper.py
+new file mode 100644
+--- /dev/null
++++ b/src/new_helper.py
+@@ -0,0 +1,2 @@
++HELPER_READY = True
++YAML_SEP = "---"
+diff --git a/src/service.py b/src/service.py
+--- a/src/service.py
++++ b/src/service.py
+@@ -10,3 +10,3 @@ class WorkerPool:
+     def _private_helper(self) -> int:
+-        return self.size * 3
++        return self.size * 4
+"""
+        u_res = self.engine.apply_patch(patch_text=unified_patch)
+        self.assertEqual(u_res["created"], ["src/new_helper.py"])
+        self.assertEqual(u_res["edited"], ["src/service.py"])
+        self.assertIn("self.size * 4", (self.ws_a / "src" / "service.py").read_text(encoding="utf-8"))
+
+        # 5. Recursive `**/` (including 0-subdir matches!) & `{py,ts}` brace globs in `find_files`
+        (self.ws_a / "root_script.py").write_text("ROOT = 1\n", encoding="utf-8")
+        (self.ws_a / "src" / "nested").mkdir()
+        (self.ws_a / "src" / "nested" / "deep.py").write_text("DEEP = 1\n", encoding="utf-8")
+
+        all_py = self.engine.find_files(pattern="**/*.py")["files"]
+        self.assertIn("root_script.py", all_py)
+        self.assertIn("src/service.py", all_py)
+        self.assertIn("src/nested/deep.py", all_py)
+
+        src_py_ts = self.engine.find_files(pattern="src/**/*.{py,ts}")["files"]
+        self.assertIn("src/service.py", src_py_ts)
+        self.assertIn("src/client.ts", src_py_ts)
+        self.assertIn("src/nested/deep.py", src_py_ts)
+        self.assertNotIn("root_script.py", src_py_ts)
+
+        # 6. `git_inspect('diff')` untracked reminder & `git_inspect('show', 'HEAD:src/service.py')` blob inspect
+        g_diff = self.engine.git_inspect("diff")
+        self.assertIn("Untracked files not shown in diff", g_diff["output"])
+        self.assertIn("src/new_helper.py", g_diff["output"])
+
+        g_blob = self.engine.git_inspect("show", target="HEAD:src/service.py")
+        self.assertEqual(g_blob["exit_code"], 0)
+        self.assertIn("class WorkerPool:", g_blob["output"])
+
+        # 7. `fs_manage` & `manage_task` compact formatters
+        st_fmt = format_tool_result("fs_manage", self.engine.fs_manage("stat", "src/service.py"), "compact")
+        self.assertTrue(st_fmt.startswith("[FS STAT: src/service.py | kind=file"))
+        tl_fmt = format_tool_result("manage_task", self.engine.manage_task("list"), "compact")
+        self.assertTrue(tl_fmt.startswith("[TASKS:"))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import os
+import re
 import shutil
 import stat
 from datetime import datetime, timezone
@@ -15,6 +16,29 @@ from .exceptions import IS_WINDOWS, HarnessError
 from .outline import EXT_LANGUAGE_MAP, extract_file_outline
 from .patcher import PatchOperation, apply_adaptive_hunk, parse_structured_operations, parse_v4a_patch
 from .platform_utils import is_path_within
+
+_INLINE_SLICE_SPEC_RE = re.compile(
+    r"^(.+?)(?::(\d+)(?:-(\d+))?|#L?(\d+)(?:-L?(\d+))?)$"
+)
+
+
+def _split_inline_line_slice(raw_spec: str) -> tuple[str, int | None, int | None]:
+    """
+    Parse optional inline line-range suffix (`path:10-50`, `path:10`, or `path#L10-L50`).
+    Returns `(base_path, start_line, end_line)`.
+    """
+    m = _INLINE_SLICE_SPEC_RE.match(raw_spec.strip())
+    if not m:
+        return raw_spec, None, None
+    base_path = m.group(1).strip()
+    # Guard Windows drive letter (`C:`)
+    if len(base_path) == 1 and base_path.isalpha() and raw_spec.lstrip()[1:2] == ":":
+        return raw_spec, None, None
+    s_str = m.group(2) or m.group(4)
+    e_str = m.group(3) or m.group(5)
+    s_val = int(s_str) if s_str else None
+    e_val = int(e_str) if e_str else None
+    return base_path, s_val, e_val
 
 
 class FileOperationsMixin:
@@ -29,10 +53,19 @@ class FileOperationsMixin:
         max_lines: int = 400,
         session_id: str = "default",
     ) -> dict[str, Any]:
+        inline_base, inline_s, inline_e = _split_inline_line_slice(path)
         target = self.resolve_path(path, for_write=False, session_id=session_id)
+        if not target.exists() and inline_s is not None:
+            cand = self.resolve_path(inline_base, for_write=False, session_id=session_id)
+            if cand.exists():
+                target = cand
+                if start_line is None:
+                    start_line = inline_s
+                if end_line is None and inline_e is not None:
+                    end_line = inline_e
         rel = self._rel(target, session_id=session_id)
         if not target.exists():
-            raise HarnessError(f"File not found: {rel}")
+            raise HarnessError(self._format_not_found_error("File not found", rel, session_id=session_id))
         if target.is_dir():
             entries = sorted(
                 f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir()
@@ -121,11 +154,24 @@ class FileOperationsMixin:
                 failed += 1
                 results.append({"path": str(raw_p), "ok": False, "error": "Empty path."})
                 continue
-            target = self.resolve_path(raw_p, for_write=False, session_id=session_id)
+            raw_str = str(raw_p).strip()
+            inline_base, inline_s, inline_e = _split_inline_line_slice(raw_str)
+            per_start: int | None = None
+            per_end: int | None = None
+            target = self.resolve_path(raw_str, for_write=False, session_id=session_id)
+            if not target.exists() and inline_s is not None:
+                cand = self.resolve_path(inline_base, for_write=False, session_id=session_id)
+                if cand.exists():
+                    target = cand
+                    per_start = max(1, inline_s)
+                    per_end = max(per_start, inline_e) if inline_e is not None else None
+                else:
+                    target = cand
             rel = self._rel(target, session_id=session_id)
             if not target.exists():
                 failed += 1
-                results.append({"path": rel, "ok": False, "error": f"File not found: {rel}"})
+                err_msg = self._format_not_found_error("File not found", rel, session_id=session_id)
+                results.append({"path": rel, "ok": False, "error": err_msg})
                 continue
             if target.is_dir():
                 entries = sorted(
@@ -171,8 +217,12 @@ class FileOperationsMixin:
                 numbered = ""
                 s, e = 0, 0
             else:
-                s = min(s_base, total_lines)
-                e = min(total_lines, s + cap_lines - 1)
+                eff_start = per_start if per_start is not None else s_base
+                s = min(eff_start, total_lines)
+                if per_end is not None:
+                    e = min(total_lines, max(s, per_end), s + 799)
+                else:
+                    e = min(total_lines, s + cap_lines - 1)
                 width = len(str(max(e, 1)))
                 selected = all_lines[s - 1 : e]
                 numbered = "\n".join(
@@ -220,7 +270,7 @@ class FileOperationsMixin:
         target = self.resolve_path(path, for_write=False, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
         if not target.exists():
-            raise HarnessError(f"Path not found: {rel}")
+            raise HarnessError(self._format_not_found_error("Path not found", rel, session_id=session_id))
 
         max_depth = max(1, min(int(max_depth), 5))
         max_files = max(1, min(int(max_files), 120))
@@ -589,7 +639,13 @@ class FileOperationsMixin:
                 src_k = self._path_key(src_target, sess)
                 cur_raw = _load_vfs(src_target)
                 if cur_raw is None:
-                    raise HarnessError(f"Patch op #{op_idx} (edit '{rel_src}'): file does not exist.")
+                    raise HarnessError(
+                        self._format_not_found_error(
+                            f"Patch op #{op_idx} (edit '{rel_src}'): file does not exist",
+                            rel_src,
+                            session_id=sess.session_id,
+                        )
+                    )
                 _check_read_lock_once(src_target, cur_raw)
                 dec = decode_text_bytes(cur_raw)
                 if dec is None:

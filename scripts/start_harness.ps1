@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Native Windows PowerShell Foreground Launcher for Local Coding Harness MCP (v0.4.0)
+  Native Windows PowerShell Foreground Launcher for Local Coding Harness MCP
   Reuses persistent `.env` (bootstrapping once via `remote-access\bootstrap.py` if missing).
 .EXAMPLE
   .\scripts\start_harness.ps1 -Workspace "D:\Projects\my-repo" -Mode code_writer -Port 8765

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Install or Remove macOS LaunchAgents (`launchd`) for Local Coding Harness MCP (v0.4.0)
+# Install or Remove macOS LaunchAgents (`launchd`) for Local Coding Harness MCP
 # - Compatible with macOS Bash 3.2+ on Apple Silicon (/opt/homebrew) and Intel (/usr/local)
 # - Reuses existing `.env` (calls `remote-access/bootstrap.py` once if absent; never rotates secrets)
 # - Automatically installs `com.local.harness-relay` alongside `com.local.coding-harness-mcp`

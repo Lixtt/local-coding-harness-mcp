@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Install or Remove Per-User systemd Services on Linux or WSL2 (v0.4.0)
+# Install or Remove Per-User systemd Services on Linux or WSL2
 # - Reuses existing `.env` (calls `remote-access/bootstrap.py` once if absent; never rotates secrets)
 # - Automatically installs `local-harness-relay.service` alongside `local-harness-mcp.service`
 #   whenever `remote-access/relay.json` exists or `--with-relay` is passed.
@@ -98,7 +98,7 @@ mkdir -p "${SERVICE_DIR}"
 
 cat > "${MCP_UNIT}" <<EOF
 [Unit]
-Description=Local Coding Harness MCP Server (v0.4.0)
+Description=Local Coding Harness MCP Server
 After=network.target
 
 [Service]
@@ -121,7 +121,7 @@ fi
 if [[ "${INSTALL_RELAY}" -eq 1 ]]; then
   cat > "${RELAY_UNIT}" <<EOF
 [Unit]
-Description=Local Coding Harness Reverse SSH Relay Supervisor (v0.4.0)
+Description=Local Coding Harness Reverse SSH Relay Supervisor
 After=network-online.target ${MCP_SERVICE}
 Wants=network-online.target
 

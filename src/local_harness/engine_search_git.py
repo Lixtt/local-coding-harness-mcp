@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
@@ -15,6 +14,79 @@ from typing import Any, Literal
 from .encoding import decode_text_bytes
 from .exceptions import IGNORED_METADATA_FILES, HarnessError, is_ignored_dir_name
 from .platform_utils import format_posix_relpath, parse_windows_wsl_unc_path, strip_windows_unc_prefix
+
+
+def _compile_smart_glob(pat: str, *, case_insensitive: bool = False) -> tuple[re.Pattern[str], bool]:
+    """
+    Compile a VS Code / gitignore-style glob supporting `**/`, `/**/`, `/**`, `{a,b}`, `*`, `?`, `[abc]`
+    into `(compiled_regex, match_full_relpath)`.
+    """
+    norm = pat.strip().replace("\\", "/")
+    if norm.startswith("./"):
+        norm = norm[2:]
+    has_slash = "/" in norm
+
+    out: list[str] = ["^"]
+    i = 0
+    n = len(norm)
+    in_braces = 0
+    while i < n:
+        if norm.startswith("**/", i) and (i == 0 or norm[i - 1] == "/"):
+            out.append("(?:.+/)?")
+            i += 3
+            continue
+        if norm.startswith("/**", i) and i + 3 == n:
+            out.append("(?:/.*)?")
+            i += 3
+            continue
+        if norm.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        ch = norm[i]
+        if ch == "*":
+            out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        elif ch == "[":
+            j = i + 1
+            if j < n and norm[j] in ("!", "^"):
+                j += 1
+            if j < n and norm[j] == "]":
+                j += 1
+            while j < n and norm[j] != "]":
+                j += 1
+            if j < n:
+                inner = norm[i + 1 : j]
+                if inner.startswith("!"):
+                    inner = "^" + inner[1:]
+                inner = inner.replace("\\", "\\\\")
+                out.append(f"[{inner}]")
+                i = j + 1
+                continue
+            out.append(r"\[")
+        elif ch == "{":
+            close = norm.find("}", i + 1)
+            if close != -1 and "," in norm[i + 1 : close]:
+                out.append("(?:")
+                in_braces += 1
+            else:
+                out.append(r"\{")
+        elif ch == "}" and in_braces > 0:
+            out.append(")")
+            in_braces -= 1
+        elif ch == "," and in_braces > 0:
+            out.append("|")
+        else:
+            out.append(re.escape(ch))
+        i += 1
+
+    while in_braces > 0:
+        out.append(")")
+        in_braces -= 1
+    out.append("$")
+    flags = re.IGNORECASE if case_insensitive else 0
+    return re.compile("".join(out), flags), has_slash
 
 
 class SearchAndGitMixin:
@@ -140,7 +212,9 @@ class SearchAndGitMixin:
             try:
                 pattern = re.compile(query if is_regex else re.escape(query), flags)
             except re.error as exc:
-                raise HarnessError(f"Invalid regular expression {query!r}: {exc}") from exc
+                raise HarnessError(
+                    f"Invalid regular expression {query!r}: {exc} (Tip: set is_regex=False for literal search)."
+                ) from exc
             files_to_scan = (
                 [search_root]
                 if search_root.is_file()
@@ -305,24 +379,34 @@ class SearchAndGitMixin:
     ) -> list[Path]:
         sess = self._get_session(session_id)
         results: list[Path] = []
-        norm_glob = glob_pattern.replace("\\", "/") if glob_pattern else None
-        norm_excl = exclude_pattern.replace("\\", "/").lstrip("!") if exclude_pattern else None
+        norm_glob = glob_pattern.strip().replace("\\", "/") if glob_pattern else None
+        norm_excl = exclude_pattern.strip().replace("\\", "/").lstrip("!") if exclude_pattern else None
         ci = self.is_windows or sess.case_insensitive_fs
 
-        def _matches(fname: str, rel_str: str, pat: str) -> bool:
-            if ci:
-                return fnmatch.fnmatch(fname.lower(), pat.lower()) or fnmatch.fnmatch(
-                    rel_str.lower(), pat.lower()
-                )
-            return fnmatch.fnmatch(fname, pat) or fnmatch.fnmatch(rel_str, pat)
+        inc_compiled = (
+            _compile_smart_glob(norm_glob, case_insensitive=ci)
+            if (norm_glob and norm_glob != "*")
+            else None
+        )
+        exc_compiled = (
+            _compile_smart_glob(norm_excl, case_insensitive=ci)
+            if norm_excl
+            else None
+        )
+
+        def _matches_compiled(fname: str, rel_str: str, compiled: tuple[re.Pattern[str], bool]) -> bool:
+            rx, match_rel = compiled
+            if match_rel:
+                return bool(rx.match(rel_str))
+            return bool(rx.match(fname) or rx.match(rel_str))
 
         def _accept_file(full: Path, fname: str) -> bool:
             if fname in IGNORED_METADATA_FILES:
                 return False
             rel_str = self._rel(full, session_id=session_id)
-            if norm_glob and norm_glob != "*" and not _matches(fname, rel_str, norm_glob):
+            if inc_compiled is not None and not _matches_compiled(fname, rel_str, inc_compiled):
                 return False
-            if norm_excl and _matches(fname, rel_str, norm_excl):
+            if exc_compiled is not None and _matches_compiled(fname, rel_str, exc_compiled):
                 return False
             return True
 
@@ -446,7 +530,10 @@ class SearchAndGitMixin:
             ref = target or "HEAD"
             if ref.startswith("-"):
                 raise HarnessError("Invalid git ref.")
-            git_args.extend(["show", "--stat", ref])
+            if ":" in ref:
+                git_args.extend(["show", ref])
+            else:
+                git_args.extend(["show", "--stat", "--patch", ref])
         elif subcommand == "branches":
             git_args.extend(["branch", "-vv", "--all"])
         elif subcommand == "stash":
@@ -456,7 +543,10 @@ class SearchAndGitMixin:
                 raise HarnessError("Provide `target` file path when subcommand='blame'.")
             resolved = self.resolve_path(target, for_write=False, session_id=session_id)
             if not resolved.is_file():
-                raise HarnessError(f"Blame target is not an existing file: {self._rel(resolved, session_id=session_id)}")
+                rel_miss = self._rel(resolved, session_id=session_id)
+                raise HarnessError(
+                    self._format_not_found_error("Blame target is not an existing file", rel_miss, session_id=session_id)
+                )
             s_ln = max(1, int(start_line or 1))
             e_ln = max(s_ln, int(end_line or (s_ln + 199)))
             rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
@@ -490,6 +580,25 @@ class SearchAndGitMixin:
             timeout=12,
         )
         lines = (proc.stdout or proc.stderr).splitlines()
+        if subcommand == "diff" and not target and proc.returncode == 0 and not use_wsl_git:
+            try:
+                untracked_proc = subprocess.run(
+                    ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
+                    cwd=run_dir,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=4,
+                )
+                if untracked_proc.returncode == 0:
+                    untracked = [u.strip() for u in untracked_proc.stdout.splitlines() if u.strip()]
+                    if untracked:
+                        preview_u = ", ".join(untracked[:12])
+                        more_u = f" (+{len(untracked) - 12} more)" if len(untracked) > 12 else ""
+                        lines.append(f"[Untracked files not shown in diff ({len(untracked)}): {preview_u}{more_u}]")
+            except Exception:
+                pass
         max_lines = max(20, min(int(max_lines), 1000))
         truncated = len(lines) > max_lines
         return {

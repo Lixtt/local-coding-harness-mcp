@@ -1,15 +1,17 @@
-# Local Coding Harness MCP (v0.5.1)
+# Local Coding Harness MCP (v0.5.2)
 
-跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区隔离、AST/多语言符号大纲（RepoMap）、三级自适应智能编辑、Codex V4A 多文件原子补丁事务、带上下文代码检索、只读深度 Git 审查与尾优先日志溢写 PTY 终端。
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code**: per-session workspace isolation (`session_id`), AST/multi-language `code_outline` RepoMaps, 4-tier adaptive `edit_file`, atomic multi-file `apply_patch` (accepting both Codex V4A `*** Begin Patch` and standard Unified Git Diffs), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, tail-priority PTY terminals (`ConPTY` / `POSIX PTY`), optional zero-popup `HARNESS_ANNOTATION_PROFILE=trusted`, and a stdlib-only `remote-access/` reverse-SSH + Caddy HTTPS relay suite with 5-step `doctor` diagnostics. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
 
-## v0.5.1 核心架构与特性
+跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区隔离、AST/多语言符号大纲（RepoMap）、四级自适应智能编辑、双语法多文件原子补丁事务、带上下文代码检索、只读深度 Git 审查与尾优先日志溢写 PTY 终端。
+
+## v0.5.2 核心架构与特性
 
 - **模块化微内核 + 多会话并发隔离（`session_id`）**：核心代码重构为高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；引入 `WorkspaceSession` 会话表，多聊天窗口同时挂载同一节点操作不同项目时，各自独立维护 `workspace_root`、`current_cwd`、`mode`、写白名单与已读文件安全锁，绝不互相踩踏。
 - **项目上下文自动感知（Claude Code / Codex 风格）**：`harness_init` 自动探测并预览工作区内的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.harness/instructions.md` 以及构建栈标记（`pyproject.toml`、`uv.lock`、`package.json`、`Cargo.toml`、`go.mod` 等），第一轮即完成项目规范对齐。
-- **AST 符号大纲（`code_outline`）与上下文检索**：单文件或整目录提取 Python `ast` 及 TS/JS/Go/Rust/C++/Java/PowerShell/Shell/Markdown 的类、方法、函数签名与精确起止行号（RepoMap），配合 `grep_search(context_lines=2)`、`files_only=True` 与 `find_files(sort_by="mtime")`，节省 70%+ 大文件阅读 Token 与远程隧道往返次数。
-- **三级自适应匹配编辑（`edit_file`）与多文件原子事务（`apply_patch`）**：
-  - `edit_file` 顺序执行 `exact`（精确匹配）→ `rstrip`（行尾空白容错）→ `indent_shift`（唯一命中时自动按目标缩进层级平移对齐），彻底消除模型缩进偏差导致的编辑失败重试；
-  - `apply_patch` 原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** Add/Update/Delete File:` / `*** Move to:` ... `*** End Patch`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
+- **AST 符号大纲（`code_outline`）、分文件切片批量读取与模糊路径纠错**：单文件或整目录提取 Python `ast` 及 TS/JS/Go/Rust/C++/Java/PowerShell/Shell/Markdown 符号大纲与行号；`read_files` 支持 `["src/a.py:40-120", "src/b.py#L1-L50"]` 单次跨文件精准切片并登记安全锁；文件未命中时自动给出 `Did you mean: ...?` 模糊路径提示；`find_files` 原生支持递归 `**/` 与 `{py,ts}` 花括号通配符。
+- **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
+  - `edit_file` 顺序执行 `exact`（精确）→ `rstrip`（行尾空白容错）→ `indent_shift`（缩进自动对齐）→ `line_num_stripped`（自动剥离误复制的 `12 | ` 行号前缀），未命中时直接附带最相近处 5 行带行号代码窗口，免额外 `view_file` 重试；
+  - `apply_patch` 同时原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** End Patch`）、**标准 Git Unified Diff**（`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
 - **正交精简 14 工具集 + 免转义紧凑输出 + 旧工具透明兼容**：收敛冗余工具并内置 MCP `instructions` 操作手册；默认 `compact` 输出模式消除 JSON 双重引号/换行转义（省 ~30% Token，可通过 `HARNESS_OUTPUT_FORMAT=json` 切换）；同时通过 FastMCP 中间件透明兼容未刷新会话对旧版 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` 的调用。
 - **客户端免弹窗授权档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：针对 Gemini Web 等暂未提供“信任此 MCP 服务免确认”开关的客户端，支持通过 `harness_ctl.py configure --annotation-profile trusted` 开启个人开发机免弹窗全自动模式（类似 Codex `--full-auto`），而服务端内核仍严格执行 `architect`/`code_writer` 权限沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 与目录大纲默认自动遵守 `.gitignore` 并过滤 `logs/`、`*.egg-info`、`*.pid` 等运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
@@ -24,7 +26,7 @@
 
 **安全实践建议**：
 
-1. 仓库保持 Private；`.env`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt`、私钥与日志均已被 `.gitignore` 排除，切勿强制提交。
+1. **严禁提交或向他人发送本机凭据**：`.env`、`remote-access/relay.json`、`remote-access/ngrok.yml`、`remote-access/current-url.txt`、私钥与日志均已被 `.gitignore` 与打包配置排除；每位使用者应在各自机器上运行 `bootstrap.py` 生成独立密钥（详见 [`SECURITY.md`](SECURITY.md)）。
 2. 公网中继 VPS 建议创建**无 `sudo`、无敏感数据、仅作端口转发**的专用低权限账号；若需强隔离，请在独立低权限系统用户、虚拟机或容器中运行本服务。
 3. 本机端口（默认 `8765`）与 VPS 中继端口（默认 `18765`、`18766`...）必须始终绑定 `127.0.0.1` 回环地址，绝不对公网直接开放。
 4. 怀疑连接地址泄露时，立即运行 `python3 remote-access/bootstrap.py --force ...` 轮换 `HARNESS_URL_SECRET` 并重启服务。
@@ -217,7 +219,7 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.5.1 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（三级匹配与 V4A 补丁）、`outline.py`（AST 符号图）、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | v0.5.2 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（四级匹配与 V4A/Unified 双语法补丁）、`outline.py`（AST 符号图）、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（保持全部守护脚本与外部导入路径零破坏兼容） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持 `--node-name` 与多机 `--remote-port`） |
 | `remote-access/harness_ctl.py` | 跨平台运维与五步健康体检 CLI（`status` / `show-url` / `configure` / `doctor`） |

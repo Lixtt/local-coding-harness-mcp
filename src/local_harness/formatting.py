@@ -43,6 +43,8 @@ def format_tool_result(
             f"[WRITE OK: {res.get('path')} | {res.get('bytes_written')} bytes | "
             f"{res.get('total_lines')} lines | {res.get('line_ending')} | sha256:{res.get('sha256')}]"
         )
+    if tool_name == "fs_manage":
+        return _fmt_fs_manage(res)
     if tool_name == "execute_bash":
         return _fmt_execute_bash(res)
     if tool_name == "manage_task":
@@ -295,4 +297,63 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
         if new_out:
             return f"{hdr}\n{new_out}"
         return f"{hdr}\n{rec_out}" if rec_out else hdr
+    if "tasks" in res and isinstance(res["tasks"], list):
+        tasks = res["tasks"]
+        if not tasks:
+            return "[TASKS: 0 active or retained]"
+        rows = [f"[TASKS: {len(tasks)} total]"]
+        for t in tasks:
+            rows.append(
+                f"  - {t.get('task_id')} | {t.get('status')} (pid={t.get('pid')}, exit={t.get('exit_code')}, "
+                f"shell={t.get('shell')}) | {str(t.get('command', ''))[:80]}"
+            )
+        return "\n".join(rows)
+    if "pruned_count" in res:
+        return (
+            f"[TASKS PRUNED: {res.get('pruned_count')} removed | "
+            f"remaining={res.get('remaining_tasks', 0)}]"
+        )
+    if res.get("killed") or "exit_code" in res and "task_id" in res and "sent_bytes" not in res:
+        return f"[TASK KILLED: {res.get('task_id')} | exit_code={res.get('exit_code')}]"
+    if "sent_bytes" in res:
+        out = res.get("output") or ""
+        hdr = (
+            f"[TASK INPUT SENT: {res.get('task_id')} | {res.get('sent_bytes')} bytes | "
+            f"status={res.get('status')}]"
+        )
+        return f"{hdr}\n{out}" if out else hdr
+    return json.dumps(res, ensure_ascii=False)
+
+
+def _fmt_fs_manage(res: dict[str, Any]) -> str:
+    act = res.get("action", "")
+    if act == "stat":
+        p = res.get("path", "")
+        if not res.get("exists"):
+            return f"[FS STAT: {p} | exists=false]"
+        kind = res.get("kind", "unknown")
+        parts = [f"[FS STAT: {p}", f"kind={kind}"]
+        if "size_bytes" in res:
+            parts.append(f"{res['size_bytes']}B")
+        if "total_lines" in res:
+            parts.append(f"{res['total_lines']} lines")
+        if "encoding" in res:
+            parts.append(f"{res['encoding']} {res.get('line_ending', '')}".strip())
+        if "entry_count" in res:
+            parts.append(f"{res['entry_count']} entries")
+        if "symlink_target" in res:
+            parts.append(f"target={res['symlink_target']}")
+        parts.append(f"mode={res.get('mode_octal')} | mtime={res.get('mtime_iso')}]")
+        return " | ".join(parts)
+    if act == "mkdir":
+        state = "already_existed" if res.get("already_existed") else "created"
+        return f"[FS MKDIR: {res.get('path')} | {state}]"
+    if act == "copy":
+        ov = " (overwritten)" if res.get("overwritten") else ""
+        return f"[FS COPY: {res.get('src')} -> {res.get('dst')} | kind={res.get('kind')}{ov}]"
+    if act == "move":
+        ov = " (overwritten)" if res.get("overwritten") else ""
+        return f"[FS MOVE: {res.get('src')} -> {res.get('dst')}{ov}]"
+    if act == "delete":
+        return f"[FS DELETE: {res.get('path')} | kind={res.get('kind')} | recursive={str(res.get('recursive', False)).lower()}]"
     return json.dumps(res, ensure_ascii=False)

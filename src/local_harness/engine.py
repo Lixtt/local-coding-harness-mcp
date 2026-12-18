@@ -1,7 +1,8 @@
-"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.1)."""
+"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.2)."""
 
 from __future__ import annotations
 
+import difflib
 import errno
 import hashlib
 import json
@@ -386,6 +387,58 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             ws_root = sess.workspace_root
         return format_posix_relpath(path, ws_root)
 
+    def _suggest_similar_paths(self, missing_rel: str, session_id: str = "default") -> list[str]:
+        """Return up to 3 fuzzy workspace path suggestions when an agent guesses a slightly wrong path."""
+        cleaned = missing_rel.strip().replace("\\", "/").strip("/")
+        if not cleaned or cleaned == ".":
+            return []
+        sess = self._get_session(session_id)
+        try:
+            candidates = self._walk_workspace_files(
+                sess.workspace_root,
+                limit=1500,
+                session_id=sess.session_id,
+            )
+        except Exception:
+            return []
+        if not candidates:
+            return []
+
+        rel_candidates = [self._rel(p, session_id=sess.session_id) for p in candidates]
+        target_base = Path(cleaned).name.lower()
+        target_low = cleaned.lower()
+
+        # 1. Exact suffix or basename match (e.g. `src/mcp_server.py` -> `src/local_harness/mcp_server.py`)
+        suffix_hits = [
+            r for r in rel_candidates if r.lower().endswith("/" + target_low) or Path(r).name.lower() == target_base
+        ]
+        if suffix_hits:
+            suffix_hits.sort(key=lambda r: (0 if r.lower().endswith("/" + target_low) else 1, len(r), r))
+            return suffix_hits[:3]
+
+        # 2. Typo recovery via SequenceMatcher on basenames & relative paths
+        by_base: dict[str, list[str]] = {}
+        for r in rel_candidates:
+            by_base.setdefault(Path(r).name.lower(), []).append(r)
+        close_bases = difflib.get_close_matches(target_base, list(by_base.keys()), n=3, cutoff=0.68)
+        suggestions: list[str] = []
+        for b in close_bases:
+            for path_hit in sorted(by_base[b], key=len):
+                if path_hit not in suggestions:
+                    suggestions.append(path_hit)
+                if len(suggestions) >= 3:
+                    return suggestions
+        if not suggestions:
+            close_rels = difflib.get_close_matches(cleaned, rel_candidates, n=3, cutoff=0.72)
+            suggestions.extend(close_rels[:3])
+        return suggestions[:3]
+
+    def _format_not_found_error(self, prefix: str, rel_path: str, session_id: str = "default") -> str:
+        hints = self._suggest_similar_paths(rel_path, session_id=session_id)
+        if hints:
+            return f"{prefix}: {rel_path}. Did you mean: {', '.join(hints)}?"
+        return f"{prefix}: {rel_path}"
+
     @staticmethod
     def _sha256_bytes(data: bytes) -> str:
         return hashlib.sha256(data).hexdigest()
@@ -442,7 +495,7 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
         sess = self._get_session(session_id)
         rel = self._rel(path, session_id=session_id)
         if not path.exists():
-            raise HarnessError(f"File does not exist: {rel}")
+            raise HarnessError(self._format_not_found_error("File does not exist", rel, session_id=session_id))
         if path.is_dir():
             raise HarnessError(f"Path is a directory, not a file: {rel}")
 
