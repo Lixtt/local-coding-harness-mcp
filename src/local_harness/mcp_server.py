@@ -6,6 +6,7 @@ import argparse
 import inspect
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 from typing import Any, Callable, Literal
@@ -28,7 +29,7 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.7.0) — Local & Remote-SSH IDE Operational Playbook:
+Local Coding Harness MCP (v0.7.1) — Local & Remote-SSH IDE Operational Playbook:
 1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
 2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`; `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx`, renders `.ipynb` cells, and inspects local or remote SSH images multimodally (`ImageContent`).
 3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
@@ -596,14 +597,53 @@ def create_http_asgi_app(
     )
 
 
+_UNSAFE_GUI_DEFAULT_CWDS = {
+    "/",
+    "c:\\windows",
+    "c:\\windows\\system32",
+    "c:/windows",
+    "c:/windows/system32",
+}
+
+
+def resolve_default_workspace(
+    raw_workspace: str | None = None,
+    *,
+    cwd: str | None = None,
+    env_workspace: str | None = None,
+) -> str:
+    r"""
+    Resolve initial workspace path with Desktop GUI / Gemini for macOS Local MCP awareness:
+    - Explicit path or `ssh://...` URI -> returned directly.
+    - `'auto'` -> dynamically follow process `cwd` (e.g. Gemini for macOS Task-mode `Folders` chip),
+      safely falling back to `Path.home()` when a GUI host spawns the server in `/` or `C:\Windows\System32`.
+    - Omitted / empty -> use `HARNESS_WORKSPACE` if set (unless `'auto'`), else apply `'auto'` `cwd` resolution.
+    """
+    cleaned = (raw_workspace or "").strip()
+    is_explicit_auto = cleaned.lower() == "auto"
+    if cleaned and not is_explicit_auto:
+        return cleaned
+
+    if not is_explicit_auto:
+        env_ws = (env_workspace if env_workspace is not None else os.environ.get("HARNESS_WORKSPACE", "")).strip()
+        if env_ws and env_ws.lower() != "auto":
+            return env_ws
+
+    cur_cwd = (cwd if cwd is not None else os.getcwd()).strip()
+    norm_check = cur_cwd.rstrip("/\\").lower() if len(cur_cwd) > 1 else cur_cwd
+    if not cur_cwd or norm_check in _UNSAFE_GUI_DEFAULT_CWDS:
+        return str(Path.home())
+    return cur_cwd
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=f"Local Coding Harness MCP Server v{HARNESS_VERSION} (Windows / WSL2 / Linux / macOS)"
     )
     parser.add_argument(
         "--workspace",
-        default=os.environ.get("HARNESS_WORKSPACE", os.getcwd()),
-        help="Root directory that the harness is allowed to access (default: current dir)",
+        default=None,
+        help="Workspace directory, 'ssh://<host>/<path>' URI, or 'auto' to follow client cwd / Gemini macOS Task Folders chip",
     )
     parser.add_argument(
         "--node-name",
@@ -691,7 +731,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         in ("0", "false", "no"),
         help="Use stateful MCP HTTP session IDs instead of stateless Streamable HTTP (default: stateless)",
     )
-    return parser.parse_args(argv)
+    parsed = parser.parse_args(argv)
+    parsed.workspace = resolve_default_workspace(parsed.workspace)
+    return parsed
 
 
 def main() -> None:

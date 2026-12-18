@@ -1,4 +1,4 @@
-"""Local Coding Harness MCP (v0.7.0) — Modular Local & Remote-SSH coding agent IDE harness package."""
+"""Local Coding Harness MCP (v0.7.1) — Modular Local & Remote-SSH coding agent IDE harness package."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ from .mcp_server import (
     create_http_asgi_app,
     main,
     parse_args,
+    resolve_default_workspace,
 )
 from .notebook import (
     IMAGE_MIME_BY_EXT,
@@ -179,6 +180,7 @@ __all__ = [
     "build_mcp_server",
     "create_http_asgi_app",
     "parse_args",
+    "resolve_default_workspace",
     "main",
     "strip_ansi_sequences",
     "enrich_service_path",

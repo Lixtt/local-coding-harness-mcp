@@ -1,4 +1,4 @@
-# AGENTS.md — Local Coding Harness MCP (v0.7.0)
+# AGENTS.md — Local Coding Harness MCP (v0.7.1)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package:
@@ -13,7 +13,7 @@
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
   - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 14 orthogonal IDE MCP tools, and `HARNESS_ANNOTATION_PROFILE=standard|trusted` annotation profile control.
 - `src/harness_server.py`: CLI entrypoint & public package façade.
-- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, unified zero-VPS & VPS `tunnel_runner.py` (`cloudflare-quick`, `ngrok`, `cloudflare-named`, `tailscale-funnel`, `vps-ssh`), `harness_ctl.py` (`client-config`, `use-tunnel`, `doctor`), and Windows/WSL2/macOS daemon scripts.
+- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, unified zero-VPS & VPS `tunnel_runner.py` (`cloudflare-quick`, `ngrok`, `cloudflare-named`, `tailscale-funnel`, `vps-ssh`), `harness_ctl.py` (`client-config`, `install-local-launcher`, `use-tunnel`, `doctor`), `skills/local-coding-harness/SKILL.md`, and Windows/WSL2/macOS daemon scripts.
 
 ## Engineering & Security Rules
 - **Zero Secret Leakage**: Never print or commit `.env`, `HARNESS_URL_SECRET`, `HARNESS_AUTH_TOKEN`, `CLOUDFLARE_TUNNEL_TOKEN`, `NGROK_AUTHTOKEN`, `remote-access/tunnel.json`, `remote-access/relay.json`, `remote-access/ngrok.yml`, `remote-access/current-url.txt`, or `remote-access/keys/`.

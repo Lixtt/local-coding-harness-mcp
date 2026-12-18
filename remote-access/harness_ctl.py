@@ -4,7 +4,8 @@
 Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py status
     python3 remote-access/harness_ctl.py show-url [--reveal]
-    python3 remote-access/harness_ctl.py client-config [--client all|web|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+    python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+    python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|/path]
     python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
     python3 remote-access/harness_ctl.py doctor
@@ -49,6 +50,7 @@ TUNNEL_PROVIDERS = (
 CLIENT_TARGETS = (
     "all",
     "web",
+    "gemini-macos",
     "claude-code",
     "gemini-cli",
     "codex",
@@ -531,9 +533,24 @@ def cmd_client_config(args: argparse.Namespace) -> int:
     if target in ("all", "web"):
         url_to_show = remote_url or f"<start cloudflare-quick / ngrok / tailscale tunnel first; local URL is {local_http_url}>"
         sections.append(
-            "=== [Web / Cloud Connectors: Gemini Web, Claude Web, ChatGPT Web] ===\n"
+            "=== [Web / Cloud Connectors: Gemini Web, Gemini Windows/Mobile, Claude Web, ChatGPT Web] ===\n"
             f"Streamable HTTP URL: {url_to_show}\n"
             + ("(Pass `--reveal` to print the unmasked secret URL for copy-pasting.)" if not args.reveal else "")
+        )
+    if target in ("all", "gemini-macos"):
+        launcher_path = Path.home() / ".local" / "bin" / ("local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp")
+        skill_path = PROJECT_ROOT / "skills" / "local-coding-harness" / "SKILL.md"
+        sections.append(
+            "=== [Gemini for macOS App (Task Mode, macOS 15+) — Zero-Tunnel Local MCP] ===\n"
+            "1. Install sandbox-friendly launcher into ~/.local/bin (run once):\n"
+            "   python3 remote-access/harness_ctl.py install-local-launcher\n"
+            "2. In Gemini for macOS: Customise -> Connectors -> + Custom -> Local MCP:\n"
+            f"   Name       : Local Coding Harness ({node_name})\n"
+            "   Description: Local & Remote-SSH Coding Harness IDE (14 tools: AST outline, diagnostics, multi-file patch, checkpoints/undo, PTY & SSH)\n"
+            f"   Command    : {launcher_path}\n"
+            "   (Tick 'Allow full file access' if you want cross-folder, ~/Downloads, ~/Desktop, or ~/.ssh Remote-SSH access.)\n"
+            f"3. Optional: paste `{skill_path}` into Customise -> Skills so Gemini auto-reminds you to switch to Task mode.\n"
+            "4. Start a chat, switch from Chat to Task mode (⌘. below the prompt box), and pick your repo via the Folders chip!"
         )
     if target in ("all", "claude-code"):
         quoted_args = " ".join(f'"{a}"' if " " in a else a for a in stdio_args)
@@ -567,6 +584,90 @@ def cmd_client_config(args: argparse.Namespace) -> int:
         )
 
     print("\n\n".join(s.strip() for s in sections))
+    return 0
+
+
+def install_local_launcher(
+    output_dir: Path | None = None,
+    *,
+    env_path: Path = DEFAULT_ENV_FILE,
+    workspace_mode: str = "auto",
+) -> dict[str, str]:
+    """
+    Install a self-contained stdio MCP launcher script into `~/.local/bin/local-coding-harness-mcp`
+    (pre-allowed by Gemini for macOS's default Local MCP sandbox without requiring shell PATH).
+    """
+    env = parse_env_file(env_path)
+    mode = (env.get("HARNESS_MODE") or "code_writer").strip()
+    node_name = (env.get("HARNESS_NODE_NAME") or platform.node() or "local-harness").strip()
+    ann_profile = (env.get("HARNESS_ANNOTATION_PROFILE") or "standard").strip().lower()
+    ws_arg = (workspace_mode or "auto").strip()
+    if ws_arg == "env":
+        ws_arg = (env.get("HARNESS_WORKSPACE") or "auto").strip()
+
+    target_dir = (output_dir or (Path.home() / ".local" / "bin")).expanduser().resolve()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if os.name == "nt":
+        venv_py = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
+    else:
+        venv_py = PROJECT_ROOT / ".venv" / "bin" / "python"
+    py_bin = str((venv_py if venv_py.is_file() else Path(sys.executable)).resolve())
+    server_script = str((PROJECT_ROOT / "src" / "harness_server.py").resolve())
+
+    if os.name == "nt":
+        launcher = target_dir / "local-coding-harness-mcp.cmd"
+        body = (
+            "@echo off\r\n"
+            f'"{py_bin}" "{server_script}" --transport stdio --workspace "{ws_arg}" '
+            f'--mode "{mode}" --node-name "{node_name}" --annotation-profile "{ann_profile}" %*\r\n'
+        )
+        launcher.write_text(body, encoding="utf-8")
+    else:
+        launcher = target_dir / "local-coding-harness-mcp"
+        import shlex
+
+        cmd_parts = [
+            py_bin,
+            server_script,
+            "--transport",
+            "stdio",
+            "--workspace",
+            ws_arg,
+            "--mode",
+            mode,
+            "--node-name",
+            node_name,
+            "--annotation-profile",
+            ann_profile,
+        ]
+        quoted = " ".join(shlex.quote(p) for p in cmd_parts)
+        body = (
+            "#!/bin/sh\n"
+            "# Auto-generated by Local Coding Harness MCP for Gemini for macOS Local MCP & stdio clients\n"
+            f'exec {quoted} "$@"\n'
+        )
+        launcher.write_text(body, encoding="utf-8")
+        os.chmod(launcher, 0o755)
+
+    return {
+        "launcher_path": str(launcher),
+        "python_bin": py_bin,
+        "server_script": server_script,
+        "workspace_mode": ws_arg,
+        "node_name": node_name,
+    }
+
+
+def cmd_install_local_launcher(args: argparse.Namespace) -> int:
+    env_path = Path(args.env_file).resolve()
+    out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
+    info = install_local_launcher(out_dir, env_path=env_path, workspace_mode=args.workspace)
+    print(f"Installed Local MCP stdio launcher: {info['launcher_path']}")
+    print(f"  Workspace mode : {info['workspace_mode']} ('auto' follows Gemini for macOS Task Folders chip / client cwd)")
+    print(f"  Python runtime : {info['python_bin']}")
+    print("\nPaste this exact Command into Gemini for macOS (Customise -> Connectors -> + Custom -> Local MCP):")
+    print(f"  {info['launcher_path']}")
     return 0
 
 
@@ -949,10 +1050,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc = sub.add_parser(
         "client-config",
         parents=[common],
-        help="print ready-to-paste client configs (Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
+        help="print ready-to-paste client configs (Gemini for macOS, Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
     )
     p_cc.add_argument("--client", choices=CLIENT_TARGETS, default="all", help="target client (default: all)")
     p_cc.add_argument("--reveal", action="store_true", help="reveal full HARNESS_URL_SECRET in HTTP URLs")
+
+    p_ln = sub.add_parser(
+        "install-local-launcher",
+        parents=[common],
+        help="install ~/.local/bin/local-coding-harness-mcp stdio launcher for Gemini for macOS Local MCP & CLI hosts",
+    )
+    p_ln.add_argument("--output-dir", help="directory for launcher binary (default: ~/.local/bin)")
+    p_ln.add_argument(
+        "--workspace",
+        default="auto",
+        help="'auto' (follow Gemini macOS Task Folders chip / client cwd, default), 'env' (.env HARNESS_WORKSPACE), or explicit path",
+    )
 
     p_tun = sub.add_parser(
         "use-tunnel",
@@ -998,6 +1111,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_show_url(args)
     if cmd == "client-config":
         return cmd_client_config(args)
+    if cmd == "install-local-launcher":
+        return cmd_install_local_launcher(args)
     if cmd == "use-tunnel":
         return cmd_use_tunnel(args)
     if cmd == "configure":

@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.7.0")
+        self.assertEqual(HARNESS_VERSION, "0.7.1")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.7.0")
+        self.assertEqual(info_a["version"], "0.7.1")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -1398,6 +1398,94 @@ diff --git a/src/service.py b/src/service.py
         cp_list = ide_eng.fs_manage("checkpoints", path=".", session_id="gpu_sess")
         self.assertGreaterEqual(cp_list["count"], 1)
         self.assertIn("[CHECKPOINTS:", format_tool_result("fs_manage", cp_list))
+
+    def test_20_v071_gemini_macos_local_mcp_launcher_and_auto_workspace(self) -> None:
+        from contextlib import redirect_stdout
+        import io
+        from harness_server import parse_args, resolve_default_workspace
+
+        # 1. `resolve_default_workspace` safely handles GUI `/` & `C:\Windows\System32` vs Task Folders chip `cwd`
+        self.assertEqual(
+            resolve_default_workspace("auto", cwd=str(self.ws_a), env_workspace="/ignored/by/explicit/auto"),
+            str(self.ws_a),
+        )
+        self.assertEqual(
+            resolve_default_workspace("auto", cwd="/", env_workspace="/ignored"),
+            str(Path.home()),
+        )
+        self.assertEqual(
+            resolve_default_workspace("auto", cwd="C:\\Windows\\System32"),
+            str(Path.home()),
+        )
+        self.assertEqual(
+            resolve_default_workspace(None, cwd="/", env_workspace=str(self.ws_b)),
+            str(self.ws_b),
+        )
+        self.assertEqual(
+            resolve_default_workspace("ssh://mac-studio/~/code", cwd="/"),
+            "ssh://mac-studio/~/code",
+        )
+        parsed_auto = parse_args(["--transport", "stdio", "--workspace", "auto"])
+        self.assertTrue(Path(parsed_auto.workspace).is_absolute())
+
+        # 2. `harness_ctl.py install-local-launcher` & `client-config --client gemini-macos`
+        ctl_spec = importlib.util.spec_from_file_location(
+            "harness_ctl_v071", REPO_ROOT / "remote-access" / "harness_ctl.py"
+        )
+        assert ctl_spec and ctl_spec.loader
+        harness_ctl = importlib.util.module_from_spec(ctl_spec)
+        ctl_spec.loader.exec_module(harness_ctl)
+
+        env_f = self.base / ".env.macos"
+        env_f.write_text(
+            f"HARNESS_NODE_NAME=macbook-pro\nHARNESS_WORKSPACE={self.ws_a}\nHARNESS_MODE=code_writer\n",
+            encoding="utf-8",
+        )
+        bin_dir = self.base / "local_bin"
+        ln_buf = io.StringIO()
+        with redirect_stdout(ln_buf):
+            rc_ln = harness_ctl.main(
+                [
+                    "install-local-launcher",
+                    "--output-dir",
+                    str(bin_dir),
+                    "--workspace",
+                    "auto",
+                    "--env-file",
+                    str(env_f),
+                ]
+            )
+        self.assertEqual(rc_ln, 0)
+        launcher_file = bin_dir / ("local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp")
+        self.assertTrue(launcher_file.is_file())
+        if os.name != "nt":
+            self.assertTrue(os.access(launcher_file, os.X_OK))
+            help_proc = subprocess.run(
+                [str(launcher_file), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(help_proc.returncode, 0)
+            self.assertIn("0.7.1", help_proc.stdout)
+
+        cc_mac = io.StringIO()
+        with redirect_stdout(cc_mac):
+            rc_cc = harness_ctl.main(
+                [
+                    "client-config",
+                    "--client",
+                    "gemini-macos",
+                    "--env-file",
+                    str(env_f),
+                ]
+            )
+        self.assertEqual(rc_cc, 0)
+        mac_txt = cc_mac.getvalue()
+        self.assertIn("Gemini for macOS App (Task Mode", mac_txt)
+        self.assertIn("Local MCP", mac_txt)
+        self.assertIn("local-coding-harness-mcp", mac_txt)
+        self.assertTrue((REPO_ROOT / "skills" / "local-coding-harness" / "SKILL.md").is_file())
 
 
 if __name__ == "__main__":

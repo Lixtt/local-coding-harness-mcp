@@ -7,6 +7,7 @@ import errno
 import glob
 import os
 import re
+import shlex
 import shutil
 import uuid
 from pathlib import Path, PureWindowsPath
@@ -64,10 +65,29 @@ def enrich_service_path() -> None:
         except OSError:
             pass
 
+    # Discover macOS `pip install --user` script dirs (`~/Library/Python/3.X/bin`)
+    macos_user_py_bins: list[str] = []
+    macos_py_root = home_path / "Library" / "Python"
+    if macos_py_root.is_dir():
+        try:
+            py_vers = sorted(
+                (p for p in macos_py_root.iterdir() if p.is_dir()),
+                key=lambda p: _semver_sort_key(p.name),
+                reverse=True,
+            )
+            for pv in py_vers[:3]:
+                bdir = pv / "bin"
+                if bdir.is_dir():
+                    macos_user_py_bins.append(str(bdir))
+        except OSError:
+            pass
+
     prepend_candidates = [
         f"{home}/.local/bin",
         f"{home}/bin",
+        *macos_user_py_bins,
         *nvm_bins,
+        f"{home}/.pyenv/shims",
         f"{home}/.local/share/mise/shims",
         f"{home}/.asdf/shims",
         f"{home}/.volta/bin",
@@ -78,6 +98,8 @@ def enrich_service_path() -> None:
         f"{home}/.yarn/bin",
         f"{home}/.cargo/bin",
         f"{home}/go/bin",
+        f"{home}/.orbstack/bin",
+        f"{home}/.rd/bin",
         f"{home}/.kimi-code/bin",
         f"{home}/miniconda3/bin",
         f"{home}/miniconda3/condabin",
@@ -86,6 +108,8 @@ def enrich_service_path() -> None:
         "/opt/homebrew/sbin",
         "/home/linuxbrew/.linuxbrew/bin",
         "/usr/local/bin",
+        "/usr/local/sbin",
+        "/opt/local/bin",
     ]
     current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     seen = set(current)
@@ -431,8 +455,9 @@ def build_shell_invocation(
             raise HarnessError("`wsl.exe` is not available on this Windows host.")
         if wsl_unc is not None:
             distro_name, linux_cwd = wsl_unc
+            guarded_wsl_cmd = f"cd -- {shlex.quote(linux_cwd)} || exit 1\n{command}"
             return (
-                [exe, "-d", distro_name, "--cd", linux_cwd, "--", "bash", "-lc", command],
+                [exe, "-d", distro_name, "--cd", linux_cwd, "--", "bash", "-lc", guarded_wsl_cmd],
                 "wsl",
             )
         return ([exe, "--", "bash", "-lc", command], "wsl")
@@ -444,6 +469,11 @@ def build_shell_invocation(
         if not exe:
             raise HarnessError(f"POSIX shell '{chosen}' is not installed on this machine.")
         flag = "-lc" if chosen in ("bash", "zsh") else "-c"
-        return ([exe, flag, command], chosen)
+        effective_cmd = (
+            f"cd -- {shlex.quote(str(run_cwd))} || exit 1\n{command}"
+            if (flag == "-lc" and run_cwd is not None)
+            else command
+        )
+        return ([exe, flag, effective_cmd], chosen)
 
     raise HarnessError(f"Unsupported shell '{shell_choice}'.")
