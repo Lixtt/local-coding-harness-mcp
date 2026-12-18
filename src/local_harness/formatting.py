@@ -56,13 +56,6 @@ def format_tool_result(
         )
         out = res.get("output") or ""
         return f"{hdr}\n{out}" if out else hdr
-    if tool_name == "task_tracker":
-        if "saved" in res:
-            return f"[TASK TRACKER saved: {res.get('path')} | {res.get('lines', 0)} lines]"
-        if "cleared" in res:
-            return f"[TASK TRACKER cleared: {res.get('path')}]"
-        content = res.get("content") or ""
-        return f"[TASK TRACKER: {res.get('path')}]\n{content}" if content else "[TASK TRACKER: empty]"
 
     return json.dumps(res, ensure_ascii=False)
 
@@ -97,11 +90,6 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         trunc_tag = " (truncated)" if doc.get("truncated") else ""
         lines.append(f"\n=== Project Instructions: {doc['path']} ({doc['total_lines']}L{trunc_tag}) ===")
         lines.append(doc.get("preview") or "")
-
-    task_md = res.get("active_task_checklist")
-    if task_md:
-        lines.append("\n=== Active .harness/task.md ===")
-        lines.append(task_md.strip())
 
     tree = res.get("workspace_tree_preview") or []
     trunc_tree = " (truncated)" if res.get("workspace_tree_truncated") else ""

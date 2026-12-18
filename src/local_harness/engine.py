@@ -578,7 +578,7 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
         max_tree_entries: int = 120,
         workspace: str | None = None,
         cwd: str | None = None,
-        env: dict[str, str | None] | None = None,
+        env: list[str] | dict[str, str | None] | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
@@ -637,21 +637,43 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     sess.current_cwd = cand_cwd
 
             if env is not None:
-                for k_raw, v_raw in env.items():
-                    k_str = str(k_raw).strip()
-                    if not k_str:
-                        continue
-                    if v_raw is None:
-                        sess.persistent_env.pop(k_str, None)
-                    else:
-                        sess.persistent_env[k_str] = str(v_raw)
+                if isinstance(env, dict):
+                    for k_raw, v_raw in env.items():
+                        k_str = str(k_raw).strip()
+                        if not k_str:
+                            continue
+                        if v_raw is None:
+                            sess.persistent_env.pop(k_str, None)
+                        else:
+                            sess.persistent_env[k_str] = str(v_raw)
+                else:
+                    for entry in env:
+                        item = str(entry).strip()
+                        if not item:
+                            continue
+                        if item.startswith("!") and "=" not in item:
+                            k_unset = item[1:].strip()
+                            if k_unset:
+                                sess.persistent_env.pop(k_unset, None)
+                            continue
+                        if "=" not in item:
+                            raise HarnessError(
+                                f"Invalid env entry {item!r}; expected 'KEY=VALUE' or 'KEY=' to unset."
+                            )
+                        k_part, v_part = item.split("=", 1)
+                        k_str = k_part.strip()
+                        if not k_str:
+                            raise HarnessError(f"Invalid env entry {item!r}: empty variable name.")
+                        if v_part == "":
+                            sess.persistent_env.pop(k_str, None)
+                        else:
+                            sess.persistent_env[k_str] = v_part
 
             ws_root = sess.workspace_root
             cur_cwd = sess.current_cwd
             cur_mode = sess.mode
             allowed_subs = [format_posix_relpath(p, ws_root) for p in sess.allowed_write_subpaths]
             masked_env = self._mask_persistent_env(dict(sess.persistent_env))
-            harness_dir = sess.harness_dir
             active_sessions = list(self._sessions.keys())
 
         from collections import deque
@@ -705,12 +727,6 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
 
         git_summary = self._quick_git_summary(ws_root)
         project_ctx = discover_project_context(ws_root)
-        task_file = harness_dir / "task.md"
-        active_task_md = (
-            task_file.read_text(encoding="utf-8", errors="replace")
-            if task_file.exists()
-            else None
-        )
 
         with self._tasks_lock:
             running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
@@ -751,7 +767,6 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             "project_context": project_ctx,
             "workspace_tree_preview": tree_entries,
             "workspace_tree_truncated": truncated,
-            "active_task_checklist": active_task_md,
         }
         self._audit("harness_init", {"mode": cur_mode, "env": runtime_env}, session_id=sess.session_id)
         return result

@@ -1,4 +1,4 @@
-"""Context-rich ripgrep/regex code search, mtime-aware file discovery, deep Git inspection, and task_tracker."""
+"""Context-rich ripgrep/regex code search, smart glob file discovery, and read-only Git inspection."""
 
 from __future__ import annotations
 
@@ -607,43 +607,3 @@ class SearchAndGitMixin:
             "truncated": truncated,
             "output": "\n".join(lines[:max_lines]),
         }
-
-    def task_tracker(
-        self,
-        action: Literal["read", "write", "clear"] = "read",
-        markdown_checklist: str | None = None,
-        session_id: str = "default",
-    ) -> dict[str, Any]:
-        sess = self._get_session(session_id)
-        task_path = sess.harness_dir / "task.md"
-        if action == "read":
-            content = (
-                task_path.read_text(encoding="utf-8", errors="replace")
-                if task_path.exists()
-                else ""
-            )
-            return {"path": ".harness/task.md", "content": content}
-
-        if action == "write":
-            if markdown_checklist is None:
-                raise HarnessError("Provide `markdown_checklist` when action='write'.")
-            sess.harness_dir.mkdir(parents=True, exist_ok=True)
-            self._atomic_write_bytes(task_path, markdown_checklist.encode("utf-8"))
-            self._audit("task_tracker", {"bytes": len(markdown_checklist)}, session_id=session_id)
-            return {
-                "path": ".harness/task.md",
-                "saved": True,
-                "lines": len(markdown_checklist.splitlines()),
-            }
-
-        if action == "clear":
-            if task_path.exists():
-                task_path.unlink(missing_ok=True)
-            self._audit("task_tracker", {"cleared": True}, session_id=session_id)
-            return {"path": ".harness/task.md", "cleared": True}
-
-        raise HarnessError(f"Unsupported task_tracker action: {action}")
-
-    # ------------------------------------------------------------------
-    # 7. Optional Local Sub-Agent CLI Dispatch
-    # ------------------------------------------------------------------

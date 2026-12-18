@@ -324,13 +324,7 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.assertEqual(bl["exit_code"], 0)
         self.assertIn("WorkerPool", bl["output"])
 
-        # 3. `task_tracker` write -> read -> clear
-        self.engine.task_tracker("write", "- [x] Step 1\n")
-        self.assertIn("Step 1", self.engine.task_tracker("read")["content"])
-        self.engine.task_tracker("clear")
-        self.assertEqual(self.engine.task_tracker("read")["content"], "")
-
-        # 4. Compact output formatter & FastMCP operational playbook instructions
+        # 3. Compact output formatter & FastMCP operational playbook instructions
         vf_raw = self.engine.view_file("src/service.py", start_line=1, end_line=5)
         compact_str = format_tool_result("view_file", vf_raw, output_format="compact")
         json_str = format_tool_result("view_file", vf_raw, output_format="json")
@@ -343,26 +337,14 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         blocks = mcp_out.content if hasattr(mcp_out, "content") else mcp_out
         self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
 
-        # 5. Legacy v0.4.0 tool aliases (`switch_mode`, `move_path`, `delete_path`) remain callable
-        #    for un-refreshed MCP sessions without polluting `tools/list` (strictly 13 core tools)!
+        # 4. Strictly 13 orthogonal core MCP tools with zero legacy alias bloat
         listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
         self.assertEqual(len(listed_names), 13)
         self.assertNotIn("switch_mode", listed_names)
         self.assertNotIn("delete_path", listed_names)
         self.assertNotIn("task_tracker", listed_names)
-
-        (self.ws_a / "src" / "legacy_tmp.txt").write_text("legacy\n", encoding="utf-8")
-        asyncio.run(mcp.call_tool("move_path", {"src": "src/legacy_tmp.txt", "dst": "src/legacy_moved.txt"}))
-        self.assertTrue((self.ws_a / "src" / "legacy_moved.txt").is_file())
-        asyncio.run(mcp.call_tool("delete_path", {"path": "src/legacy_moved.txt"}))
-        self.assertFalse((self.ws_a / "src" / "legacy_moved.txt").exists())
-        asyncio.run(mcp.call_tool("switch_mode", {"mode": "architect"}))
-        self.assertEqual(self.engine.mode, "architect")
-        tt_res = asyncio.run(
-            mcp.call_tool("task_tracker", {"action": "write", "markdown_checklist": "- [x] compat\n"})
-        )
-        tt_blocks = tt_res.content if hasattr(tt_res, "content") else tt_res
-        self.assertIn("TASK TRACKER saved", tt_blocks[0].text)
+        with self.assertRaises(Exception):
+            asyncio.run(mcp.call_tool("task_tracker", {"action": "read"}))
 
     def test_08_v051_annotation_profiles_catalog_docstrings_outline_and_gitignore(self) -> None:
         # 1. Every tool's sentence-1 catalog summary must be free of mid-sentence dot truncation
@@ -651,16 +633,29 @@ diff --git a/src/service.py b/src/service.py
         self.assertEqual(len(img_blocks), 2)
         self.assertIn("[IMAGE: equity.png | image/png | 1x1", img_blocks[0].text)
         self.assertEqual(img_blocks[1].type, "image")
-        self.assertEqual(img_blocks[1].mimeType, "image/png")
+        img_mime = getattr(img_blocks[1], "mime_type", None) or getattr(img_blocks[1], "mimeType", None)
+        self.assertEqual(img_mime, "image/png")
 
         stat_res = self.engine.view_file("src/service.py", stat_only=True)
         self.assertEqual(stat_res["action"], "stat")
         self.assertEqual(stat_res["kind"], "file")
 
-        # 4. Persistent session `cwd` and `env` via `harness_init` (with secret masking)
+        # 4. Persistent session `cwd` and `env` (`list[str]` MCP wire format) via `harness_init`
+        mcp_env_call = asyncio.run(
+            mcp.call_tool(
+                "harness_init",
+                {
+                    "cwd": "src",
+                    "env": ["HARNESS_CUSTOM_FLAG=alpha_42", "MY_API_TOKEN=super_secret_val"],
+                    "session_id": "env_sess",
+                },
+            )
+        )
+        mcp_env_blocks = mcp_env_call.content if hasattr(mcp_env_call, "content") else mcp_env_call
+        self.assertIn("HARNESS_CUSTOM_FLAG=alpha_42", mcp_env_blocks[0].text)
+        self.assertIn("MY_API_TOKEN=<redacted>", mcp_env_blocks[0].text)
+
         init_env = self.engine.harness_init(
-            cwd="src",
-            env={"HARNESS_CUSTOM_FLAG": "alpha_42", "MY_API_TOKEN": "super_secret_val"},
             session_id="env_sess",
         )
         self.assertTrue(init_env["current_cwd"].endswith("src"))
@@ -674,10 +669,10 @@ diff --git a/src/service.py b/src/service.py
         )
         self.assertIn("src alpha_42", exec_env["output"])
 
-        # Unset env var with None and reset cwd="."
+        # Unset env var with 'KEY=' and reset cwd="."
         reset_env = self.engine.harness_init(
             cwd=".",
-            env={"HARNESS_CUSTOM_FLAG": None},
+            env=["HARNESS_CUSTOM_FLAG="],
             session_id="env_sess",
         )
         self.assertNotIn("HARNESS_CUSTOM_FLAG", reset_env["persistent_env"])

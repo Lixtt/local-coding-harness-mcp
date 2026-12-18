@@ -43,7 +43,7 @@ def _make_tool_annotations(
     destructive: bool,
     idempotent: bool,
     open_world: bool,
-) -> Any:
+) -> str:
     raw = {
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
@@ -62,7 +62,7 @@ def build_mcp_server(
     engine: CodingHarnessEngine,
     output_format: OutputFormat | None = None,
     annotation_profile: AnnotationProfile = "standard",
-) -> Any:
+) -> str:
     try:
         from fastmcp import FastMCP
     except ImportError:
@@ -197,11 +197,11 @@ def build_mcp_server(
         mode: Literal["architect", "code_writer", "full"] | None = None,
         allowed_write_subpaths: list[str] | None = None,
         cwd: str | None = None,
-        env: dict[str, str | None] | None = None,
+        env: list[str] | None = None,
         max_tree_entries: int = 120,
         session_id: str = "default",
     ) -> str:
-        """Inspect or switch workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Auto-discovers project instructions (AGENTS.md/CLAUDE.md/GEMINI.md), tech stack, shells, git summary, and workspace tree."""
+        """Inspect or switch workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Pass `env=['KEY=VAL']` to set or `['KEY=']` to unset session env vars; auto-discovers AGENTS.md/CLAUDE.md/GEMINI.md, tech stack, shells, git summary, and workspace tree."""
         return _run_safe(
             "harness_init",
             engine.harness_init,
@@ -222,7 +222,7 @@ def build_mcp_server(
         max_lines: int = 400,
         stat_only: bool = False,
         session_id: str = "default",
-    ) -> Any:
+    ) -> str:
         """Read 1-indexed line slices of source files, PDF/Office documents (PDF, PPTX, DOCX, XLSX), Jupyter Notebooks, local images (multimodal vision), directories, or metadata (`stat_only=True`). Preserves UTF-8/BOM/UTF-16/GB18030/CRLF metadata and registers the read-before-edit safety lock."""
         try:
             res = engine.view_file(
@@ -533,58 +533,6 @@ def build_mcp_server(
                 session_id=session_id,
             )
 
-    # Transparent compatibility alias routing: `tools/list` exposes only the clean 13-tool v0.6.0
-    # orthogonal surface, while un-refreshed client sessions calling legacy tool names (`switch_workspace`,
-    # `switch_mode`, `delete_path`, `move_path`, `task_tracker`) continue working seamlessly.
-    if hasattr(mcp, "add_middleware"):
-        try:
-            import mcp.types as mt
-            from fastmcp.server.middleware import Middleware
-            try:
-                from fastmcp.tools import ToolResult
-            except ImportError:
-                from fastmcp.tools.tool import ToolResult  # type: ignore[no-redef]
-
-            class _LegacyToolAliasMiddleware(Middleware):
-                async def on_call_tool(self, context: Any, call_next: Any) -> Any:
-                    msg = context.message
-                    args = dict(msg.arguments or {})
-                    if msg.name == "task_tracker":
-                        txt = _run_safe(
-                            "task_tracker",
-                            engine.task_tracker,
-                            action=args.get("action", "read"),
-                            markdown_checklist=args.get("markdown_checklist"),
-                            session_id=args.get("session_id", "default"),
-                        )
-                        return ToolResult(content=[mt.TextContent(type="text", text=txt)])
-                    if msg.name in ("switch_workspace", "switch_mode"):
-                        new_msg = mt.CallToolRequestParams(name="harness_init", arguments=args)
-                        return await call_next(context.copy(message=new_msg))
-                    if msg.name == "delete_path":
-                        new_msg = mt.CallToolRequestParams(
-                            name="fs_manage",
-                            arguments={"action": "delete", **args},
-                        )
-                        return await call_next(context.copy(message=new_msg))
-                    if msg.name == "move_path":
-                        mv_args: dict[str, Any] = {
-                            "action": "move",
-                            "path": args.get("src", ""),
-                            "dst": args.get("dst", ""),
-                        }
-                        if "overwrite" in args:
-                            mv_args["overwrite"] = args["overwrite"]
-                        if "session_id" in args:
-                            mv_args["session_id"] = args["session_id"]
-                        new_msg = mt.CallToolRequestParams(name="fs_manage", arguments=mv_args)
-                        return await call_next(context.copy(message=new_msg))
-                    return await call_next(context)
-
-            mcp.add_middleware(_LegacyToolAliasMiddleware())
-        except Exception:
-            pass
-
     return mcp
 
 
@@ -594,7 +542,7 @@ def create_http_asgi_app(
     url_secret: str | None = None,
     node_name: str | None = None,
     stateless_http: bool = True,
-) -> Any:
+) -> str:
     if hasattr(mcp, "http_app"):
         kwargs: dict[str, Any] = {"path": "/mcp"}
         try:

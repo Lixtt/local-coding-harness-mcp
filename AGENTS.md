@@ -9,8 +9,8 @@
   - `documents.py`: Rich document parser for `.pdf` (`pypdf` + CLI/stdlib fallbacks) and OpenXML `.pptx` / `.docx` / `.xlsx` (100% pure stdlib with SHA-256 LRU cache).
   - `session.py`: `WorkspaceSession` isolation (`session_id`), persistent `cwd`/`env`, & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` project context discovery.
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
-  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 13 orthogonal MCP tools, `HARNESS_ANNOTATION_PROFILE=standard|trusted` popup control, and legacy alias middleware.
-- `src/harness_server.py`: Backward-compatible CLI & public re-export façade.
+  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 13 orthogonal MCP tools, and `HARNESS_ANNOTATION_PROFILE=standard|trusted` annotation profile control.
+- `src/harness_server.py`: CLI entrypoint & public package façade.
 - `remote-access/`: Stdlib-only bootstrap, `server_runner.py`, `relay_runner.py`, `ngrok_runner.py`, `harness_ctl.py` (`doctor`), and Windows/WSL2 cutover scripts.
 
 ## Engineering & Security Rules

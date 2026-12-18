@@ -16,8 +16,8 @@
 - **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
   - `edit_file` 顺序执行 `exact`（精确）→ `rstrip`（行尾空白容错）→ `indent_shift`（缩进自动对齐）→ `line_num_stripped`（自动剥离误复制的 `12 | ` 行号前缀），未命中时直接附带最相近处 5 行带行号代码窗口，免额外 `view_file` 重试；
   - `apply_patch` 同时原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** End Patch`）、**标准 Git Unified Diff**（`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
-- **正交精简 13 核心工具集 + 免转义紧凑输出 + 旧工具透明兼容**：剔除与宿主重叠的计划表冗余工具，收敛为 13 个高正交核心原语并内置 MCP `instructions` 操作手册；默认 `compact` 输出省 ~30% Token；FastMCP 中间件透明兼容未刷新会话对旧版 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` / `task_tracker` 的调用。
-- **客户端免弹窗授权档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 开启个人开发机全部 13 个工具零弹窗自动放行（服务端仍严格执行 `architect`/`code_writer` 权限沙箱、先读后改 SHA-256 锁与高危命令熔断）；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
+- **正交精简 13 核心工具集 + 免转义紧凑输出**：剔除冗余工具与历史兼容包袱，收敛为 13 个高正交核心原语并内置 MCP `instructions` 操作手册；默认 `compact` 输出省 ~30% Token 并避免 JSON 双重转义失真。
+- **注解权限档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 将全部 13 个工具标记为 `readOnlyHint=true`（供开启“自动运行只读工具”的本地 IDE 客户端免弹窗调用；Gemini / Claude 网页端等按 MCP 规范将远程注解视为非可信提示的客户端，需在刷新连接器后在客户端连接器设置中开启“始终允许 / Always allow”）；服务端始终严格执行 `architect`/`code_writer` 沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
 - **无状态 Streamable HTTP、日志全脱敏与 Windows ↔ WSL2 双模协作**：默认 `stateless_http=True` 防多 Worker 并发/重启 `404` 断连；Uvicorn 访问日志内置密钥过滤与 POSIX `0600` 权限保护；支持 `remote-access\switch-to-wsl.ps1` 一键移交至 WSL2 `systemd --user` 并自动发现 Windows `pwsh.exe` / `cmd.exe`。
 
@@ -25,7 +25,7 @@
 
 启用 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于**运行账户级别的远程命令执行入口**。任何持有完整 `HARNESS_URL_SECRET` 连接地址或 `HARNESS_AUTH_TOKEN` 的客户端均可：
 
-- 在当前操作系统账户权限下执行任意终端命令、切换工作区目录（`switch_workspace`），并读取该账户可访问的本地文件、SSH 私钥、Git/云凭据与环境变量；
+- 在当前操作系统账户权限下执行任意终端命令、切换工作区目录（`harness_init(workspace=...)`），并读取该账户可访问的本地文件、SSH 私钥、Git/云凭据与环境变量；
 - 若该本机账户具备免密 SSH 登录其他服务器（如存有敏感数据的生产 VPS）的权限，远程客户端亦可通过终端间接跳板访问。
 
 **安全实践建议**：
@@ -82,7 +82,7 @@ uv sync --no-install-project --python 3.12
 
 ## 正交 MCP 工具集（13 核心工具 + `ToolAnnotations`）
 
-所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 7 个只读工具免确认直连、6 个修改/终端工具触发客户端确认卡片；个人开发机切换为 `HARNESS_ANNOTATION_PROFILE=trusted` 后全部 13 个工具均可零弹窗自动放行，同时保留服务端全套安全沙箱）：
+所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 7 个只读工具标记 `readOnlyHint=true`、6 个修改/终端工具标记需确认；切换 `HARNESS_ANNOTATION_PROFILE=trusted` 后全部 13 个工具均对外输出 `readOnlyHint=true`，网页端客户端请同步在连接器权限设置中选择“始终允许 / Always allow”）：
 
 | 工具名 | 功能说明 | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | :---: | :---: | :---: | :---: |
@@ -143,7 +143,7 @@ uv sync --no-install-project --python 3.12
 python3 remote-access/harness_ctl.py status
 python3 remote-access/harness_ctl.py show-url [--reveal]
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
-# 可选：开启客户端全部 13 个工具零弹窗自动放行（服务端沙箱依然生效），开启后重启 local-harness-mcp 服务生效
+# 可选：切换全部 13 个工具输出 readOnlyHint=true（修改后重启服务并在客户端刷新连接器；网页端客户端请配合开启连接器“始终允许”）
 python3 remote-access/harness_ctl.py configure --annotation-profile trusted
 python3 remote-access/harness_ctl.py doctor
 ```
@@ -155,7 +155,7 @@ python3 remote-access/harness_ctl.py doctor
 在装有 WSL2 的 Windows 开发机上，根据项目特征可选择以下两种模式：
 
 1. **单实例跨界模式（直接从 Windows 服务切入 WSL 目录）**：
-   - Windows 上的服务可直接调用 `switch_workspace(workspace="\\\\wsl.localhost\\Ubuntu\\home\\<user>\\<repo>")`（或 `\\wsl$\...`）。
+   - Windows 上的服务可直接调用 `harness_init(workspace="\\\\wsl.localhost\\Ubuntu\\home\\<user>\\<repo>")`（或 `\\wsl$\...`）。
    - v0.4.0 检测到工作区位于 `\\wsl.localhost\<Distro>\...` 时，`execute_bash`（`shell="auto"` 或 `shell="wsl"`）与 `git_inspect` 会自动通过 `wsl.exe -d <Distro> --cd /home/<user>/<repo>` 路由到对应发行版原生执行，避免 Windows `git.exe` 跨 9P 的 `dubious ownership` 报错与 `cmd.exe` UNC 目录限制。适合轻量跨系统读写。
 2. **原生 WSL2 主力模式 / 双实例并存模式（重度 Linux / CUDA / 大型仓库强烈推荐）**：
    - Windows 进程通过 `\\wsl.localhost` 访问 ext4 走的是 9P 文件系统桥，遇到高频小文件读写与大型仓库扫描时，直接在 WSL2 内启动原生 Linux 实例（拥有原生 `posix-pty`、Linux `.venv`、`inotify` 与 5~20 倍 ext4 I/O 吞吐，同时仍可直接读写 `/mnt/c`、`/mnt/d` 并调用 `shell="pwsh"`）体验最佳。
