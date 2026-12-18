@@ -456,6 +456,11 @@ def handle_req(req):
     if op == "read_batch":
         max_bytes = int(req.get("max_bytes", 16 * 1024 * 1024))
         stat_only = bool(req.get("stat_only", False))
+        stream_large = bool(req.get("stream_large", False))
+        inline_cap = int(req.get("inline_cap_bytes", 1536 * 1024))
+        s_line = max(1, int(req.get("start_line") or 1))
+        e_line = req.get("end_line")
+        m_lines = max(1, min(int(req.get("max_lines") or 400), 800))
         out_items = []
         for raw_p in req["paths"]:
             try:
@@ -489,11 +494,77 @@ def handle_req(req):
                     "mode_octal": mode_oct, "mtime_iso": mtime_iso,
                 }
                 if not stat_only:
-                    if st.st_size > max_bytes:
-                        raise ValueError(f"Remote file '{rel_p}' ({st.st_size} bytes) exceeds {max_bytes} byte inline read limit.")
-                    raw = Path(cand).read_bytes()
-                    item["sha256"] = hashlib.sha256(raw).hexdigest()
-                    item["raw_b64"] = base64.b64encode(raw).decode("ascii")
+                    if stream_large and st.st_size > inline_cap:
+                        mb_s = f"{st.st_size / (1024 * 1024):.1f} MB"
+                        with open(cand, "rb") as rfh:
+                            head_b = rfh.read(8192)
+                        ext_l = os.path.splitext(cand)[1].lower()
+                        is_bin = (b"\x00" in head_b[:4096]) or (ext_l in (".pdf", ".pptx", ".docx", ".xlsx", ".ppt", ".doc", ".xls", ".zip", ".gz", ".tar", ".parquet", ".png", ".jpg", ".jpeg", ".webp", ".gif"))
+                        if is_bin:
+                            item["streamed_oversized"] = {
+                                "path": rel_p,
+                                "is_binary": True,
+                                "is_oversized": True,
+                                "size_bytes": st.st_size,
+                                "sha256": f"skipped({st.st_size}B)",
+                                "note": f"Remote binary/document file ({mb_s} > 1.5 MB SSH inline cap); inspect via execute_bash on remote host or fs_manage(action='download').",
+                            }
+                        else:
+                            t_end = min(s_line + m_lines - 1, max(s_line, int(e_line))) if e_line is not None else (s_line + m_lines - 1)
+                            sel_lns = []
+                            l_no = 0
+                            scanned_b = 0
+                            more_rem = False
+                            t_dl = time.monotonic() + 1.5
+                            with open(cand, "rb") as rfh:
+                                while True:
+                                    chk = rfh.readline(65536)
+                                    if not chk:
+                                        break
+                                    scanned_b += len(chk)
+                                    l_no += 1
+                                    if s_line <= l_no <= t_end:
+                                        piece = chk.decode("utf-8", errors="replace").rstrip("\r\n")
+                                        if len(piece) > 4000:
+                                            piece = piece[:4000] + f" ... [+{len(piece) - 4000} chars truncated]"
+                                        sel_lns.append(piece)
+                                    if not chk.endswith(b"\n"):
+                                        while scanned_b < 16 * 1024 * 1024 and time.monotonic() < t_dl:
+                                            tl = rfh.readline(262144)
+                                            if not tl:
+                                                break
+                                            scanned_b += len(tl)
+                                            if tl.endswith(b"\n"):
+                                                break
+                                    if l_no >= t_end:
+                                        more_rem = bool(rfh.read(1))
+                                        break
+                                    if scanned_b >= 16 * 1024 * 1024 or (l_no % 1000 == 0 and time.monotonic() >= t_dl):
+                                        more_rem = True
+                                        break
+                            e_out = (s_line + len(sel_lns) - 1) if sel_lns else l_no
+                            w_d = len(str(max(e_out, 1)))
+                            num_txt = "\n".join(f"{idx:>{w_d}} | {ln}" for idx, ln in enumerate(sel_lns, start=s_line))
+                            item["streamed_oversized"] = {
+                                "path": rel_p,
+                                "is_oversized": True,
+                                "size_bytes": st.st_size,
+                                "total_lines": l_no,
+                                "shown_start_line": s_line if sel_lns else 0,
+                                "shown_end_line": e_out if sel_lns else 0,
+                                "has_more_after": more_rem,
+                                "encoding": f"utf-8 (remote-streamed, {mb_s})",
+                                "line_ending": "CRLF" if b"\r\n" in head_b else "LF",
+                                "sha256": f"skipped({st.st_size}B)",
+                                "note": f"Large remote text file ({mb_s} > 1.5 MB SSH inline cap): streamed lines on remote host.",
+                                "content": num_txt,
+                            }
+                    else:
+                        if st.st_size > max_bytes:
+                            raise ValueError(f"Remote file '{rel_p}' ({st.st_size} bytes) exceeds {max_bytes} byte inline read limit.")
+                        raw = Path(cand).read_bytes()
+                        item["sha256"] = hashlib.sha256(raw).hexdigest()
+                        item["raw_b64"] = base64.b64encode(raw).decode("ascii")
                 out_items.append(item)
             except Exception as e:
                 out_items.append({"raw_path": raw_p, "ok": False, "error": str(e)})

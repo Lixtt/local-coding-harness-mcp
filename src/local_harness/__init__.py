@@ -1,4 +1,4 @@
-"""Local Coding Harness MCP (v0.7.2) — Modular Local & Remote-SSH coding agent IDE harness package."""
+"""Local Coding Harness MCP (v0.7.3) — Modular Local & Remote-SSH coding agent IDE harness package."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from .documents import (
     parse_xlsx_bytes,
     render_document_file,
     render_document_view,
+    split_doc_unit_selector,
 )
 from .encoding import DecodedTextFile, decode_text_bytes, encode_text_bytes
 from .engine import CodingHarnessEngine
@@ -168,6 +169,7 @@ __all__ = [
     "parse_xlsx_bytes",
     "render_document_file",
     "render_document_view",
+    "split_doc_unit_selector",
     "BackgroundTask",
     "HAS_POSIX_PTY",
     "HAS_WINPTY",

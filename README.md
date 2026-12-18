@@ -1,4 +1,4 @@
-# Local Coding Harness MCP (v0.7.2)
+# Local Coding Harness MCP (v0.7.3)
 
 > **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, and Claude Code** in **14 orthogonal IDE tools**: agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` progressive local Agent Skill discovery & user CLI toolchain enrichment (`lark-cli`, `gh`, `nvm`, `uv`), symbol definition + call-site reference jump (`code_outline(symbol=..., include_references=True)`), hardened `.pdf` / `.pptx` / `.docx` / `.xlsx` & `.ipynb` + multimodal `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Works **locally with zero tunnel**, **remotely with zero VPS** (**Cloudflare Tunnel**, **ngrok**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE).
 
@@ -18,15 +18,15 @@
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 
-## v0.7.2 核心架构与特性（本机 + Remote-SSH 全栈 Harness IDE）
+## v0.7.3 核心架构与特性（本机 + Remote-SSH 全栈 Harness IDE）
 
 - **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **14 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
 - **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与会话快照一键回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml` 语法并即时告警，同时自动生成内存快照点（`cp_0001`...，含单文件误删保护），随时通过 `fs_manage(action="undo")` 在本机或远程 SSH 主机上一键撤销重做；`code_diagnostics` 自动聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet` 诊断。
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
 - **项目上下文 + 本机 Agent Skills 与用户 CLI 工具链自动感知**：`harness_init` 第一轮自动探测工作区 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、构建栈标记，以及本机已安装的 **Agent Skills**（工作区与用户目录下的 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills`、`.cursor/skills`）；在保持工作区写入沙箱隔离的前提下，允许跨工作区只读查阅技能 `SKILL.md` / `references/*`，并自动把 `nvm`、`pnpm`、`bun`、`cargo`、`go`、`conda`、`~/.local/bin` 等用户 CLI 目录注入后台守护进程 `PATH`。
 - **全库符号定义 + 引用点直达（`code_outline(symbol=..., include_references=True)`）、分文件切片读取与模糊路径纠错**：`code_outline` 既能提取单文件/整目录 AST 符号图，也能毫秒级跨全库定位类/函数定义行及全仓调用引用位置；`read_files` 支持 `["src/a.py:40-120", "exp.ipynb:1-60"]` 单次跨文件精准切片；路径拼写偏差时自动给出 `Did you mean: ...?` 提示；`find_files` 原生支持 `**/` 与 `{py,ts}` 通配符。
-- **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（防 20s 客户端硬超时架构）**：
-  - `view_file` / `read_files` 采用 **`os.stat()` 前置体积守卫 + 磁盘流式索引 + `6.0s` 硬解析预算**（`HARNESS_DOC_TIMEOUT_SEC`）：**`.pptx`/`.docx`/`.xlsx`**（上限 `64MB`）直接定位磁盘 ZIP Central Directory 按需流式解析 XML（完全跳过 `ppt/media/*` 内嵌高清图片/音视频，17MB+ 多媒体 PPTX `<1s` 返回）；**`.pdf`** 通过文件句柄惰性 `fseek` 分页提取（`≤10MB` 全量解析，`10~200MB` 限时 `4.5s` 快速预览前 12 页并给出 `execute_bash` 分页提取指引，`>200MB` 毫秒级拒读）；大文本（`>2MB`）流式读取目标行区间、大二进制（`>2MB`）`<1ms` 秒返元数据，彻底杜绝大文档拖垮 MCP 客户端约 20 秒硬超时（`MCPError code=4`）；
+- **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（`≤2.8s` 子进程 `SIGKILL` 硬抢占 + `#page`/`#slide`/`#sheet` 定向分页架构）**：
+  - `view_file` / `read_files` 采用 **`os.stat()` 前置秒拒 + 独立子进程 `SIGKILL` 硬超时抢占（默认 `2.8s`）+ 按需窗口早停**：原生支持 **`report.pdf#page=1-5`**、**`deck.pptx#slide=10-20`**、**`data.xlsx#sheet=2`**、**`spec.docx#para=1-60`** 定向读取；`>512KB` 文档一律在隔离工作子进程内解析（超时由内核 `SIGKILL` 立即回收，彻底根治纯 Python `pypdf` 单页复杂矢量流或 XRef 阻塞无法打断的问题）；`>10MB` 无 `pdftotext` 的大 PDF 默认 `<1ms` 秒返元数据与 `#page=1-5` 分页指引；PPTX 跳过 `<p:spPr>` 几何路径节点并对超重矢量页启用 C 正则快径，XLSX/DOCX 采用 `ET.iterparse` 流式即停；大文本（`>1MB`）采用 `64KB` 分块 `readline`（防百 MB 单行压缩 JSON 撑爆内存与 `stdio` 管道）并识别 macOS iCloud 未下载占位文件（`SF_DATALESS`）；
   - 读取 **`.ipynb`** 时自动解析为 `# %% [Cell N | code]` 清爽源码视图并折叠巨型 base64 图片噪音，`edit_file` 原生支持按单元格精准改写 `.ipynb` 并保留输出与元数据；
   - 读取 **`.png`/`.jpg`/`.webp`/`.gif`** 时直接通过 MCP `ImageContent` 回传多模态图像与像素尺寸（`>5MB` 大图仅探查 64KB 文件头返回像素尺寸免内存暴涨）。
 - **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
@@ -230,9 +230,10 @@ python3 remote-access/harness_ctl.py doctor
    - **触发机制**：`Gemini.app` 仅在 **`Task` 模式**（`⌘.`）或对话中显式 **`@` 提及该 MCP 服务器**时才会调用本地工具；普通 `Chat` 问答不触发调用并不代表配置损坏。
 3. **大体积 PDF / PPTX / 日志耗时量级与 ~20 秒客户端硬超时（`MCPError code=4`）保护**：
    - 桌面/网页 MCP 客户端通常设有约 **20 秒单次调用硬超时**（超时会报 `Timed out calling` / `MCPError code=4` 并重启 server 进程）。
-   - `v0.7.2` 已在 `view_file` / `read_files` 中内置 `os.stat()` 前置拦截与 **`6.0s` 硬解析预算**：
-     - **`.pptx` / `.docx` / `.xlsx`（`≤64MB`）**：走磁盘 ZIP Central Directory 随机寻址，跳过 `ppt/media/*` 大体积图片/视频，一般 `10~50MB` 多媒体课件耗时 `<1s`；超出 `6.0s` 预算时立即返回已解析页并提示分段命令。
-     - **`.pdf`**：`≤10MB` 惰性寻址解析（通常 `0.1~3s`）；`10~200MB` 自动切换为 **`4.5s` 快速预览模式**（仅提取前 12 页 + 目录信息）；`>200MB` 毫秒级拒读并返回指引。
+   - **升级后务必重启驻留的 `stdio` 进程**：`Gemini.app` / `WorkBuddy` 会长连接复用旧的 `harness_server.py` 子进程，覆盖代码后请执行 `pkill -f "harness_server.py.*stdio"`（或重启客户端）并调用 `harness_init` 确认版本号为 `v0.7.3`。
+   - `v0.7.3` 已升级为 **`os.stat()` 前置阈值 + 独立子进程 `2.8s` `SIGKILL` 硬超时沙箱 + `#page`/`#slide`/`#sheet` 定向分页**：
+     - **`.pdf`**：优先调用原生 C++ `pdftotext`（毫秒级）；无 `pdftotext` 时，`>10MB` PDF 未传 `#page=` 直接 `<1ms` 秒返元数据与分页指引，传 `view_file("big.pdf#page=1-5")` 则在 `2.8s` 硬超时子进程内定向提取目标页（即使遇到单页数百万矢量路径的卡死流也会在 `2.8s` 被内核 `SIGKILL` 抢占并优雅返回）。
+     - **`.pptx` / `.docx` / `.xlsx`**：走 ZIP Central Directory 寻址 + 按需行窗口早停 + 零几何子树遍历（超重矢量页自动切 C 正则快径，XLSX/DOCX 走 `iterparse` 流式即停），支持 `deck.pptx#slide=15-25` / `data.xlsx#sheet=Summary` 定向秒读。
      - **超大文档 / 精细页码提取推荐做法**：对百 MB 级 PDF 或超长 PPTX，推荐直接用 `execute_bash` 按页/按 Slide 定向提取，速度最快且零超时风险：
        ```bash
        # 按 Slide 编号秒提巨型 PPTX 文本（无需解压内嵌媒体）
@@ -317,7 +318,7 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.7.2 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`（实时语法守卫与多语言静态诊断）、`skills.py`（`@skill:<name>` 渐进式技能发现）、`documents.py`（防 20s 超时的磁盘流式 PDF/Office 安全解析）、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | v0.7.3 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`（实时语法守卫与多语言静态诊断）、`skills.py`（`@skill:<name>` 渐进式技能发现）、`documents.py`（防 20s 超时的磁盘流式 PDF/Office 安全解析）、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录与 `--workspace env` 统一追踪 `.env`） |
 | `skills/local-coding-harness/` | 官方配套 `SKILL.md`（可粘贴至 Gemini App `Customise → Skills` 或软链至 `~/.agents/skills/`） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--proxy`、`--node-name` 与多机 `--remote-port`） |

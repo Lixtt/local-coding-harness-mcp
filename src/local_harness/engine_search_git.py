@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -137,6 +138,7 @@ class SearchAndGitMixin:
             cmd = [rg_bin, "--json", "--line-number", "--color=never"]
             if not is_regex:
                 cmd.append("--fixed-strings")
+            cmd.extend(["--max-filesize", "4M"])
             if not case_sensitive:
                 cmd.append("--ignore-case")
             if ctx > 0:
@@ -239,8 +241,14 @@ class SearchAndGitMixin:
                     session_id=session_id,
                 )
             )
-            for fpath in files_to_scan:
+            grep_deadline = time.monotonic() + 5.0
+            for f_idx, fpath in enumerate(files_to_scan):
+                if f_idx > 0 and f_idx % 20 == 0 and time.monotonic() >= grep_deadline:
+                    truncated = True
+                    break
                 try:
+                    if fpath.stat().st_size > 2 * 1024 * 1024:
+                        continue
                     raw = fpath.read_bytes()
                     dec = decode_text_bytes(raw)
                     if dec is None:

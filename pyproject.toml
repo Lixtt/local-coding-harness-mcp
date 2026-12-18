@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.7.2"
+version = "0.7.3"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
 readme = "README.md"
 requires-python = ">=3.10"

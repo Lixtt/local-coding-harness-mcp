@@ -1,4 +1,4 @@
-# AGENTS.md — Local Coding Harness MCP (v0.7.2)
+# AGENTS.md — Local Coding Harness MCP (v0.7.3)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package:

@@ -368,6 +368,23 @@ def cmd_status(args: argparse.Namespace) -> int:
         pid, alive = read_pid_status(log_dir / fname)
         if pid is not None:
             print(f"{label}   : {'running' if alive else 'stale pid'} (PID {pid})")
+    if os.name != "nt" and shutil.which("pgrep"):
+        try:
+            pg = subprocess.run(
+                ["pgrep", "-f", "harness_server.py.*--transport stdio"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            stdio_pids = [p.strip() for p in pg.stdout.splitlines() if p.strip().isdigit()]
+            if stdio_pids:
+                print(
+                    f"Stdio Workers   : {len(stdio_pids)} active (PID {', '.join(stdio_pids[:6])}) — "
+                    "NOTE: after upgrading code, run `pkill -f 'harness_server.py.*stdio'` or restart Gemini.app/WorkBuddy to reload!"
+                )
+        except Exception:
+            pass
 
     code, payload, err = fetch_json_or_status(
         f"http://127.0.0.1:{port}/healthz",
@@ -1401,7 +1418,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "params": {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": "harness-doctor", "version": "0.7.2"},
+                    "clientInfo": {"name": "harness-doctor", "version": "0.7.3"},
                 },
             }
         ).encode("utf-8")

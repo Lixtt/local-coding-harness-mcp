@@ -708,11 +708,9 @@ class RemoteIdeAndCheckpointMixin:
                 return "", 0, 0, 0, False
             s = min(s, total)
             e = max(s, e)
-            w = len(str(max(e, 1)))
-            numbered = "\n".join(
-                f"{idx:>{w}} | {line}" for idx, line in enumerate(all_lines[s - 1 : e], start=s)
-            )
-            return numbered, total, s, e, e < total
+            from .engine_files import _format_numbered_lines_bounded
+            numbered, e_actual, hit_cap = _format_numbered_lines_bounded(all_lines[s - 1 : e], s)
+            return numbered, total, s, e_actual, (e_actual < total or hit_cap)
 
         if ext_low == ".ipynb":
             nb = parse_ipynb_bytes(raw)
@@ -798,6 +796,10 @@ class RemoteIdeAndCheckpointMixin:
                 "cwd": sess.remote_cwd or sess.remote_workspace_root,
                 "allow_outside": self.allow_outside_workspace,
                 "stat_only": stat_only,
+                "stream_large": not stat_only,
+                "start_line": start_line if start_line is not None else inline_s,
+                "end_line": end_line if end_line is not None else inline_e,
+                "max_lines": max_lines,
                 "paths": query_paths,
             },
         )["items"]
@@ -834,6 +836,9 @@ class RemoteIdeAndCheckpointMixin:
             raise HarnessError(f"Remote file not found: {rel}")
         if chosen.get("kind") == "directory":
             return {"path": rel, "is_directory": True, "entries": chosen.get("entries") or []}
+        if "streamed_oversized" in chosen:
+            self._audit("view_file", {"path": rel, "remote": ep.authority, "oversized": True}, session_id=sess.session_id)
+            return dict(chosen["streamed_oversized"])
 
         raw = base64.b64decode(chosen["raw_b64"])
         sha_full = chosen["sha256"]
@@ -877,6 +882,9 @@ class RemoteIdeAndCheckpointMixin:
                 "workspace_root": sess.remote_workspace_root,
                 "cwd": sess.remote_cwd or sess.remote_workspace_root,
                 "allow_outside": self.allow_outside_workspace,
+                "stream_large": True,
+                "start_line": s_base,
+                "max_lines": cap_lines,
                 "paths": rpc_paths,
             },
         )["items"]
@@ -901,6 +909,12 @@ class RemoteIdeAndCheckpointMixin:
             if item.get("kind") == "directory":
                 succeeded += 1
                 results.append({"path": rel, "ok": True, "is_directory": True, "entries": item.get("entries") or []})
+                continue
+            if "streamed_oversized" in item:
+                ov = dict(item["streamed_oversized"])
+                ov["ok"] = True
+                succeeded += 1
+                results.append(ov)
                 continue
 
             raw = base64.b64decode(item["raw_b64"])

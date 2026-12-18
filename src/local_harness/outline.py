@@ -436,8 +436,23 @@ def extract_file_outline(
     max_depth: int = 2,
     include_private: bool = True,
     raw_bytes: bytes | None = None,
+    max_file_bytes: int = 2 * 1024 * 1024,
 ) -> dict[str, Any]:
-    raw = raw_bytes if raw_bytes is not None else path.read_bytes()
+    if raw_bytes is None:
+        st_size = path.stat().st_size
+        if st_size > max_file_bytes:
+            return {
+                "path": rel_path,
+                "language": "oversized",
+                "total_lines": 0,
+                "symbol_count": 0,
+                "symbols": [],
+                "rendered": f"[Skipped AST outline: {st_size / (1024 * 1024):.1f} MB exceeds 2.0 MB outline cap]",
+                "_text_lines": [],
+            }
+        raw = path.read_bytes()
+    else:
+        raw = raw_bytes
     ext = Path(rel_path).suffix.lower() if raw_bytes is not None else path.suffix.lower()
     if ext == ".ipynb":
         nb = parse_ipynb_bytes(raw)

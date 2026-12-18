@@ -13,7 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_file, render_document_view
+import sys
+from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_file, render_document_view, split_doc_unit_selector
 from .diagnostics import check_buffer_syntax
 from .encoding import decode_text_bytes, encode_text_bytes
 from .exceptions import IS_WINDOWS, HarnessError
@@ -35,11 +36,69 @@ _INLINE_SLICE_SPEC_RE = re.compile(
 )
 
 MAX_INLINE_TEXT_BYTES = int(
-    max(0.5, float(os.environ.get("HARNESS_MAX_VIEW_TEXT_MB", "2.0") or "2.0")) * 1024 * 1024
+    max(0.25, float(os.environ.get("HARNESS_MAX_VIEW_TEXT_MB", "1.0") or "1.0")) * 1024 * 1024
 )
 MAX_INLINE_NOTEBOOK_BYTES = int(
-    max(2.0, float(os.environ.get("HARNESS_MAX_VIEW_IPYNB_MB", "12.0") or "12.0")) * 1024 * 1024
+    max(1.0, float(os.environ.get("HARNESS_MAX_VIEW_IPYNB_MB", "3.0") or "3.0")) * 1024 * 1024
 )
+MAX_VIEW_LINE_CHARS = max(
+    512, int(os.environ.get("HARNESS_MAX_LINE_CHARS", "4000") or "4000")
+)
+MAX_VIEW_OUTPUT_CHARS = max(
+    16_384, int(os.environ.get("HARNESS_MAX_VIEW_OUTPUT_CHARS", "96000") or "96000")
+)
+MAX_SCAN_SOURCE_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB cap for AST outline / fallback grep scans
+_MACOS_SF_DATALESS = 0x40000000               # Darwin iCloud Drive evicted cloud placeholder flag
+_READLINE_CHUNK_BYTES = 65536                 # Prevents single-line 200MB minified JSON from exhausting RAM
+
+
+def _is_macos_dataless_cloud_file(fstat: os.stat_result) -> bool:
+    """Detect evicted macOS iCloud Drive / FileProvider stubs BEFORE `open()` triggers a 60s download."""
+    if sys.platform != "darwin":
+        return False
+    return bool(getattr(fstat, "st_flags", 0) & _MACOS_SF_DATALESS)
+
+
+def _format_numbered_lines_bounded(
+    lines_slice: list[str],
+    start_idx: int,
+    *,
+    max_line_chars: int = MAX_VIEW_LINE_CHARS,
+    max_total_chars: int = MAX_VIEW_OUTPUT_CHARS,
+) -> tuple[str, int, bool]:
+    """
+    Format `12 | text` lines while capping BOTH single-line length (e.g. minified JS/JSON)
+    and total tool payload size so `stdio` / HTTP MCP serialization never stalls.
+    Returns `(numbered_text, actual_end_line, hit_output_cap)`.
+    """
+    if not lines_slice:
+        return "", start_idx, False
+    est_end = start_idx + len(lines_slice) - 1
+    width = len(str(max(est_end, 1)))
+    rendered: list[str] = []
+    used_chars = 0
+    last_idx = start_idx - 1
+    hit_cap = False
+
+    for idx, raw_ln in enumerate(lines_slice, start=start_idx):
+        if len(raw_ln) > max_line_chars:
+            extra = len(raw_ln) - max_line_chars
+            disp = f"{raw_ln[:max_line_chars]} ... [+{extra} chars truncated on line]"
+        else:
+            disp = raw_ln
+        row = f"{idx:>{width}} | {disp}"
+        if rendered and (used_chars + len(row) + 1) > max_total_chars:
+            hit_cap = True
+            rendered.append(
+                f"{'...':>{width}} | [Output capped at {max_total_chars // 1024} KB to keep MCP response fast; "
+                f"continue from start_line={idx}]"
+            )
+            break
+        rendered.append(row)
+        used_chars += len(row) + 1
+        last_idx = idx
+
+    return "\n".join(rendered), max(start_idx, last_idx), hit_cap
 
 
 def _stream_large_file_or_binary_guard(
@@ -50,17 +109,20 @@ def _stream_large_file_or_binary_guard(
     start_line: int | None,
     end_line: int | None,
     max_lines: int,
+    budget_sec: float = 1.2,
 ) -> dict[str, Any]:
     """
-    Fast pre-`read_bytes()` handler for files exceeding `MAX_INLINE_TEXT_BYTES` (default 2 MiB):
-    - Binary files return instant `<1ms` metadata without reading payload bytes.
-    - Large text/log/CSV files stream ONLY the requested `[start_line..end_line]` slice within a 1.8s budget.
+    Chunk-bounded pre-`read_bytes()` handler for files exceeding `MAX_INLINE_TEXT_BYTES` (default 1 MiB):
+    - Binary files return `<1ms` metadata without reading payload bytes.
+    - Uses `fh.readline(65536)` so even a 500 MB single-line newline-free `.json`/`.js` reads only 64 KB (<2ms)!
     """
     mb_str = f"{size_bytes / (1024 * 1024):.1f} MB"
     cap_mb_str = f"{MAX_INLINE_TEXT_BYTES / (1024 * 1024):.1f} MB"
     with target.open("rb") as fh:
         head = fh.read(8192)
-    if b"\x00" in head[:4096] or decode_text_bytes(head) is None:
+
+    is_utf16_bom = head.startswith((b"\xff\xfe", b"\xfe\xff"))
+    if not is_utf16_bom and (b"\x00" in head[:4096] or decode_text_bytes(head[:4096]) is None):
         return {
             "path": rel,
             "is_binary": True,
@@ -73,7 +135,8 @@ def _stream_large_file_or_binary_guard(
             ),
         }
 
-    uses_crlf = b"\r\n" in head
+    enc_name = "utf-16" if is_utf16_bom else "utf-8"
+    uses_crlf = (b"\r\x00\n\x00" in head or b"\x00\r\x00\n" in head) if is_utf16_bom else (b"\r\n" in head)
     s = max(1, start_line or 1)
     cap = max(1, min(max_lines, 800))
     target_end = min(s + cap - 1, max(s, end_line)) if end_line is not None else (s + cap - 1)
@@ -81,33 +144,60 @@ def _stream_large_file_or_binary_guard(
     selected: list[str] = []
     line_idx = 0
     bytes_scanned = 0
-    max_scan_bytes = 32 * 1024 * 1024
-    deadline = time.monotonic() + 1.8
+    max_scan_bytes = 16 * 1024 * 1024
+    deadline = time.monotonic() + max(0.2, budget_sec)
     has_more = False
 
     with target.open("rb") as fh:
-        for raw_ln in fh:
-            line_idx += 1
-            bytes_scanned += len(raw_ln)
-            if s <= line_idx <= target_end:
-                selected.append(raw_ln.decode("utf-8", errors="replace").rstrip("\r\n"))
-            elif line_idx > target_end:
-                has_more = True
+        while True:
+            chunk = fh.readline(_READLINE_CHUNK_BYTES)
+            if not chunk:
                 break
-            if bytes_scanned >= max_scan_bytes or (line_idx % 2000 == 0 and time.monotonic() >= deadline):
+            bytes_scanned += len(chunk)
+            hit_newline = chunk.endswith(b"\n")
+            line_idx += 1
+
+            if s <= line_idx <= target_end:
+                txt_piece = chunk.decode(enc_name, errors="replace").rstrip("\r\n")
+                if not hit_newline:
+                    skipped_extra = 0
+                    while bytes_scanned < max_scan_bytes and time.monotonic() < deadline:
+                        tail = fh.readline(262144)
+                        if not tail:
+                            break
+                        bytes_scanned += len(tail)
+                        skipped_extra += len(tail)
+                        if tail.endswith(b"\n"):
+                            break
+                    head_keep = max(256, MAX_VIEW_LINE_CHARS - 96)
+                    txt_piece = (
+                        f"{txt_piece[:head_keep]} ... "
+                        f"[+{max(0, len(chunk) - head_keep) + skipped_extra} bytes omitted on giant single line]"
+                    )
+                selected.append(txt_piece)
+            elif not hit_newline:
+                while bytes_scanned < max_scan_bytes and time.monotonic() < deadline:
+                    tail = fh.readline(262144)
+                    if not tail:
+                        break
+                    bytes_scanned += len(tail)
+                    if tail.endswith(b"\n"):
+                        break
+
+            if line_idx >= target_end:
+                has_more = bool(fh.read(1))
+                break
+            if bytes_scanned >= max_scan_bytes or (line_idx % 1000 == 0 and time.monotonic() >= deadline):
                 has_more = True
                 break
 
     if not selected:
-        numbered = ""
-        s_out, e_out = (0, 0) if line_idx == 0 else (min(s, line_idx), line_idx)
+        numbered, s_out, e_out, hit_out_cap = "", (0 if line_idx == 0 else min(s, line_idx)), line_idx, False
     else:
         s_out = s
-        e_out = s + len(selected) - 1
-        width = len(str(max(e_out, 1)))
-        numbered = "\n".join(
-            f"{idx:>{width}} | {ln}" for idx, ln in enumerate(selected, start=s_out)
-        )
+        numbered, e_out, hit_out_cap = _format_numbered_lines_bounded(selected, s_out)
+        if hit_out_cap or e_out < (s + len(selected) - 1):
+            has_more = True
 
     return {
         "path": rel,
@@ -117,7 +207,7 @@ def _stream_large_file_or_binary_guard(
         "shown_start_line": s_out,
         "shown_end_line": e_out,
         "has_more_after": has_more,
-        "encoding": f"utf-8 (streamed, {mb_str})",
+        "encoding": f"{enc_name} (streamed, {mb_str})",
         "line_ending": "CRLF" if uses_crlf else "LF",
         "sha256": f"skipped({size_bytes}B)",
         "note": (
@@ -191,9 +281,20 @@ class FileOperationsMixin:
             return self._remote_view_file(sess, path, start_line, end_line, max_lines, stat_only)
         if stat_only:
             return self.stat_path(path, session_id=session_id)
+        unit_base, unit_spec, unit_ls, unit_le = split_doc_unit_selector(path)
         inline_base, inline_s, inline_e = _split_inline_line_slice(path)
         target = self.resolve_path(path, for_write=False, session_id=session_id)
-        if not target.exists() and inline_s is not None:
+        active_unit_spec: dict[str, Any] | None = None
+        if not target.exists() and unit_spec is not None:
+            cand_u = self.resolve_path(unit_base, for_write=False, session_id=session_id)
+            if cand_u.exists():
+                target = cand_u
+                active_unit_spec = unit_spec
+                if start_line is None and unit_ls is not None:
+                    start_line = unit_ls
+                if end_line is None and unit_le is not None:
+                    end_line = unit_le
+        if not target.exists() and active_unit_spec is None and inline_s is not None:
             cand = self.resolve_path(inline_base, for_write=False, session_id=session_id)
             if cand.exists():
                 target = cand
@@ -215,16 +316,43 @@ class FileOperationsMixin:
             }
 
         fstat = target.stat()
+        if _is_macos_dataless_cloud_file(fstat):
+            return {
+                "path": rel,
+                "is_binary": True,
+                "is_oversized": True,
+                "size_bytes": fstat.st_size,
+                "sha256": f"icloud-dataless({fstat.st_size}B)",
+                "note": (
+                    f"macOS iCloud Drive evicted file ({fstat.st_size / (1024 * 1024):.1f} MB) is not downloaded locally yet; "
+                    f"skipped blocking cloud download to prevent 20s MCP timeout. Run `brctl download {rel!r}` via execute_bash first."
+                ),
+            }
+
         ext_low = target.suffix.lower()
+        req_s = max(1, start_line or 1)
+        req_cap = max(1, min(max_lines, 800))
+        req_target_end = (
+            min(req_s + req_cap - 1, max(req_s, end_line))
+            if end_line is not None
+            else (req_s + req_cap - 1)
+        )
 
         # 0. Pre-`read_bytes()` fast paths for rich documents & oversized files (prevents 20s MCP client timeouts!)
         if ext_low in ALL_DOCUMENT_EXTENSIONS:
-            doc_view = render_document_file(target, ext_low, st=fstat, rel_hint=rel)
+            doc_view = render_document_file(
+                target,
+                ext_low,
+                st=fstat,
+                rel_hint=rel,
+                unit_spec=active_unit_spec,
+                target_end_line=req_target_end,
+            )
             if doc_view is not None:
                 all_lines = doc_view["lines"]
                 total_lines = len(all_lines)
-                s = max(1, start_line or 1)
-                max_lines = max(1, min(max_lines, 800))
+                s = req_s
+                max_lines = req_cap
                 if end_line is not None:
                     e = min(total_lines, max(s, end_line))
                     if e - s + 1 > max_lines:
@@ -236,11 +364,7 @@ class FileOperationsMixin:
                 else:
                     s = min(s, total_lines)
                     e = max(s, e)
-                    width = len(str(max(e, 1)))
-                    numbered = "\n".join(
-                        f"{idx:>{width}} | {line}"
-                        for idx, line in enumerate(all_lines[s - 1 : e], start=s)
-                    )
+                    numbered, e, _ = _format_numbered_lines_bounded(all_lines[s - 1 : e], s)
                 self._audit(
                     "view_file",
                     {
@@ -374,11 +498,9 @@ class FileOperationsMixin:
                 if total_lines == 0:
                     numbered, s, e = "", 0, 0
                 else:
-                    width = len(str(max(e, 1)))
-                    numbered = "\n".join(
-                        f"{idx:>{width}} | {line}"
-                        for idx, line in enumerate(all_lines[s - 1 : e], start=s)
-                    )
+                    s = min(s, total_lines)
+                    e = max(s, e)
+                    numbered, e, _ = _format_numbered_lines_bounded(all_lines[s - 1 : e], s)
                 self._audit(
                     "view_file",
                     {"path": rel, "kind": "ipynb", "cells": nb_view["cell_count"]},
@@ -472,12 +594,9 @@ class FileOperationsMixin:
             numbered = ""
             s, e = 0, 0
         else:
-            width = len(str(max(e, 1)))
-            selected = all_lines[s - 1 : e]
-            numbered = "\n".join(
-                f"{idx:>{width}} | {line}"
-                for idx, line in enumerate(selected, start=s)
-            )
+            s = min(s, total_lines)
+            e = max(s, e)
+            numbered, e, _ = _format_numbered_lines_bounded(all_lines[s - 1 : e], s)
 
         self._audit(
             "view_file",
@@ -518,6 +637,8 @@ class FileOperationsMixin:
         results: list[dict[str, Any]] = []
         succeeded = 0
         failed = 0
+        batch_deadline = time.monotonic() + 3.5
+        per_call_out_cap = max(8_192, MAX_VIEW_OUTPUT_CHARS // max(1, min(len(paths), 6)))
 
         for raw_p in paths:
             if not str(raw_p).strip():
@@ -534,11 +655,22 @@ class FileOperationsMixin:
                     failed += 1
                 results.append(item_r)
                 continue
+            unit_base, unit_spec, unit_ls, unit_le = split_doc_unit_selector(raw_str)
             inline_base, inline_s, inline_e = _split_inline_line_slice(raw_str)
             per_start: int | None = None
             per_end: int | None = None
+            active_unit_spec: dict[str, Any] | None = None
             target = self.resolve_path(raw_str, for_write=False, session_id=session_id)
-            if not target.exists() and inline_s is not None:
+            if not target.exists() and unit_spec is not None:
+                cand_u = self.resolve_path(unit_base, for_write=False, session_id=session_id)
+                if cand_u.exists():
+                    target = cand_u
+                    active_unit_spec = unit_spec
+                    if unit_ls is not None:
+                        per_start = max(1, unit_ls)
+                    if unit_le is not None:
+                        per_end = max(per_start or 1, unit_le)
+            if not target.exists() and active_unit_spec is None and inline_s is not None:
                 cand = self.resolve_path(inline_base, for_write=False, session_id=session_id)
                 if cand.exists():
                     target = cand
@@ -574,26 +706,65 @@ class FileOperationsMixin:
                 results.append({"path": rel, "ok": False, "error": str(exc)})
                 continue
 
+            if _is_macos_dataless_cloud_file(fstat):
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "is_oversized": True,
+                        "size_bytes": fstat.st_size,
+                        "sha256": f"icloud-dataless({fstat.st_size}B)",
+                        "note": "macOS iCloud evicted file; run `brctl download` via execute_bash first.",
+                    }
+                )
+                continue
+
             ext_low = target.suffix.lower()
+            rem_batch = batch_deadline - time.monotonic()
+            if rem_batch <= 0.15 and fstat.st_size > 256 * 1024:
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "is_oversized": True,
+                        "size_bytes": fstat.st_size,
+                        "sha256": f"deferred({fstat.st_size}B)",
+                        "note": "Batch read time budget (3.5s) reached; call `view_file` on this file individually.",
+                    }
+                )
+                continue
+
+            eff_start = per_start if per_start is not None else s_base
+            eff_target_end = (
+                min(eff_start + 799, max(eff_start, per_end))
+                if per_end is not None
+                else (eff_start + cap_lines - 1)
+            )
+
             if ext_low in ALL_DOCUMENT_EXTENSIONS:
-                doc_view = render_document_file(target, ext_low, st=fstat, rel_hint=rel)
+                doc_view = render_document_file(
+                    target,
+                    ext_low,
+                    st=fstat,
+                    budget_sec=min(2.2, max(0.3, rem_batch)),
+                    rel_hint=rel,
+                    unit_spec=active_unit_spec,
+                    target_end_line=eff_target_end,
+                )
                 if doc_view is not None:
                     all_lines = doc_view["lines"]
                     total_lines = len(all_lines)
                     if total_lines == 0:
                         numbered, s, e = "", 0, 0
                     else:
-                        eff_start = per_start if per_start is not None else s_base
                         s = min(eff_start, total_lines)
-                        e = (
-                            min(total_lines, max(s, per_end), s + 799)
-                            if per_end is not None
-                            else min(total_lines, s + cap_lines - 1)
-                        )
-                        width = len(str(max(e, 1)))
-                        numbered = "\n".join(
-                            f"{idx:>{width}} | {line}"
-                            for idx, line in enumerate(all_lines[s - 1 : e], start=s)
+                        e = min(total_lines, eff_target_end)
+                        numbered, e, _ = _format_numbered_lines_bounded(
+                            all_lines[s - 1 : e], s, max_total_chars=per_call_out_cap
                         )
                     succeeded += 1
                     results.append(
@@ -615,8 +786,36 @@ class FileOperationsMixin:
                     )
                     continue
 
+            if ext_low in IMAGE_MIME_BY_EXT and fstat.st_size > MAX_INLINE_IMAGE_BYTES:
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "size_bytes": fstat.st_size,
+                        "sha256": f"skipped({fstat.st_size}B)",
+                        "note": f"Image ({fstat.st_size / (1024 * 1024):.1f} MB) skipped in batch read; call view_file individually.",
+                    }
+                )
+                continue
+
+            if ext_low == ".ipynb" and fstat.st_size > MAX_INLINE_NOTEBOOK_BYTES:
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "is_oversized": True,
+                        "size_bytes": fstat.st_size,
+                        "sha256": f"skipped({fstat.st_size}B)",
+                        "note": f"Large notebook ({fstat.st_size / (1024 * 1024):.1f} MB) skipped in batch read; inspect via execute_bash.",
+                    }
+                )
+                continue
+
             if ext_low not in IMAGE_MIME_BY_EXT and ext_low != ".ipynb" and fstat.st_size > MAX_INLINE_TEXT_BYTES:
-                eff_start = per_start if per_start is not None else s_base
                 stream_item = _stream_large_file_or_binary_guard(
                     target,
                     rel,
@@ -624,6 +823,7 @@ class FileOperationsMixin:
                     start_line=eff_start,
                     end_line=per_end,
                     max_lines=cap_lines,
+                    budget_sec=min(1.0, max(0.25, rem_batch)),
                 )
                 stream_item["ok"] = True
                 succeeded += 1
@@ -741,15 +941,13 @@ class FileOperationsMixin:
             else:
                 eff_start = per_start if per_start is not None else s_base
                 s = min(eff_start, total_lines)
-                if per_end is not None:
-                    e = min(total_lines, max(s, per_end), s + 799)
-                else:
-                    e = min(total_lines, s + cap_lines - 1)
-                width = len(str(max(e, 1)))
-                selected = all_lines[s - 1 : e]
-                numbered = "\n".join(
-                    f"{idx:>{width}} | {line}"
-                    for idx, line in enumerate(selected, start=s)
+                e = (
+                    min(total_lines, max(s, per_end), s + 799)
+                    if per_end is not None
+                    else min(total_lines, s + cap_lines - 1)
+                )
+                numbered, e, _ = _format_numbered_lines_bounded(
+                    all_lines[s - 1 : e], s, max_total_chars=per_call_out_cap
                 )
 
             succeeded += 1
@@ -830,8 +1028,13 @@ class FileOperationsMixin:
 
             all_hits: list[dict[str, Any]] = []
             scanned_cnt = 0
+            sym_deadline = time.monotonic() + 5.0
             for fpath in sym_files:
+                if scanned_cnt > 0 and scanned_cnt % 25 == 0 and time.monotonic() >= sym_deadline:
+                    break
                 try:
+                    if fpath.stat().st_size > MAX_SCAN_SOURCE_FILE_BYTES:
+                        continue
                     raw_probe = fpath.read_bytes()
                 except OSError:
                     continue

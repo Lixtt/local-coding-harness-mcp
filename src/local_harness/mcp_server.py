@@ -29,9 +29,9 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.7.2) — Local & Remote-SSH IDE Operational Playbook:
+Local Coding Harness MCP (v0.7.3) — Local & Remote-SSH IDE Operational Playbook:
 1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
-2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`; `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx`, renders `.ipynb` cells, and inspects local or remote SSH images multimodally (`ImageContent`).
+2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` natively parses `.pdf` (`#page=N-M`) / `.pptx` (`#slide=N-M`) / `.docx` (`#para=N-M`) / `.xlsx` (`#sheet=N|Name`) inside a sub-3s OS-killed timeout sandbox, renders `.ipynb` cells, and inspects images multimodally (`ImageContent`).
 3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
 4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
 5. LOCAL & SSH TERMINALS: Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'` for one-off remote SSH commands) and `manage_task` to supervise interactive or background PTY jobs.
@@ -153,41 +153,44 @@ def build_mcp_server(
         )
     )
 
-    def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
-        try:
-            res = fn(**kwargs)
-            return format_tool_result(tool_name, res, output_format=resolved_format)
-        except HarnessError as err:
-            return json.dumps({"ok": False, "error": str(err)}, ensure_ascii=False)
-        except PermissionError as exc:
+    def _format_tool_exception(exc: BaseException, kwargs: dict[str, Any]) -> str:
+        if isinstance(exc, HarnessError):
+            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        if isinstance(exc, PermissionError):
             target_hint = str(kwargs.get("path") or kwargs.get("src") or ".")
             return json.dumps(
                 {"ok": False, "error": format_os_permission_error(exc, target_hint)},
                 ensure_ascii=False,
             )
-        except subprocess.TimeoutExpired as exc:
+        if isinstance(exc, subprocess.TimeoutExpired):
             return json.dumps(
                 {"ok": False, "error": f"Subprocess timed out after {exc.timeout}s."},
                 ensure_ascii=False,
             )
-        except UnicodeError as exc:
+        if isinstance(exc, UnicodeError):
             return json.dumps(
                 {"ok": False, "error": f"Unicode encoding/decoding error: {exc}"},
                 ensure_ascii=False,
             )
-        except OSError as exc:
+        if isinstance(exc, OSError):
             return json.dumps(
                 {"ok": False, "error": f"OS I/O error ({type(exc).__name__}): {exc}"},
                 ensure_ascii=False,
             )
+        return json.dumps(
+            {
+                "ok": False,
+                "error": f"Unexpected internal error ({type(exc).__name__}): {exc}",
+            },
+            ensure_ascii=False,
+        )
+
+    def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
+        try:
+            res = fn(**kwargs)
+            return format_tool_result(tool_name, res, output_format=resolved_format)
         except Exception as exc:
-            return json.dumps(
-                {
-                    "ok": False,
-                    "error": f"Unexpected internal error ({type(exc).__name__}): {exc}",
-                },
-                ensure_ascii=False,
-            )
+            return _format_tool_exception(exc, kwargs)
 
     # ------------------------------------------------------------------
     # Read-Only Exploration, Structural Intelligence & Git Review (7 tools)
@@ -225,7 +228,7 @@ def build_mcp_server(
         stat_only: bool = False,
         session_id: str = "default",
     ) -> str:
-        """Read 1-indexed line slices of source files, PDF/Office documents (PDF, PPTX, DOCX, XLSX), Jupyter Notebooks, local images (multimodal vision), directories, or metadata (`stat_only=True`). Preserves UTF-8/BOM/UTF-16/GB18030/CRLF metadata and registers the read-before-edit safety lock."""
+        """Read 1-indexed line slices of source files, PDF/Office documents (PDF `#page=1-5`, PPTX `#slide=1-10`, XLSX `#sheet=1`, DOCX `#para=1-60`), Jupyter Notebooks, local images (`ImageContent`), directories, or metadata (`stat_only=True`). Guarded by a sub-3s hard timeout sandbox."""
         try:
             res = engine.view_file(
                 path=path,
@@ -255,17 +258,8 @@ def build_mcp_server(
                 except Exception:
                     return hdr_text
             return format_tool_result("view_file", res, output_format=resolved_format)
-        except Exception:
-            return _run_safe(
-                "view_file",
-                engine.view_file,
-                path=path,
-                start_line=start_line,
-                end_line=end_line,
-                max_lines=max_lines,
-                stat_only=stat_only,
-                session_id=session_id,
-            )
+        except Exception as exc:
+            return _format_tool_exception(exc, {"path": path})
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def read_files(

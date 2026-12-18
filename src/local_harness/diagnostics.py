@@ -276,6 +276,8 @@ def run_local_diagnostics(
                         pass
                 continue
             try:
+                if fpath.stat().st_size > 2 * 1024 * 1024:
+                    continue
                 raw = fpath.read_bytes()
             except OSError:
                 continue
