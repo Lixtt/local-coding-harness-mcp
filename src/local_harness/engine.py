@@ -532,35 +532,54 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             harness_dir = sess.harness_dir
             active_sessions = list(self._sessions.keys())
 
+        from collections import deque
+
         max_tree_entries = max(10, min(int(max_tree_entries), 600))
         tree_entries: list[str] = []
         truncated = False
-        for root, dirs, files in os.walk(ws_root):
-            dirs[:] = sorted(
-                d
-                for d in dirs
-                if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".harness")
-            )
-            rel_root_str = format_posix_relpath(Path(root), ws_root)
+        bfs_queue: deque[Path] = deque([ws_root])
+        while bfs_queue and not truncated:
+            cur_dir = bfs_queue.popleft()
+            try:
+                children = list(os.scandir(cur_dir))
+            except OSError:
+                continue
+            rel_root_str = format_posix_relpath(cur_dir, ws_root)
             is_top = rel_root_str in ("", ".")
-            for d in dirs:
-                entry = f"{d}/" if is_top else f"{rel_root_str}/{d}/"
+            sub_dirs = sorted(
+                (
+                    e
+                    for e in children
+                    if e.is_dir(follow_symlinks=False)
+                    and e.name not in DEFAULT_IGNORED_DIRS
+                    and not e.name.startswith(".harness")
+                ),
+                key=lambda e: e.name,
+            )
+            sub_files = sorted(
+                (
+                    e
+                    for e in children
+                    if not e.is_dir(follow_symlinks=False)
+                    and e.name not in (".DS_Store", "Thumbs.db", "desktop.ini")
+                ),
+                key=lambda e: e.name,
+            )
+            for d_ent in sub_dirs:
+                entry = f"{d_ent.name}/" if is_top else f"{rel_root_str}/{d_ent.name}/"
                 tree_entries.append(entry)
+                bfs_queue.append(Path(d_ent.path))
                 if len(tree_entries) >= max_tree_entries:
                     truncated = True
                     break
             if truncated:
                 break
-            for fname in sorted(files):
-                if fname in (".DS_Store", "Thumbs.db", "desktop.ini"):
-                    continue
-                entry = fname if is_top else f"{rel_root_str}/{fname}"
+            for f_ent in sub_files:
+                entry = f_ent.name if is_top else f"{rel_root_str}/{f_ent.name}"
                 tree_entries.append(entry)
                 if len(tree_entries) >= max_tree_entries:
                     truncated = True
                     break
-            if truncated:
-                break
 
         git_summary = self._quick_git_summary(ws_root)
         project_ctx = discover_project_context(ws_root)

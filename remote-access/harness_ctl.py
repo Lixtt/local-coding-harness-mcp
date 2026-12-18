@@ -125,38 +125,42 @@ def fetch_json_or_status(
     bypass_proxy: bool = False,
     timeout: float = 6.0,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    handlers: list[Any] = [urllib.request.ProxyHandler({})] if bypass_proxy else []
-    opener = urllib.request.build_opener(*handlers)
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "LocalCodingHarness-Doctor/0.4",
-            "Accept": "application/json, text/event-stream",
-        },
-        method="GET",
-    )
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            raw = resp.read(16_384).decode("utf-8", errors="replace")
+    attempts = [True] if bypass_proxy else [False, True]
+    last_err: str | None = None
+    for no_proxy in attempts:
+        handlers: list[Any] = [urllib.request.ProxyHandler({})] if no_proxy else []
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "LocalCodingHarness-Doctor/0.5",
+                "Accept": "application/json, text/event-stream",
+            },
+            method="GET",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read(16_384).decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw) if raw.strip() else None
+                except ValueError:
+                    parsed = None
+                return status, parsed, None
+        except urllib.error.HTTPError as exc:
+            raw_err = ""
             try:
-                parsed = json.loads(raw) if raw.strip() else None
+                raw_err = exc.read(8192).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            try:
+                parsed_err = json.loads(raw_err) if raw_err.strip() else None
             except ValueError:
-                parsed = None
-            return status, parsed, None
-    except urllib.error.HTTPError as exc:
-        raw_err = ""
-        try:
-            raw_err = exc.read(8192).decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        try:
-            parsed_err = json.loads(raw_err) if raw_err.strip() else None
-        except ValueError:
-            parsed_err = None
-        return exc.code, parsed_err, None
-    except Exception as exc:
-        return None, None, f"{type(exc).__name__}: {exc}"
+                parsed_err = None
+            return exc.code, parsed_err, None
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+    return None, None, last_err
 
 
 def find_ssh_binary() -> str | None:
