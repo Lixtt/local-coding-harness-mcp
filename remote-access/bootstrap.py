@@ -30,6 +30,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ENV = PROJECT_ROOT / ".env"
 DEFAULT_RELAY = PROJECT_ROOT / "remote-access" / "relay.json"
 MODES = ("architect", "code_writer", "full")
+ANNOTATION_PROFILES = ("standard", "trusted")
 
 
 def _default_node_name() -> str:
@@ -77,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=MODES,
         default="code_writer",
         help="initial permission mode (default: code_writer)",
+    )
+    parser.add_argument(
+        "--annotation-profile",
+        choices=ANNOTATION_PROFILES,
+        default="standard",
+        help="MCP ToolAnnotations profile: 'standard' (default) or 'trusted' (client auto-approve)",
     )
     parser.add_argument(
         "--node-name",
@@ -160,6 +167,7 @@ def main(argv: list[str] | None = None) -> int:
             f"HARNESS_NODE_NAME={node_name}",
             f"HARNESS_WORKSPACE={workspace}",
             f"HARNESS_MODE={args.mode}",
+            f"HARNESS_ANNOTATION_PROFILE={args.annotation_profile}",
             "HARNESS_TRANSPORT=http",
             f"HARNESS_HOST={args.host}",
             f"HARNESS_PORT={args.port}",

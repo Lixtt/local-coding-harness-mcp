@@ -1,22 +1,26 @@
-"""Local Coding Harness MCP (v0.5.0) — Modular cross-platform coding agent harness package."""
+"""Local Coding Harness MCP (v0.5.1) — Modular cross-platform coding agent harness package."""
 
 from __future__ import annotations
 
 from .encoding import DecodedTextFile, decode_text_bytes, encode_text_bytes
 from .engine import CodingHarnessEngine
 from .exceptions import (
+    ANNOTATION_PROFILES,
     CATASTROPHIC_PATTERNS,
     CONTROL_SEQUENCES,
     DEFAULT_IGNORED_DIRS,
     HARNESS_VERSION,
+    IGNORED_METADATA_FILES,
     IS_MACOS,
     IS_WINDOWS,
     MAX_AUDIT_LOG_BYTES,
     MAX_SPILL_LOG_FILES,
+    AnnotationProfile,
     HarnessError,
     HarnessMode,
     OutputFormat,
     ShellName,
+    is_ignored_dir_name,
 )
 from .formatting import format_tool_result
 from .mcp_server import (
@@ -60,17 +64,21 @@ from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess
 
 __all__ = [
     "HARNESS_VERSION",
+    "ANNOTATION_PROFILES",
     "IS_WINDOWS",
     "IS_MACOS",
     "MAX_AUDIT_LOG_BYTES",
     "MAX_SPILL_LOG_FILES",
     "DEFAULT_IGNORED_DIRS",
+    "IGNORED_METADATA_FILES",
+    "is_ignored_dir_name",
     "CATASTROPHIC_PATTERNS",
     "CONTROL_SEQUENCES",
     "HarnessError",
     "HarnessMode",
     "ShellName",
     "OutputFormat",
+    "AnnotationProfile",
     "DecodedTextFile",
     "decode_text_bytes",
     "encode_text_bytes",

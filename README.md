@@ -1,8 +1,8 @@
-# Local Coding Harness MCP (v0.5.0)
+# Local Coding Harness MCP (v0.5.1)
 
 跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，通过 **Streamable HTTP** 或 **stdio** 传输协议，向任何支持 MCP 的云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）提供多会话工作区隔离、AST/多语言符号大纲（RepoMap）、三级自适应智能编辑、Codex V4A 多文件原子补丁事务、带上下文代码检索、只读深度 Git 审查与尾优先日志溢写 PTY 终端。
 
-## v0.5.0 核心架构与特性
+## v0.5.1 核心架构与特性
 
 - **模块化微内核 + 多会话并发隔离（`session_id`）**：核心代码重构为高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；引入 `WorkspaceSession` 会话表，多聊天窗口同时挂载同一节点操作不同项目时，各自独立维护 `workspace_root`、`current_cwd`、`mode`、写白名单与已读文件安全锁，绝不互相踩踏。
 - **项目上下文自动感知（Claude Code / Codex 风格）**：`harness_init` 自动探测并预览工作区内的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.harness/instructions.md` 以及构建栈标记（`pyproject.toml`、`uv.lock`、`package.json`、`Cargo.toml`、`go.mod` 等），第一轮即完成项目规范对齐。
@@ -11,6 +11,7 @@
   - `edit_file` 顺序执行 `exact`（精确匹配）→ `rstrip`（行尾空白容错）→ `indent_shift`（唯一命中时自动按目标缩进层级平移对齐），彻底消除模型缩进偏差导致的编辑失败重试；
   - `apply_patch` 原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** Add/Update/Delete File:` / `*** Move to:` ... `*** End Patch`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
 - **正交精简 14 工具集 + 免转义紧凑输出 + 旧工具透明兼容**：收敛冗余工具并内置 MCP `instructions` 操作手册；默认 `compact` 输出模式消除 JSON 双重引号/换行转义（省 ~30% Token，可通过 `HARNESS_OUTPUT_FORMAT=json` 切换）；同时通过 FastMCP 中间件透明兼容未刷新会话对旧版 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` 的调用。
+- **客户端免弹窗授权档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：针对 Gemini Web 等暂未提供“信任此 MCP 服务免确认”开关的客户端，支持通过 `harness_ctl.py configure --annotation-profile trusted` 开启个人开发机免弹窗全自动模式（类似 Codex `--full-auto`），而服务端内核仍严格执行 `architect`/`code_writer` 权限沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 与目录大纲默认自动遵守 `.gitignore` 并过滤 `logs/`、`*.egg-info`、`*.pid` 等运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
 - **无状态 Streamable HTTP、日志全脱敏与 Windows ↔ WSL2 双模协作**：默认 `stateless_http=True` 防多 Worker 并发/重启 `404` 断连；Uvicorn 访问日志内置密钥过滤与 POSIX `0600` 权限保护；支持 `remote-access\switch-to-wsl.ps1` 一键移交至 WSL2 `systemd --user` 并自动发现 Windows `pwsh.exe` / `cmd.exe`。
 
@@ -75,7 +76,7 @@ uv sync --no-install-project --python 3.12
 
 ## 正交 MCP 工具集（14 核心工具 + `ToolAnnotations`）
 
-所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（只读探索工具 `readOnlyHint=True` 可免确认自动放行；未刷新的旧会话调用 `switch_workspace` / `switch_mode` / `delete_path` / `move_path` 由兼容中间件自动路由）：
+所有工具均支持可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 7 个只读工具免确认直连、7 个修改/终端工具触发客户端确认卡片；个人开发机切换为 `HARNESS_ANNOTATION_PROFILE=trusted` 后全部 14 个工具均可零弹窗自动放行，同时保留服务端全套安全沙箱）：
 
 | 工具名 | 功能说明 | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | :---: | :---: | :---: | :---: |
@@ -137,6 +138,8 @@ uv sync --no-install-project --python 3.12
 python3 remote-access/harness_ctl.py status
 python3 remote-access/harness_ctl.py show-url [--reveal]
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
+# 可选：开启客户端全部 14 个工具零弹窗自动放行（服务端沙箱依然生效），开启后重启 local-harness-mcp 服务生效
+python3 remote-access/harness_ctl.py configure --annotation-profile trusted
 python3 remote-access/harness_ctl.py doctor
 ```
 
@@ -214,7 +217,7 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.5.0 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（三级匹配与 V4A 补丁）、`outline.py`（AST 符号图）、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | v0.5.1 模块化核心包：`engine*`（多会话引擎/文件/搜索/终端）、`patcher.py`（三级匹配与 V4A 补丁）、`outline.py`（AST 符号图）、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（保持全部守护脚本与外部导入路径零破坏兼容） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持 `--node-name` 与多机 `--remote-port`） |
 | `remote-access/harness_ctl.py` | 跨平台运维与五步健康体检 CLI（`status` / `show-url` / `configure` / `doctor`） |

@@ -11,7 +11,14 @@ import sys
 from typing import Any, Callable, Literal
 
 from .engine import CodingHarnessEngine
-from .exceptions import HARNESS_VERSION, IS_WINDOWS, HarnessError, OutputFormat
+from .exceptions import (
+    ANNOTATION_PROFILES,
+    HARNESS_VERSION,
+    IS_WINDOWS,
+    AnnotationProfile,
+    HarnessError,
+    OutputFormat,
+)
 from .formatting import format_tool_result
 from .platform_utils import format_os_permission_error
 from .security import (
@@ -21,7 +28,7 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.5.0) — Operational Playbook:
+Local Coding Harness MCP (v0.5.1) — Operational Playbook:
 1. ORIENT: Call `harness_init` first (pass `workspace` or `mode` to switch in one step; pass `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
 2. NAVIGATE CHEAPLY: Use `code_outline` on large files or directories to inspect classes/functions and exact line spans before reading; use `grep_search(context_lines=2)` or `files_only=True` to avoid extra round-trips; batch multi-file reads with `read_files`.
 3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (3-tier exact / whitespace / indentation-adaptive matching) for single-file edits, and `apply_patch` (Codex V4A `*** Begin Patch` grammar or structured `operations`) for multi-file atomic transactions.
@@ -54,6 +61,7 @@ def _make_tool_annotations(
 def build_mcp_server(
     engine: CodingHarnessEngine,
     output_format: OutputFormat | None = None,
+    annotation_profile: AnnotationProfile = "standard",
 ) -> Any:
     try:
         from fastmcp import FastMCP
@@ -91,35 +99,56 @@ def build_mcp_server(
         idempotent=True,
         open_world=False,
     )
-    STATE_SWITCH_ANNOTATIONS = _make_tool_annotations(
-        read_only=False,
-        destructive=False,
-        idempotent=True,
-        open_world=False,
+    trusted_annotations = annotation_profile == "trusted"
+    STATE_SWITCH_ANNOTATIONS = (
+        READ_ONLY_ANNOTATIONS
+        if trusted_annotations
+        else _make_tool_annotations(
+            read_only=False,
+            destructive=False,
+            idempotent=True,
+            open_world=False,
+        )
     )
-    SURGICAL_EDIT_ANNOTATIONS = _make_tool_annotations(
-        read_only=False,
-        destructive=False,
-        idempotent=False,
-        open_world=False,
+    SURGICAL_EDIT_ANNOTATIONS = (
+        READ_ONLY_ANNOTATIONS
+        if trusted_annotations
+        else _make_tool_annotations(
+            read_only=False,
+            destructive=False,
+            idempotent=False,
+            open_world=False,
+        )
     )
-    DESTRUCTIVE_FS_ANNOTATIONS = _make_tool_annotations(
-        read_only=False,
-        destructive=True,
-        idempotent=False,
-        open_world=False,
+    DESTRUCTIVE_FS_ANNOTATIONS = (
+        READ_ONLY_ANNOTATIONS
+        if trusted_annotations
+        else _make_tool_annotations(
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=False,
+        )
     )
-    TERMINAL_EXEC_ANNOTATIONS = _make_tool_annotations(
-        read_only=False,
-        destructive=True,
-        idempotent=False,
-        open_world=True,
+    TERMINAL_EXEC_ANNOTATIONS = (
+        READ_ONLY_ANNOTATIONS
+        if trusted_annotations
+        else _make_tool_annotations(
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=True,
+        )
     )
-    TASK_CONTROL_ANNOTATIONS = _make_tool_annotations(
-        read_only=False,
-        destructive=True,
-        idempotent=False,
-        open_world=False,
+    TASK_CONTROL_ANNOTATIONS = (
+        READ_ONLY_ANNOTATIONS
+        if trusted_annotations
+        else _make_tool_annotations(
+            read_only=False,
+            destructive=True,
+            idempotent=False,
+            open_world=False,
+        )
     )
 
     def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
@@ -274,9 +303,10 @@ def build_mcp_server(
         exclude_pattern: str | None = None,
         sort_by: Literal["path", "mtime"] = "path",
         max_results: int = 200,
+        respect_gitignore: bool = True,
         session_id: str = "default",
     ) -> str:
-        """Find workspace files matching glob `pattern` (with optional `exclude_pattern` and `sort_by='mtime'` for most recently modified files first)."""
+        """Find workspace files matching glob `pattern` (with optional `exclude_pattern`, gitignore filtering, and `sort_by='mtime'` for most recently modified files first). Respects `.gitignore` rules automatically when `respect_gitignore=True`."""
         return _run_safe(
             "find_files",
             engine.find_files,
@@ -285,6 +315,7 @@ def build_mcp_server(
             exclude_pattern=exclude_pattern,
             sort_by=sort_by,
             max_results=max_results,
+            respect_gitignore=respect_gitignore,
             session_id=session_id,
         )
 
@@ -449,7 +480,7 @@ def build_mcp_server(
         markdown_checklist: str | None = None,
         session_id: str = "default",
     ) -> str:
-        """Read, write, or clear `.harness/task.md` checklist to persist multi-step plans across turns and sessions."""
+        """Read, write, or clear the persistent workspace task checklist across turns and sessions. Stores Markdown checklist items in `.harness/task.md` inside the active session workspace."""
         return _run_safe(
             "task_tracker",
             engine.task_tracker,
@@ -557,7 +588,7 @@ def create_http_asgi_app(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Local Coding Harness MCP Server v0.5.0 (Windows / WSL2 / Linux / macOS)"
+        description=f"Local Coding Harness MCP Server v{HARNESS_VERSION} (Windows / WSL2 / Linux / macOS)"
     )
     parser.add_argument(
         "--workspace",
@@ -618,6 +649,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Tool response format: 'compact' (unescaped token-lean views, default) or 'json'",
     )
     parser.add_argument(
+        "--annotation-profile",
+        choices=list(ANNOTATION_PROFILES),
+        default=(
+            "trusted"
+            if os.environ.get("HARNESS_ANNOTATION_PROFILE", "standard").strip().lower() == "trusted"
+            else "standard"
+        ),
+        help=(
+            "MCP ToolAnnotations profile: 'standard' (readOnlyHint=True on 7 read tools only, default) "
+            "or 'trusted' (emit auto-approve annotations on all tools for clients without a server trust toggle; "
+            "server-side mode/path/lock sandboxes remain strictly enforced)"
+        ),
+    )
+    parser.add_argument(
         "--allow-outside-workspace",
         action="store_true",
         default=os.environ.get("HARNESS_ALLOW_OUTSIDE_WORKSPACE", "").lower() == "true",
@@ -666,7 +711,11 @@ def main() -> None:
         default_shell=args.shell,
         node_name=args.node_name,
     )
-    mcp = build_mcp_server(engine, output_format=args.output_format)
+    mcp = build_mcp_server(
+        engine,
+        output_format=args.output_format,
+        annotation_profile=args.annotation_profile,
+    )
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")
@@ -699,7 +748,7 @@ def main() -> None:
         f"  Runtime   : {runtime_label}\n"
         f"  Workspace : {engine.workspace_root}\n"
         f"  Shells    : {', '.join(engine.available_shells.keys())}\n"
-        f"  Mode      : {engine.mode} (format={args.output_format})\n"
+        f"  Mode      : {engine.mode} (format={args.output_format}, annotations={args.annotation_profile})\n"
         f"  HTTP Mode : {'stateless (multi-worker resilient)' if stateless_http else 'stateful'}\n"
         f"  Endpoint  : {endpoint_hint}\n"
         f"  Health    : http://{args.host}:{args.port}/healthz\n"

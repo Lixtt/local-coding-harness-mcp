@@ -1,4 +1,4 @@
-"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.0)."""
+"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.1)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,16 @@ from typing import Any, Callable
 from .engine_files import FileOperationsMixin
 from .engine_search_git import SearchAndGitMixin
 from .engine_terminal import TerminalAndTaskMixin
-from .exceptions import DEFAULT_IGNORED_DIRS, HARNESS_VERSION, IS_MACOS, IS_WINDOWS, MAX_AUDIT_LOG_BYTES, HarnessError, HarnessMode
+from .exceptions import (
+    HARNESS_VERSION,
+    IGNORED_METADATA_FILES,
+    IS_MACOS,
+    IS_WINDOWS,
+    MAX_AUDIT_LOG_BYTES,
+    HarnessError,
+    HarnessMode,
+    is_ignored_dir_name,
+)
 from .platform_utils import (
     detect_available_shells,
     detect_case_insensitive_fs,
@@ -551,8 +560,7 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     e
                     for e in children
                     if e.is_dir(follow_symlinks=False)
-                    and e.name not in DEFAULT_IGNORED_DIRS
-                    and not e.name.startswith(".harness")
+                    and not is_ignored_dir_name(e.name)
                 ),
                 key=lambda e: e.name,
             )
@@ -561,7 +569,8 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     e
                     for e in children
                     if not e.is_dir(follow_symlinks=False)
-                    and e.name not in (".DS_Store", "Thumbs.db", "desktop.ini")
+                    and e.name not in IGNORED_METADATA_FILES
+                    and not e.name.endswith(".pid")
                 ),
                 key=lambda e: e.name,
             )

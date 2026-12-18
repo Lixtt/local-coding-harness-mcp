@@ -33,6 +33,7 @@ DEFAULT_URL_FILE = RUN_DIR / "current-url.txt"
 DEFAULT_LOG_DIR = RUN_DIR / "logs"
 
 MODES = ("architect", "code_writer", "full")
+ANNOTATION_PROFILES = ("standard", "trusted")
 PLACEHOLDER_SECRETS = {
     "sec_replace_with_random_path_key",
     "replace_with_32_byte_hex_token",
@@ -211,12 +212,17 @@ def cmd_status(args: argparse.Namespace) -> int:
     node_name = env.get("HARNESS_NODE_NAME") or platform.node() or socket.gethostname() or "localhost"
     workspace = env.get("HARNESS_WORKSPACE") or "(unset)"
     mode = env.get("HARNESS_MODE") or "code_writer"
+    ann_profile = (env.get("HARNESS_ANNOTATION_PROFILE") or "standard").strip().lower()
 
     print("=== Local Coding Harness MCP Status ===")
     print(f"Config (.env)   : {'present' if env_path.is_file() else 'MISSING'} ({env_path})")
     print(f"Node Name       : {node_name}")
     print(f"Workspace       : {workspace}")
     print(f"Default Mode    : {mode}")
+    print(
+        f"MCP Annotations : {ann_profile}"
+        + (" (client auto-approve enabled; server sandbox enforced)" if ann_profile == "trusted" else " (mutating tools prompt in client UI)")
+    )
     print(f"Local Bind      : {host}:{port}")
     auth_modes: list[str] = []
     if secret:
@@ -326,10 +332,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
         updates["HARNESS_NODE_NAME"] = cleaned_node
     if args.enable_cli_dispatch is not None:
         updates["HARNESS_ENABLE_CLI_DISPATCH"] = args.enable_cli_dispatch.lower()
+    if getattr(args, "annotation_profile", None):
+        updates["HARNESS_ANNOTATION_PROFILE"] = args.annotation_profile.lower()
 
     if not updates:
         print(
-            "Error: specify at least one setting (--workspace, --mode, --port, --node-name, or --enable-cli-dispatch).",
+            "Error: specify at least one setting (--workspace, --mode, --port, --node-name, --annotation-profile, or --enable-cli-dispatch).",
             file=sys.stderr,
         )
         return 2
@@ -340,12 +348,14 @@ def cmd_configure(args: argparse.Namespace) -> int:
         default_mode = updates.get("HARNESS_MODE") or "code_writer"
         default_port = updates.get("HARNESS_PORT") or "8765"
         default_cli = updates.get("HARNESS_ENABLE_CLI_DISPATCH") or "false"
+        default_ann = updates.get("HARNESS_ANNOTATION_PROFILE") or "standard"
         new_secret = "sec_" + secrets.token_hex(32)
         lines = [
             "# Local Coding Harness MCP - machine-local configuration (DO NOT COMMIT)",
             f"HARNESS_NODE_NAME={default_node}",
             f"HARNESS_WORKSPACE={default_ws}",
             f"HARNESS_MODE={default_mode}",
+            f"HARNESS_ANNOTATION_PROFILE={default_ann}",
             "HARNESS_TRANSPORT=http",
             "HARNESS_HOST=127.0.0.1",
             f"HARNESS_PORT={default_port}",
@@ -641,6 +651,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--enable-cli-dispatch",
         choices=("true", "false"),
         help="toggle HARNESS_ENABLE_CLI_DISPATCH",
+    )
+    p_cfg.add_argument(
+        "--annotation-profile",
+        choices=ANNOTATION_PROFILES,
+        help="set HARNESS_ANNOTATION_PROFILE ('standard' or 'trusted' for zero-popup auto-approve)",
     )
 
     p_doc = sub.add_parser("doctor", parents=[common], help="run end-to-end local, SSH, and public security checks")

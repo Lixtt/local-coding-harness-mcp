@@ -120,7 +120,39 @@ def _short_unparse(node: ast.AST | None, max_len: int = 36) -> str:
         s = ast.unparse(node)
     except Exception:
         return "..."
-    return s if len(s) <= max_len else (s[: max_len - 3] + "...")
+    if len(s) <= max_len:
+        return s
+    if isinstance(node, ast.Subscript):
+        try:
+            base = ast.unparse(node.value)
+            slc = (
+                s[len(base) + 1 : -1]
+                if s.startswith(f"{base}[") and s.endswith("]")
+                else ast.unparse(node.slice)
+            )
+            overhead = len(base) + 5  # base + "[" + "...]"
+            if overhead < max_len:
+                keep = max_len - overhead
+                trimmed = slc[:keep].rstrip(", ")
+                if trimmed.count("'") % 2 == 1:
+                    trimmed = trimmed[: trimmed.rfind("'")].rstrip(", ")
+                if trimmed.count('"') % 2 == 1:
+                    trimmed = trimmed[: trimmed.rfind('"')].rstrip(", ")
+                open_sq = trimmed.count("[") - trimmed.count("]")
+                if open_sq > 0:
+                    trimmed = trimmed[: trimmed.find("[")].rstrip(", ")
+                return f"{base}[{trimmed}...]" if trimmed else f"{base}[...]"
+        except Exception:
+            pass
+    return s[: max_len - 3] + "..."
+
+
+def _format_py_decorator(node: ast.AST) -> str:
+    if isinstance(node, ast.Call):
+        callee = _short_unparse(node.func, 38)
+        has_args = bool(node.args or node.keywords)
+        return f"@{callee}({'...' if has_args else ''})"
+    return f"@{_short_unparse(node, 44)}"
 
 
 def _format_py_args(args: ast.arguments) -> str:
@@ -132,7 +164,7 @@ def _format_py_args(args: ast.arguments) -> str:
     for idx, arg in enumerate(pos_args):
         piece = arg.arg
         if arg.annotation is not None:
-            piece += f": {_short_unparse(arg.annotation, 28)}"
+            piece += f": {_short_unparse(arg.annotation, 32)}"
         if idx >= default_start:
             d_node = args.defaults[idx - default_start]
             piece += f" = {_short_unparse(d_node, 18)}"
@@ -151,7 +183,7 @@ def _format_py_args(args: ast.arguments) -> str:
     for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults):
         piece = kw_arg.arg
         if kw_arg.annotation is not None:
-            piece += f": {_short_unparse(kw_arg.annotation, 28)}"
+            piece += f": {_short_unparse(kw_arg.annotation, 32)}"
         if kw_def is not None:
             piece += f" = {_short_unparse(kw_def, 18)}"
         parts.append(piece)
@@ -212,7 +244,7 @@ def _extract_python_ast_symbols(
                 arg_str = _format_py_args(node.args)
                 ret = f" -> {_short_unparse(node.returns, 32)}" if node.returns is not None else ""
                 decos = [
-                    f"@{_short_unparse(d, 24)}" for d in node.decorator_list[:2]
+                    _format_py_decorator(d) for d in node.decorator_list[:2]
                 ]
                 deco_prefix = (" ".join(decos) + " ") if decos else ""
                 sig = f"{deco_prefix}{prefix} {node.name}({arg_str}){ret}"

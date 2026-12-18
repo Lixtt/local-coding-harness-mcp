@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .encoding import decode_text_bytes
-from .exceptions import DEFAULT_IGNORED_DIRS, HarnessError
+from .exceptions import IGNORED_METADATA_FILES, HarnessError, is_ignored_dir_name
 from .platform_utils import format_posix_relpath, parse_windows_wsl_unc_path, strip_windows_unc_prefix
 
 
@@ -230,6 +230,7 @@ class SearchAndGitMixin:
         exclude_pattern: str | None = None,
         sort_by: Literal["path", "mtime"] = "path",
         max_results: int = 200,
+        respect_gitignore: bool = True,
         session_id: str = "default",
     ) -> dict[str, Any]:
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
@@ -240,6 +241,7 @@ class SearchAndGitMixin:
             glob_pattern=pattern,
             exclude_pattern=exclude_pattern,
             limit=scan_limit,
+            respect_gitignore=respect_gitignore,
             session_id=session_id,
         )
 
@@ -298,6 +300,7 @@ class SearchAndGitMixin:
         glob_pattern: str | None = None,
         exclude_pattern: str | None = None,
         limit: int = 5000,
+        respect_gitignore: bool = True,
         session_id: str = "default",
     ) -> list[Path]:
         sess = self._get_session(session_id)
@@ -313,24 +316,80 @@ class SearchAndGitMixin:
                 )
             return fnmatch.fnmatch(fname, pat) or fnmatch.fnmatch(rel_str, pat)
 
-        for cur_root, dirs, files in os.walk(root):
-            dirs[:] = sorted(
-                d
-                for d in dirs
-                if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".harness")
-            )
-            for fname in sorted(files):
-                if fname in (".DS_Store", "Thumbs.db", "desktop.ini"):
-                    continue
-                full = Path(cur_root) / fname
-                rel_str = self._rel(full, session_id=session_id)
-                if norm_glob and norm_glob != "*" and not _matches(fname, rel_str, norm_glob):
-                    continue
-                if norm_excl and _matches(fname, rel_str, norm_excl):
-                    continue
-                results.append(full)
-                if len(results) >= limit:
+        def _accept_file(full: Path, fname: str) -> bool:
+            if fname in IGNORED_METADATA_FILES:
+                return False
+            rel_str = self._rel(full, session_id=session_id)
+            if norm_glob and norm_glob != "*" and not _matches(fname, rel_str, norm_glob):
+                return False
+            if norm_excl and _matches(fname, rel_str, norm_excl):
+                return False
+            return True
+
+        def _walk_os(start_dir: Path) -> None:
+            for cur_root, dirs, files in os.walk(start_dir):
+                dirs[:] = sorted(d for d in dirs if not is_ignored_dir_name(d))
+                for fname in sorted(files):
+                    full = Path(cur_root) / fname
+                    if not _accept_file(full, fname):
+                        continue
+                    results.append(full)
+                    if len(results) >= limit:
+                        return
+
+        is_wsl_unc = self.is_windows and parse_windows_wsl_unc_path(str(root)) is not None
+        if (
+            respect_gitignore
+            and not is_wsl_unc
+            and root.is_dir()
+            and shutil.which("git") is not None
+            and any((anc / ".git").exists() for anc in (root, *root.parents))
+        ):
+            try:
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-c",
+                        "core.quotepath=false",
+                        "-C",
+                        str(root),
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=5,
+                )
+                if proc.returncode == 0:
+                    entries = sorted(e for e in proc.stdout.split("\0") if e)
+                    for rel_entry in entries:
+                        rel_parts = Path(rel_entry).parts
+                        if any(is_ignored_dir_name(pt) for pt in rel_parts[:-1]):
+                            continue
+                        full = root / rel_entry
+                        if full.is_dir():
+                            if not is_ignored_dir_name(full.name):
+                                _walk_os(full)
+                                if len(results) >= limit:
+                                    return results
+                            continue
+                        if not full.is_file():
+                            continue
+                        if not _accept_file(full, full.name):
+                            continue
+                        results.append(full)
+                        if len(results) >= limit:
+                            return results
                     return results
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        _walk_os(root)
         return results
 
     # ------------------------------------------------------------------

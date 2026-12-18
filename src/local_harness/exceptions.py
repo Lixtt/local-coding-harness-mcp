@@ -9,13 +9,15 @@ from typing import Literal
 
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
-HARNESS_VERSION = "0.5.0"
+HARNESS_VERSION = "0.5.1"
 MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024
 MAX_SPILL_LOG_FILES = 24
 
 HarnessMode = Literal["architect", "code_writer", "full"]
 ShellName = Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"]
 OutputFormat = Literal["compact", "json"]
+AnnotationProfile = Literal["standard", "trusted"]
+ANNOTATION_PROFILES: tuple[str, ...] = ("standard", "trusted")
 
 
 class HarnessError(Exception):
@@ -41,7 +43,31 @@ DEFAULT_IGNORED_DIRS = {
     ".vscode",
     "bin",
     "obj",
+    "logs",
+    ".tox",
+    ".nox",
+    "htmlcov",
+    ".cache",
+    "coverage",
+    ".eggs",
+    ".gradle",
+    ".terraform",
 }
+
+IGNORED_METADATA_FILES = {
+    ".DS_Store",
+    "Thumbs.db",
+    "desktop.ini",
+}
+
+
+def is_ignored_dir_name(name: str) -> bool:
+    """Return True if a directory name is a transient/build/cache artifact excluded from default walks."""
+    return (
+        name in DEFAULT_IGNORED_DIRS
+        or name.startswith(".harness")
+        or name.endswith(".egg-info")
+    )
 
 CATASTROPHIC_PATTERNS = [
     # Unix / Linux / WSL2 catastrophic patterns

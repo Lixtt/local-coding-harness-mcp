@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Comprehensive test suite for v0.5.0 Antigravity / Codex / Claude-Code architecture & toolset."""
+"""Comprehensive test suite for v0.5.1 Antigravity / Codex / Claude-Code architecture & toolset."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import subprocess
@@ -90,9 +91,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.5.0")
+        self.assertEqual(HARNESS_VERSION, "0.5.1")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.5.0")
+        self.assertEqual(info_a["version"], "0.5.1")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -355,6 +356,132 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.assertFalse((self.ws_a / "src" / "legacy_moved.txt").exists())
         asyncio.run(mcp.call_tool("switch_mode", {"mode": "architect"}))
         self.assertEqual(self.engine.mode, "architect")
+
+    def test_08_v051_annotation_profiles_catalog_docstrings_outline_and_gitignore(self) -> None:
+        # 1. Every tool's sentence-1 catalog summary must be free of mid-sentence dot truncation
+        eng_full = CodingHarnessEngine(
+            workspace_root=self.ws_a,
+            default_mode="code_writer",
+            enable_cli_dispatch=True,
+        )
+        mcp_std = build_mcp_server(eng_full, annotation_profile="standard")
+        for tool in asyncio.run(mcp_std.list_tools()):
+            first_sentence = (tool.description or "").split(".")[0]
+            self.assertGreaterEqual(
+                len(first_sentence),
+                45,
+                f"Tool '{tool.name}' sentence-1 summary truncated early by internal period: {first_sentence!r}",
+            )
+            self.assertEqual(
+                first_sentence.count("`") % 2,
+                0,
+                f"Tool '{tool.name}' sentence-1 summary split inside backtick span: {first_sentence!r}",
+            )
+
+        # 2. `annotation_profile='trusted'` marks all tools readOnlyHint=True for popup-free client execution
+        #    while server-side `architect` mode STILL strictly rejects mutations!
+        mcp_trusted = build_mcp_server(eng_full, annotation_profile="trusted")
+        for tool in asyncio.run(mcp_trusted.list_tools()):
+            ro = getattr(tool.annotations, "read_only_hint", None)
+            if ro is None:
+                ro = getattr(tool.annotations, "readOnlyHint", None)
+            destr = getattr(tool.annotations, "destructive_hint", None)
+            if destr is None:
+                destr = getattr(tool.annotations, "destructiveHint", None)
+            self.assertTrue(ro, f"Expected readOnlyHint=True on '{tool.name}' in trusted profile")
+            self.assertFalse(destr, f"Expected destructiveHint=False on '{tool.name}' in trusted profile")
+
+        eng_full.switch_mode("architect")
+        denied_res = asyncio.run(
+            mcp_trusted.call_tool("write_file", {"path": "src/blocked.txt", "content": "nope"})
+        )
+        denied_blocks = denied_res.content if hasattr(denied_res, "content") else denied_res
+        denied_payload = json.loads(denied_blocks[0].text)
+        self.assertFalse(denied_payload["ok"])
+        self.assertIn("architect", denied_payload["error"])
+
+        # 3. `code_outline` renders call decorators as `@name(...)`, long `.setter` attributes intact,
+        #    and truncated `Literal[...]` annotations with balanced closing `]`
+        deco_sample = self.ws_a / "src" / "decorated.py"
+        deco_sample.write_text(
+            "from typing import Literal\n\n"
+            "class Box:\n"
+            "    @property\n"
+            "    def allowed_write_subpaths(self) -> list[str]:\n"
+            "        return []\n\n"
+            "    @allowed_write_subpaths.setter\n"
+            "    def allowed_write_subpaths(self, val: list[str]) -> None:\n"
+            "        pass\n\n"
+            "@mcp.tool(annotations=VERY_LONG_ANNOTATION_CONSTANT)\n"
+            "def act(action: Literal['stat', 'mkdir', 'copy', 'move', 'delete']) -> str:\n"
+            "    return action\n",
+            encoding="utf-8",
+        )
+        outline_res = self.engine.code_outline("src/decorated.py")
+        rendered = outline_res["rendered"]
+        self.assertIn("@allowed_write_subpaths.setter def allowed_write_subpaths", rendered)
+        self.assertIn("@mcp.tool(...) def act(", rendered)
+        self.assertIn("Literal['stat', 'mkdir'...]", rendered)
+
+        # 4. `.gitignore` filtering, `logs`/`*.egg-info` directory exclusion, and `.pid` tree filtering
+        (self.ws_a / ".gitignore").write_text("*.secret\nignored_out/\n", encoding="utf-8")
+        (self.ws_a / "api.secret").write_text("top-secret\n", encoding="utf-8")
+        (self.ws_a / "ignored_out").mkdir()
+        (self.ws_a / "ignored_out" / "gen.py").write_text("GEN = 1\n", encoding="utf-8")
+        (self.ws_a / "logs").mkdir()
+        (self.ws_a / "logs" / "server.pid").write_text("12345\n", encoding="utf-8")
+        (self.ws_a / "alpha.egg-info").mkdir()
+        (self.ws_a / "alpha.egg-info" / "PKG-INFO").write_text("Name: alpha\n", encoding="utf-8")
+        (self.ws_a / "orphan.pid").write_text("999\n", encoding="utf-8")
+
+        ff_default = self.engine.find_files()
+        self.assertNotIn("api.secret", ff_default["files"])
+        self.assertNotIn("ignored_out/gen.py", ff_default["files"])
+        self.assertNotIn("logs/server.pid", ff_default["files"])
+        self.assertNotIn("alpha.egg-info/PKG-INFO", ff_default["files"])
+
+        ff_no_gitignore = self.engine.find_files(respect_gitignore=False)
+        self.assertIn("api.secret", ff_no_gitignore["files"])
+        self.assertNotIn("logs/server.pid", ff_no_gitignore["files"])
+        self.assertNotIn("alpha.egg-info/PKG-INFO", ff_no_gitignore["files"])
+
+        tree_preview = self.engine.harness_init()["workspace_tree_preview"]
+        self.assertNotIn("logs/", tree_preview)
+        self.assertNotIn("alpha.egg-info/", tree_preview)
+        self.assertNotIn("orphan.pid", tree_preview)
+
+        # 5. `harness_ctl.py configure --annotation-profile trusted` & `server_runner.build_server_args`
+        for mod_name, rel_script in (
+            ("ctl_v051", "remote-access/harness_ctl.py"),
+            ("runner_v051", "remote-access/server_runner.py"),
+        ):
+            spec = importlib.util.spec_from_file_location(mod_name, str(REPO_ROOT / rel_script))
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            if mod_name == "ctl_v051":
+                ctl_mod = mod
+            else:
+                runner_mod = mod
+
+        env_tmp = self.base / ".env.test"
+        rc = ctl_mod.main(
+            [
+                "configure",
+                "--env-file",
+                str(env_tmp),
+                "--workspace",
+                str(self.ws_a),
+                "--annotation-profile",
+                "trusted",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        parsed_env = ctl_mod.parse_env_file(env_tmp)
+        self.assertEqual(parsed_env["HARNESS_ANNOTATION_PROFILE"], "trusted")
+        argv = runner_mod.build_server_args(Path(sys.executable), REPO_ROOT / "src/harness_server.py", parsed_env)
+        self.assertIn("--annotation-profile", argv)
+        self.assertEqual(argv[argv.index("--annotation-profile") + 1], "trusted")
 
 
 if __name__ == "__main__":

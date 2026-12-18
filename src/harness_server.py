@@ -8,7 +8,7 @@
 # ]
 # ///
 """
-Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.5.0)
+Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.5.1)
 =================================================================================
 Modular implementation resides in `src/local_harness/`. This entrypoint preserves
 100% CLI, service-runner (`src/harness_server.py`), and `from harness_server import ...`
@@ -26,17 +26,20 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from local_harness import (  # noqa: E402, F401
+    ANNOTATION_PROFILES,
     CATASTROPHIC_PATTERNS,
     CONTROL_SEQUENCES,
     DEFAULT_IGNORED_DIRS,
     HARNESS_VERSION,
     HAS_POSIX_PTY,
     HAS_WINPTY,
+    IGNORED_METADATA_FILES,
     IS_MACOS,
     IS_WINDOWS,
     MAX_AUDIT_LOG_BYTES,
     MAX_SPILL_LOG_FILES,
     MCP_SERVER_INSTRUCTIONS,
+    AnnotationProfile,
     BackgroundTask,
     CodingHarnessEngine,
     DecodedTextFile,
@@ -69,6 +72,7 @@ from local_harness import (  # noqa: E402, F401
     format_tool_result,
     get_wsl_automount_root,
     install_uvicorn_secret_redaction,
+    is_ignored_dir_name,
     is_path_within,
     main,
     parse_args,
