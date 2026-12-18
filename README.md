@@ -12,9 +12,9 @@
 | :--- | :--- | :--- | :---: | :--- |
 | **1. 本地 CLI / 桌面 IDE**（Claude Code、Gemini CLI、Codex、Cursor、Claude Desktop） | **`stdio` / 本机 `127.0.0.1`** | **0 元** · 无需任何公网隧道、无需账号 | 本机直连 | `python3 remote-access/bootstrap.py --workspace ~/code` 后运行 `python3 remote-access/harness_ctl.py client-config` |
 | **2. 网页 / 手机端远程**（Gemini Web、Claude Web、ChatGPT）— **零注册立刻体验** | **`cloudflare-quick`** | **0 元** · 免注册、免域名、免 VPS，仅装 `cloudflared` | 重启后变化 | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel cloudflare-quick` |
-| **3. 网页 / 手机端远程** — **既无 VPS 也无域名，想要永久固定 URL** | **`ngrok`（免费静态域名）** | **0 元** · 免 VPS、免买域名（ngrok 免费号送 1 个固定域名） | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel ngrok --public-base-url https://<你的免费名>.ngrok-free.app` |
-| **4. 网页 / 手机端远程** — **已装 Tailscale 或拥有自有域名（免买服务器）** | **`tailscale` / `cloudflare-named`** | **0 元** · 免 VPS（Tailscale Funnel 固定 `*.ts.net` 或 Cloudflare Zero Trust 托管域名） | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel tailscale` |
-| **5. 自有云服务器进阶**（国内低延迟直连 / 多台机器共用同一入口） | **`vps-ssh`（Caddy + SSH）** | 需自有 Linux VPS | **永久固定** | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel vps-ssh --ssh-target my-vps --public-base-url https://mcp.example.com` |
+| **3. 网页 / 手机端远程** — **既无 VPS 也无域名，希望重启后 URL 保持不变** | **`ngrok`（免费静态域名）** | **0 元** · 免 VPS、免买域名（当前免费套餐提供静态域名，配额与域名后缀以 ngrok 最新政策为准） | **通常固定**（取决于 ngrok 账号/政策） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel ngrok --public-base-url https://<你的免费静态域名>` |
+| **4. 网页 / 手机端远程** — **已装 Tailscale 或拥有自有域名（免买服务器）** | **`tailscale` / `cloudflare-named`** | **0 元** · 免 VPS（Tailscale Funnel 提供 `*.ts.net` 域名，或使用 Cloudflare Zero Trust 托管域名；以服务商政策为准） | **通常固定**（取决于服务商/自有域名） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel tailscale` |
+| **5. 自有云服务器进阶**（国内低延迟直连 / 多台机器共用同一入口） | **`vps-ssh`（Caddy + SSH）** | 需自有 Linux VPS（及解析到它的域名） | **固定**（自有 IP/域名不变时） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel vps-ssh --ssh-target my-vps --public-base-url https://mcp.example.com` |
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 

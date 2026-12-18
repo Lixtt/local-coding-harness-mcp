@@ -4,6 +4,8 @@
 
 > **安全边界提示**：暴露启用了 `code_writer` / `full` 档位与 `execute_bash` 的 MCP 端点等同于授予持有 URL 密钥者本机当前系统账户的远程执行权限。请务必阅读根目录 [`README.md`](../README.md) 的“安全边界”章节：不要公开或提交 `.env`、`tunnel.json`、`relay.json`、`ngrok.yml`、`current-url.txt`。
 
+> **验证范围说明**：本目录的自动化测试覆盖配置生成、命令构造、URL/日志解析与安全脱敏；Cloudflare Quick/Named、Tailscale Funnel、ngrok 等第三方服务的真实连通性仍取决于你的网络、客户端二进制版本和账号套餐，首次部署后请运行 `harness_ctl.py doctor` 实测。免费额度、域名后缀与可用性由第三方服务商调整，不代表项目保证永久可用。
+
 ## 1. 组件一览
 
 | 文件 | 作用 |
@@ -46,29 +48,29 @@ python3 remote-access/bootstrap.py --workspace ~/projects/demo --tunnel cloudfla
 python3 remote-access/harness_ctl.py show-url --reveal
 ```
 
-> 注：Quick Tunnel 无需注册账号，但每次重启隧道进程后 `https://<随机名>.trycloudflare.com` 域名会变化；若想重启后 URL 永不改变且依然不买 VPS，请用下方方式 2、3 或 4。
+> 注：Quick Tunnel 无需注册账号，但每次重启隧道进程后 `https://<随机名>.trycloudflare.com` 域名会变化。若希望重启后 URL 保持不变，可考虑下方方式 2、3 或 4；域名的长期可用性、配额和免费政策由对应服务商控制，并非项目能保证“永久”。
 
-### 方式 2：ngrok 免费固定域名（0 元 · 免 VPS · 免买域名 · URL 永久固定）
+### 方式 2：ngrok 静态域名（0 元 · 免 VPS · 免买域名 · 重启后 URL 通常不变）
 
-ngrok 免费账号在后台（Domains 页面）直接免费提供 **1 个永久固定的静态子域名**（形如 `https://your-static-name.ngrok-free.app`）：
+ngrok 免费账号可在后台（Domains 页面）获得静态子域名（域名后缀、数量、带宽和具体免费政策以 ngrok 当前套餐为准）：
 
 ```bash
 # 1. 安装 ngrok，并在初始化时保存 authtoken 与免费静态域名（token 仅保存在本机 0600 权限 .env 中）
 python3 remote-access/bootstrap.py \
   --workspace ~/projects/demo \
   --tunnel ngrok \
-  --public-base-url https://your-static-name.ngrok-free.app \
+  --public-base-url https://<你的静态域名> \
   --ngrok-authtoken <YOUR_NGROK_AUTHTOKEN>
 
 # 2. 启动后台双服务（Linux/WSL2 示例；Windows 执行 .\remote-access\install-windows-tasks.ps1 && .\remote-access\gateway.ps1 -Action Restart）
 ./scripts/install_systemd_user_service.sh
 
-# 3. 查看永久固定的客户端 MCP 连接 URL 并体检
+# 3. 查看客户端 MCP 连接 URL 并体检
 python3 remote-access/harness_ctl.py show-url --reveal
 python3 remote-access/harness_ctl.py doctor
 ```
 
-### 方式 3：Tailscale Funnel（0 元 · 免 VPS · 免买域名 · `*.ts.net` 永久固定 URL）
+### 方式 3：Tailscale Funnel（0 元 · 免 VPS · 免买域名 · 使用 `*.ts.net` 域名）
 
 如果你已经在用免费的 Tailscale，在 Tailscale 管理台开启 Funnel 权限后：
 
@@ -80,7 +82,7 @@ python3 remote-access/harness_ctl.py show-url --reveal
 
 `tunnel_runner.py` 会自动通过 `tailscale status --json` 识别本机 `https://<machine>.<tailnet>.ts.net` 域名并发布加密连接地址。
 
-### 方式 4：Cloudflare Named Tunnel（0 元免买 VPS · 自有域名永久固定 URL）
+### 方式 4：Cloudflare Named Tunnel（0 元免买 VPS · 自有域名固定 URL）
 
 如果你有一个托管在免费 Cloudflare DNS 下的域名（无需买任何 VPS 服务器），在 Cloudflare Zero Trust → Networks → Tunnels 创建一个 Tunnel，将 Public Hostname（如 `mcp.yourdomain.com`）指向 `http://127.0.0.1:8765`，复制 Tunnel Token：
 
@@ -121,7 +123,7 @@ python3 remote-access/harness_ctl.py doctor
 - 已存在 `.env` 时**绝不覆盖**既有 `HARNESS_URL_SECRET`（除非显式加 `--force`）；若仅传 `--node-name` 可在不轮换密钥的前提下更新节点标识。
 - 仅在本地使用、暂不配 VPS 时，省略 `--ssh-target` 与 `--public-base-url` 即可。
 
-## 3. 方案 A（推荐）：VPS + Caddy + SSH 反向隧道
+中继链路如下：
 
 ```text
 MCP Client (Gemini / Claude / ChatGPT / Cursor)
