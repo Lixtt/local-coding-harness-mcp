@@ -214,27 +214,55 @@ class CrossPlatformHarnessTests(unittest.TestCase):
                 default_mode="code_writer",
                 prefer_pipe_backend=prefer_pipe,
             )
-            py_exe = f'& "{sys.executable}"' if eng.is_windows else f'"{sys.executable}"'
-            sync_res = eng.execute_bash(f"{py_exe} -c \"print('UTF8_测试_' + str(6*7))\"")
-            self.assertEqual(sync_res["status"], "completed")
-            self.assertIn("UTF8_测试_42", sync_res["output"])
+            task_ids: list[str] = []
+            try:
+                py_exe = f'& "{sys.executable}"' if eng.is_windows else f'"{sys.executable}"'
+                sync_res = eng.execute_bash(f"{py_exe} -c \"print('UTF8_测试_' + str(6*7))\"")
+                self.assertEqual(sync_res["status"], "completed")
+                self.assertIn("UTF8_测试_42", sync_res["output"])
 
-            # Interactive prompt WITHOUT trailing newline — verifies unbuffered os.read works too!
-            bg = eng.execute_bash(
-                f"{py_exe} -u -c \"import sys; sys.stdout.write('PROMPT>'); sys.stdout.flush(); "
-                "line = sys.stdin.readline().strip(); print('GOT:' + line)\"",
-                wait_ms_before_async=250,
-            )
-            self.assertEqual(bg["status"], "running")
-            tid = bg["task_id"]
-            eng.manage_task("send_input", task_id=tid, input_text="WIN_WSL_LINUX\n")
-            time.sleep(0.35)
-            st = eng.manage_task("status", task_id=tid)
-            self.assertIn("GOT:WIN_WSL_LINUX", st["recent_output"])
+                # Interactive prompt WITHOUT trailing newline — verifies unbuffered os.read works too!
+                bg = eng.execute_bash(
+                    f"{py_exe} -u -c \"import sys; sys.stdout.write('PROMPT>'); sys.stdout.flush(); "
+                    "line = sys.stdin.readline().strip(); print('GOT:' + line)\"",
+                    wait_ms_before_async=250,
+                )
+                self.assertEqual(bg["status"], "running")
+                tid = bg["task_id"]
+                task_ids.append(tid)
+                eng.manage_task("send_input", task_id=tid, input_text="WIN_WSL_LINUX\n")
 
-            long_task = eng.execute_bash("sleep 20", wait_ms_before_async=150)
-            killed = eng.manage_task("kill", task_id=long_task["task_id"])
-            self.assertEqual(killed["status"], "killed")
+                # ConPTY/PowerShell startup can exceed a fixed sleep under load; poll until
+                # the echoed response arrives instead of assuming a single 0.35s window.
+                deadline = time.monotonic() + 10.0
+                st = eng.manage_task("status", task_id=tid)
+                while "GOT:WIN_WSL_LINUX" not in st["recent_output"] and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    st = eng.manage_task("status", task_id=tid)
+                self.assertIn("GOT:WIN_WSL_LINUX", st["recent_output"])
+
+                # Seeing the echoed line does not mean the PowerShell wrapper has exited yet.
+                # Wait for completion so its ConPTY handles release the temporary workspace.
+                deadline = time.monotonic() + 10.0
+                while st["status"] == "running" and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    st = eng.manage_task("status", task_id=tid)
+                self.assertEqual(st["status"], "completed")
+
+                long_task = eng.execute_bash("sleep 20", wait_ms_before_async=150)
+                self.assertEqual(long_task["status"], "running")
+                task_ids.append(long_task["task_id"])
+                killed = eng.manage_task("kill", task_id=long_task["task_id"])
+                self.assertEqual(killed["status"], "killed")
+            finally:
+                # Never leak background terminal processes after an assertion failure.
+                for task_id in task_ids:
+                    try:
+                        state = eng.manage_task("status", task_id=task_id)
+                        if state["status"] == "running":
+                            eng.manage_task("kill", task_id=task_id)
+                    except HarnessError:
+                        pass
 
     def test_07_read_before_edit_jail_and_asgi_auth(self) -> None:
         with self.assertRaises(HarnessError):
