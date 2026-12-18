@@ -242,7 +242,7 @@ python3 remote-access/harness_ctl.py doctor
 
 1. **`.env` 与密钥完整性**：工作区目录存在、端口合法、`HARNESS_URL_SECRET` / `HARNESS_AUTH_TOKEN` 非占位符且长度达标；
 2. **本机回环健康检查**：直连 `http://127.0.0.1:<HARNESS_PORT>/healthz`（自动绕过系统代理）确认服务存活并校验版本号与 `node_name`；
-3. **SSH 中继连通性**：若存在 `relay.json`，执行 `ssh -o BatchMode=yes <ssh_target> true` 验证免密连通；
+3. **隧道配置与依赖连通性**：按当前生效模式（`tunnel.json` 免 VPS 隧道 / `relay.json` VPS SSH 隧道 / 纯本机直连）校验对应二进制（`cloudflared`、`ngrok`、`tailscale` 或 `ssh -o BatchMode=yes <ssh_target> true`）与令牌完整性；
 4. **公网 `/healthz` 可达性与指纹收敛**：请求 `<public_base_url>/healthz`，确认公网仅返回最小化 `{"status": "ok"}`；
 5. **公网未授权拦截校验**：不带密钥请求 `<public_base_url>/mcp`，确认严格返回 **HTTP `401 Unauthorized`**。
 
@@ -300,9 +300,9 @@ mcp.example.com {
 
 此时两台机器的完整连接地址分别为 `https://mcp.example.com/win-a/<secret_A>/mcp` 和 `https://mcp.example.com/gpu-b/<secret_B>/mcp`，均可直接通过 `harness_ctl.py doctor` 五步体检！
 
-## 6. 方案 B（备用）：ngrok 隧道
+## 6. 附：独立 `ngrok_runner.py`（旧版单独运行脚本）
 
-当没有自有 VPS 时，可使用 ngrok 官方 Agent（二进制置于已忽略的 `tools/` 目录或系统 `PATH`）：
+推荐使用第 1–3 节统一的 `tunnel_runner.py` + `harness_ctl.py use-tunnel --provider ngrok`（无需手写 `ngrok.yml`，通过环境变量安全注入 `NGROK_AUTHTOKEN`）。若已有现成 `remote-access/ngrok.yml` 配置，也可单独运行旧版 `ngrok_runner.py`：
 
 ```powershell
 ngrok config add-authtoken <YOUR_NGROK_TOKEN> --config .\remote-access\ngrok.yml

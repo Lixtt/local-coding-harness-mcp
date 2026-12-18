@@ -55,7 +55,7 @@ if (-not (Test-Path -LiteralPath $Pythonw)) {
     throw "Missing $Pythonw. Create the venv with: uv sync --no-install-project --python 3.12"
 }
 if (-not (Test-Path -LiteralPath $ServerRunner)) { throw "Missing $ServerRunner" }
-if (-not (Test-Path -LiteralPath $RelayRunner)) { throw "Missing $RelayRunner" }
+if (-not (Test-Path -LiteralPath $TunnelRunner)) { throw "Missing $TunnelRunner" }
 if (-not (Test-Path -LiteralPath $EnvFile)) {
     throw 'Missing .env. Run: .venv\Scripts\python.exe remote-access\bootstrap.py --workspace D:\path\to\project'
 }
@@ -74,7 +74,7 @@ foreach ($RuntimeItem in @('relay.json', 'ngrok.yml', 'current-url.txt')) {
 # Smoothly stop and unregister legacy `LocalCodingHarnessGemini*` tasks before registering universal tasks
 Remove-LegacyTasks
 
-$ActiveTunnelScript = if (Test-Path -LiteralPath $TunnelFile) { $TunnelRunner } elseif (Test-Path -LiteralPath $RelayFile) { $RelayRunner } else { $TunnelRunner }
+$ActiveTunnelScript = $TunnelRunner
 if (-not ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile))) {
     Write-Host 'Note: Neither tunnel.json nor relay.json is present (local-only mode). Run `harness_ctl.py use-tunnel` anytime to enable Cloudflare/ngrok/Tailscale/VPS.' -ForegroundColor Yellow
 }

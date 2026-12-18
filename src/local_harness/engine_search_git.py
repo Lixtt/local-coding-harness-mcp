@@ -404,9 +404,16 @@ class SearchAndGitMixin:
             if fname in IGNORED_METADATA_FILES:
                 return False
             rel_str = self._rel(full, session_id=session_id)
-            if inc_compiled is not None and not _matches_compiled(fname, rel_str, inc_compiled):
+            rel_to_root = format_posix_relpath(full, root)
+            if inc_compiled is not None and not (
+                _matches_compiled(fname, rel_to_root, inc_compiled)
+                or _matches_compiled(fname, rel_str, inc_compiled)
+            ):
                 return False
-            if exc_compiled is not None and _matches_compiled(fname, rel_str, exc_compiled):
+            if exc_compiled is not None and (
+                _matches_compiled(fname, rel_to_root, exc_compiled)
+                or _matches_compiled(fname, rel_str, exc_compiled)
+            ):
                 return False
             return True
 

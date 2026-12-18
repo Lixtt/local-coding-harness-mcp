@@ -54,7 +54,7 @@ def load_env() -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key and (value != "" or key not in values):
+                if key:
                     # Explicit .env settings take effect on every supervisor reload cycle
                     values[key] = value
     return values

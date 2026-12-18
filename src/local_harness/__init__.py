@@ -1,4 +1,4 @@
-"""Local Coding Harness MCP (v0.6.1) — Modular cross-platform coding agent harness package."""
+"""Local Coding Harness MCP (v0.6.2) — Modular cross-platform coding agent harness package."""
 
 from __future__ import annotations
 
@@ -78,6 +78,15 @@ from .security import (
     install_uvicorn_secret_redaction,
 )
 from .session import FileReadRecord, WorkspaceSession, discover_project_context
+from .skills import (
+    GLOBAL_SKILL_SUBDIRS,
+    WORKSPACE_SKILL_SUBDIRS,
+    discover_installed_skills,
+    get_user_skill_roots,
+    invalidate_skill_cache,
+    parse_skill_frontmatter,
+    resolve_skill_virtual_path,
+)
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess
 
 __all__ = [
@@ -103,6 +112,13 @@ __all__ = [
     "FileReadRecord",
     "WorkspaceSession",
     "discover_project_context",
+    "GLOBAL_SKILL_SUBDIRS",
+    "WORKSPACE_SKILL_SUBDIRS",
+    "get_user_skill_roots",
+    "invalidate_skill_cache",
+    "parse_skill_frontmatter",
+    "discover_installed_skills",
+    "resolve_skill_virtual_path",
     "V4AHunk",
     "PatchOperation",
     "apply_adaptive_hunk",

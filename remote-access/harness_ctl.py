@@ -245,15 +245,21 @@ def resolve_public_base_url(
     url_secret: str,
     tunnel_file: Path | None = None,
 ) -> str | None:
+    skip_legacy_relay = False
     if tunnel_file is not None and tunnel_file.is_file():
         try:
             tcfg = json.loads(tunnel_file.read_text(encoding="utf-8-sig"))
+            provider = _normalize_tunnel_provider(str(tcfg.get("provider") or ""))
+            if provider in ("", "none", "local"):
+                return None
             pub_t = str(tcfg.get("public_base_url") or "").strip().rstrip("/")
             if pub_t:
                 return pub_t
+            if provider != "vps-ssh":
+                skip_legacy_relay = True
         except Exception:
             pass
-    if relay_file.is_file():
+    if not skip_legacy_relay and relay_file.is_file():
         try:
             cfg = json.loads(relay_file.read_text(encoding="utf-8-sig"))
             pub = str(cfg.get("public_base_url") or "").strip().rstrip("/")

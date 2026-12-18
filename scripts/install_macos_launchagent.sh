@@ -153,10 +153,9 @@ fi
 echo "[macOS launchd] Installed and started ${SERVER_LABEL}"
 
 INSTALL_RELAY="${WITH_RELAY}"
-RUNNER_SCRIPT="${REPO_ROOT}/remote-access/relay_runner.py"
+RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
 if [[ -f "${TUNNEL_CONFIG}" ]]; then
   INSTALL_RELAY=1
-  RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
 elif [[ -f "${RELAY_CONFIG}" ]]; then
   INSTALL_RELAY=1
 fi

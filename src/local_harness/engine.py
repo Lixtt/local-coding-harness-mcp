@@ -45,6 +45,7 @@ from .platform_utils import (
     translate_cross_platform_path,
 )
 from .session import FileReadRecord, WorkspaceSession, discover_project_context
+from .skills import get_user_skill_roots, resolve_skill_virtual_path
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask
 
 
@@ -276,10 +277,26 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             if not is_path_within(
                 candidate, workspace_root, windows_semantics=self.is_windows
             ):
-                raise HarnessError(
-                    f"Path '{raw_path}' resolves to '{candidate}', which is outside "
-                    f"workspace root '{workspace_root}'."
-                )
+                in_readonly_skill_dir = False
+                if not for_write:
+                    try:
+                        real_cand = candidate.resolve()
+                        if self.is_windows:
+                            real_cand = Path(strip_windows_unc_prefix(str(real_cand)))
+                    except OSError:
+                        real_cand = candidate
+                    skill_roots = get_user_skill_roots(
+                        is_wsl=self.is_wsl, wsl_mount_root=self.wsl_mount_root
+                    )
+                    in_readonly_skill_dir = any(
+                        is_path_within(real_cand, sroot, windows_semantics=self.is_windows)
+                        for sroot in skill_roots
+                    )
+                if not in_readonly_skill_dir:
+                    raise HarnessError(
+                        f"Path '{raw_path}' resolves to '{candidate}', which is outside "
+                        f"workspace root '{workspace_root}'."
+                    )
 
         if for_write:
             if mode == "architect":
@@ -314,6 +331,19 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             cwd = sess.current_cwd
             mode = sess.mode
             allowed_subs = list(sess.allowed_write_subpaths)
+
+        raw_str = str(raw_path).strip()
+        if raw_str.startswith("@skill:"):
+            if for_write:
+                raise HarnessError("Write denied: '@skill:...' virtual skill paths are read-only.")
+            v_target = resolve_skill_virtual_path(
+                raw_str,
+                ws_root,
+                is_wsl=self.is_wsl,
+                wsl_mount_root=self.wsl_mount_root,
+            )
+            if v_target is not None:
+                return v_target
 
         translated = translate_cross_platform_path(
             str(raw_path),
@@ -353,6 +383,19 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
             cwd = sess.current_cwd
             mode = sess.mode
             allowed_subs = list(sess.allowed_write_subpaths)
+
+        raw_str = str(raw_path).strip()
+        if raw_str.startswith("@skill:"):
+            if for_write:
+                raise HarnessError("Write denied: '@skill:...' virtual skill paths are read-only.")
+            v_target = resolve_skill_virtual_path(
+                raw_str,
+                ws_root,
+                is_wsl=self.is_wsl,
+                wsl_mount_root=self.wsl_mount_root,
+            )
+            if v_target is not None:
+                return v_target
 
         translated = translate_cross_platform_path(
             str(raw_path),
@@ -726,7 +769,11 @@ class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTas
                     break
 
         git_summary = self._quick_git_summary(ws_root)
-        project_ctx = discover_project_context(ws_root)
+        project_ctx = discover_project_context(
+            ws_root,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
 
         with self._tasks_lock:
             running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)

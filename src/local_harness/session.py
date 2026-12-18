@@ -9,6 +9,7 @@ from typing import Any
 
 from .encoding import decode_text_bytes
 from .exceptions import HarnessMode
+from .skills import discover_installed_skills
 
 INSTRUCTION_CANDIDATES = (
     "AGENTS.md",
@@ -86,6 +87,8 @@ def discover_project_context(
     *,
     max_preview_lines: int = 45,
     max_preview_chars: int = 2400,
+    is_wsl: bool = False,
+    wsl_mount_root: str = "/mnt",
 ) -> dict[str, Any]:
     """
     Auto-discover project instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, etc.)
@@ -123,7 +126,14 @@ def discover_project_context(
         except OSError:
             continue
 
+    installed_skills = discover_installed_skills(
+        ws_root,
+        is_wsl=is_wsl,
+        wsl_mount_root=wsl_mount_root,
+    )
+
     return {
         "detected_stack": detected_stack,
         "instruction_files": instruction_files,
+        "installed_skills": installed_skills,
     }

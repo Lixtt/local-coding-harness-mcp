@@ -650,6 +650,8 @@ class TerminalAndTaskMixin:
 
         env = os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
+        if sess.persistent_env:
+            env.update(sess.persistent_env)
         task_id = f"agent_{uuid.uuid4().hex[:8]}"
         rel_cwd = self._rel(sess.current_cwd, session_id=session_id)
         bg_task = self._spawn_backend_task(

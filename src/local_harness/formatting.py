@@ -91,6 +91,40 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         lines.append(f"\n=== Project Instructions: {doc['path']} ({doc['total_lines']}L{trunc_tag}) ===")
         lines.append(doc.get("preview") or "")
 
+    skills_info = pctx.get("installed_skills") or {}
+    skill_items = skills_info.get("skills") or []
+    if skill_items:
+        total_sk = skills_info.get("total_discovered", len(skill_items))
+        trunc_sk = f", showing {len(skill_items)}" if skills_info.get("truncated") else ""
+        lines.append(
+            f"\n=== Installed Agent Skills ({total_sk} discovered{trunc_sk}; read via view_file('@skill:<name>')) ==="
+        )
+        for sk in skill_items:
+            handle = sk.get("handle") or f"@skill:{sk['name']}"
+            bins_meta = sk.get("bins") or []
+            bin_tags: list[str] = []
+            for bm in bins_meta:
+                bname = bm.get("bin", "")
+                bstat = bm.get("status", "ok")
+                if bstat == "windows_pwsh":
+                    bin_tags.append(f"{bname}@pwsh")
+                elif bstat == "missing":
+                    bin_tags.append(f"{bname}:missing")
+                else:
+                    bin_tags.append(bname)
+            res_tags = sk.get("resources") or []
+            meta_parts: list[str] = []
+            if bin_tags:
+                meta_parts.append(f"bins: {', '.join(bin_tags)}")
+            if res_tags:
+                meta_parts.append("+".join(res_tags))
+            meta_part = f" [{'; '.join(meta_parts)}]" if meta_parts else ""
+            desc = (sk.get("description") or "").strip()
+            if len(desc) > 96:
+                desc = desc[:93].rstrip() + "..."
+            desc_part = f" — {desc}" if desc else ""
+            lines.append(f"- {handle}{meta_part}{desc_part}")
+
     tree = res.get("workspace_tree_preview") or []
     trunc_tree = " (truncated)" if res.get("workspace_tree_truncated") else ""
     lines.append(f"\n=== Workspace Tree ({len(tree)} entries{trunc_tree}) ===")

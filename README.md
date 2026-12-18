@@ -1,6 +1,6 @@
-# Local Coding Harness MCP (v0.6.1)
+# Local Coding Harness MCP (v0.6.2)
 
-> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code** in **13 orthogonal tools**: per-session workspace/cwd/env isolation (`session_id`), workspace-wide symbol definition jump (`code_outline(symbol=...)`) & AST RepoMaps, native `.pdf` / `.pptx` / `.docx` / `.xlsx` document parsing, Jupyter `.ipynb` cell reading/editing & multimodal local image vision (`ImageContent`), 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, and tail-priority PTY terminals (`ConPTY` / `POSIX PTY`). Works **locally with zero tunnel** (`stdio` / `127.0.0.1`), **remotely with zero VPS** (**Cloudflare Quick/Named Tunnel**, **ngrok free static domain**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) local coding agent harness over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **Antigravity, OpenAI Codex, and Claude Code** in **13 orthogonal tools**: per-session workspace/cwd/env isolation (`session_id`), auto-discovery of local Agent Skills (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`, `~/.cursor/skills`) & user CLI toolchains (`nvm`, `pnpm`, `bun`, `cargo`, `uv`, `lark-cli`), workspace-wide symbol definition jump (`code_outline(symbol=...)`) & AST RepoMaps, hardened `.pdf` / `.pptx` / `.docx` / `.xlsx` document parsing, Jupyter `.ipynb` cell reading/editing & multimodal local image vision (`ImageContent`), 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), smart `**/` & `{a,b}` `.gitignore`-aware `find_files`, context-rich `grep_search`, read-only `git_inspect`, and tail-priority PTY terminals (`ConPTY` / `POSIX PTY`). Works **locally with zero tunnel** (`stdio` / `127.0.0.1`), **remotely with zero VPS** (**Cloudflare Quick/Named Tunnel**, **ngrok free static domain**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE); see [`SECURITY.md`](SECURITY.md) before exposing remote tunnels.
 
 跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，既支持**纯本机零公网直连**，也内置**免买 VPS 的多种免费公网 HTTPS 隧道守护**（Cloudflare Tunnel、ngrok 免费固定域名、Tailscale Funnel）与自有 VPS 反向隧道方案，让任何云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）开箱即用。
 
@@ -18,10 +18,10 @@
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 
-## v0.6.1 核心架构与特性
+## v0.6.2 核心架构与特性
 
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
-- **项目上下文自动感知（Claude Code / Codex 风格）**：`harness_init` 自动探测并预览工作区内的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.harness/instructions.md` 以及构建栈标记（`pyproject.toml`、`uv.lock`、`package.json`、`Cargo.toml`、`go.mod` 等），第一轮即完成项目规范对齐。
+- **项目上下文 + 本机 Agent Skills 与用户 CLI 工具链自动感知**：`harness_init` 第一轮自动探测工作区 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、构建栈标记，以及本机已安装的 **Agent Skills**（工作区与用户目录下的 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills`、`.cursor/skills`）；在保持工作区写入沙箱隔离的前提下，允许跨工作区只读查阅技能 `SKILL.md` / `references/*`，并自动把 `nvm`、`pnpm`、`bun`、`cargo`、`go`、`conda`、`~/.local/bin` 等用户 CLI 目录注入后台守护进程 `PATH`。
 - **全库符号定义直达（`code_outline(symbol=...)`）、分文件切片读取与模糊路径纠错**：`code_outline` 既能提取单文件/整目录 AST 符号图，也能通过 `symbol="ClassName.method"` 毫秒级跨全库直达类/函数定义行并附带 5 行源码预览；`read_files` 支持 `["src/a.py:40-120", "exp.ipynb:1-60"]` 单次跨文件精准切片；路径拼写偏差时自动给出 `Did you mean: ...?` 提示；`find_files` 原生支持 `**/` 与 `{py,ts}` 通配符。
 - **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（零新增工具）**：
   - `view_file` / `read_files` 原生解析 **`.pdf`**（逐页文本 + 元数据 + 扫描件识别）、**`.pptx`**（按放映顺序提取每页标题、层级要点、表格与演讲者备注）、**`.docx`**（标题层级、列表与内联 Markdown 表格）与 **`.xlsx`**（多工作表共享字符串与列对齐表格），支持 `paper.pdf:1-120` 分页行切片与 SHA-256 内存缓存；
@@ -34,6 +34,16 @@
 - **注解权限档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 将全部 13 个工具标记为 `readOnlyHint=true`（供开启“自动运行只读工具”的本地 IDE 客户端免弹窗调用；Gemini / Claude 网页端等按 MCP 规范将远程注解视为非可信提示的客户端，需在刷新连接器后在客户端连接器设置中开启“始终允许 / Always allow”）；服务端始终严格执行 `architect`/`code_writer` 沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
 - **无状态 Streamable HTTP、日志全脱敏与 Windows ↔ WSL2 双模协作**：默认 `stateless_http=True` 防多 Worker 并发/重启 `404` 断连；Uvicorn 访问日志内置密钥过滤与 POSIX `0600` 权限保护；支持 `remote-access\switch-to-wsl.ps1` 一键移交至 WSL2 `systemd --user` 并自动发现 Windows `pwsh.exe` / `cmd.exe`。
+
+## 复用本机已安装的 Agent Skills 与终端 CLI 工具（如 `lark-cli`、`gh` 等）
+
+通过 MCP 接入网页端客户端（Gemini Web、Claude Web、ChatGPT）或本地客户端时，无需把本机技能重复上传到各个云端平台，服务采用与 Claude Code / Codex 一致的**渐进式技能加载 + 本机终端执行**闭环：
+
+1. **首轮自动建立技能索引（`harness_init`）**：按 `工作区技能目录` → `~/.agents/skills` → `~/.claude/skills` → `~/.codex/skills` → `~/.gemini/skills` → `~/.cursor/skills`（可通过环境变量 `HARNESS_SKILL_DIRS` 追加自定义目录）扫描所有 `SKILL.md` 的 YAML Frontmatter，仅向模型输出技能名、路径、简短描述与依赖二进制（`requires.bins`）状态，零正文 Token 浪费。
+2. **`@skill:<name>` 跨平台虚拟路径只读直达（`view_file` / `read_files` / `find_files`）**：当任务命中某个技能（例如飞书 `lark-doc`、`lark-im` 或量化研究技能）时，模型无需切走当前代码仓库工作区、也无需关心技能具体装在哪个平台的隐藏目录，直接调用 `view_file("@skill:lark-doc")` 或 `view_file("@skill:lark-doc/references/lark-doc-fetch.md")` 即可按需渐进读取（服务端仅对受信任技能目录开放 `for_write=False` 只读访问，任何写入、`..` 逃逸或越界符号链接均被严格拦截）。
+3. **直接调用用户终端 CLI 工具（`execute_bash`）**：
+   - **纯 Linux / macOS / 原生 Windows**：后台守护进程启动时 `enrich_service_path()` 会自动将 `~/.nvm/versions/node/<最新>/bin`、`~/.local/share/pnpm`、`~/.bun/bin`、`~/.volta/bin`、`~/.npm-global/bin`、`~/.local/bin`、`~/bin`、`~/.cargo/bin`、`~/go/bin`、`~/miniconda3/bin`、Homebrew 等目录加入 `PATH`，因此通过 `npm -g` / `uv tool` / `cargo` 安装的 `lark-cli`、`gh`、`claude`、`codex` 等工具可直接在 `execute_bash` 中调用并复用本机登录态。
+   - **WSL2 + Windows 混合安装场景**：若 Harness 运行在 WSL2，而某个 CLI（如 `lark-cli`）安装在 Windows 侧并已完成 Windows 登录授权，`harness_init` 会自动将其标记为 `[bins: lark-cli@pwsh]`，模型调用 `execute_bash(command="lark-cli ...", shell="pwsh")` 即可走原生 Windows PowerShell + Windows 登录凭据毫秒级执行；也可在 WSL2 内执行 `npm install -g @larksuite/cli` 获得纯 Linux 原生调用体验。
 
 ## ⚠️ 安全边界（必读）
 

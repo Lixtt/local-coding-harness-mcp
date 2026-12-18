@@ -115,7 +115,7 @@ After=network.target
 [Service]
 Type=simple
 WorkingDirectory=${REPO_ROOT}
-Environment="PATH=${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PATH=${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
 ExecStart=${PYTHON_BIN} ${REPO_ROOT}/remote-access/server_runner.py
 Restart=always
 RestartSec=3
@@ -125,10 +125,9 @@ WantedBy=default.target
 EOF
 
 INSTALL_RELAY="${WITH_RELAY}"
-RUNNER_SCRIPT="${REPO_ROOT}/remote-access/relay_runner.py"
+RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
 if [[ -f "${TUNNEL_CONFIG}" ]]; then
   INSTALL_RELAY=1
-  RUNNER_SCRIPT="${REPO_ROOT}/remote-access/tunnel_runner.py"
 elif [[ -f "${RELAY_CONFIG}" ]]; then
   INSTALL_RELAY=1
 fi
@@ -143,7 +142,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${REPO_ROOT}/remote-access
-Environment="PATH=${HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PATH=${HOME}/.local/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
 ExecStart=${PYTHON_BIN} ${RUNNER_SCRIPT}
 Restart=always
 RestartSec=5

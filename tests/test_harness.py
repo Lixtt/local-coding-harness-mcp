@@ -249,7 +249,8 @@ class CrossPlatformHarnessTests(unittest.TestCase):
                     st = eng.manage_task("status", task_id=tid)
                 self.assertEqual(st["status"], "completed")
 
-                long_task = eng.execute_bash("sleep 20", wait_ms_before_async=150)
+                py_sleep_cmd = f'"{sys.executable}" -c "import time; time.sleep(20)"'
+                long_task = eng.execute_bash(py_sleep_cmd, wait_ms_before_async=150)
                 self.assertEqual(long_task["status"], "running")
                 task_ids.append(long_task["task_id"])
                 killed = eng.manage_task("kill", task_id=long_task["task_id"])
@@ -302,7 +303,21 @@ class CrossPlatformHarnessTests(unittest.TestCase):
 
         # 1. Verify inode-backed read-before-edit works across symlink aliases (like macOS /var -> /private/var)
         alias_dir = self.root / "alias_app"
-        os.symlink(self.root / "app", alias_dir)
+        try:
+            os.symlink(self.root / "app", alias_dir, target_is_directory=True)
+        except OSError:
+            if os.name == "nt":
+                # Non-admin Windows without Developer Mode blocks symlinks (WinError 1314)
+                # but allows unprivileged NTFS directory junctions (`mklink /J`).
+                j_proc = subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(alias_dir), str(self.root / "app")],
+                    capture_output=True,
+                    text=True,
+                )
+                if j_proc.returncode != 0:
+                    self.skipTest(f"Neither symlink nor NTFS junction permitted: {j_proc.stderr}")
+            else:
+                raise
 
         self.engine.view_file("app/calc.py")
         # Editing through symlink alias must recognize the same underlying (st_dev, st_ino) read lock!
@@ -333,6 +348,35 @@ class CrossPlatformHarnessTests(unittest.TestCase):
             # Git Bash on Windows needs forward-slash drive paths; POSIX is unchanged.
             chk = subprocess.run([bash_exe, "-n", sh.as_posix()], capture_output=True, text=True)
             self.assertEqual(chk.returncode, 0, f"Syntax error in {sh}: {chk.stderr}")
+
+        # 4. Syntax-validate all PowerShell (.ps1) scripts when pwsh/powershell is installed
+        import shutil as _shutil
+
+        pwsh_bin = _shutil.which("pwsh") or _shutil.which("powershell")
+        if pwsh_bin:
+            ps1_files = (
+                list((repo_root / "remote-access").glob("*.ps1"))
+                + list((repo_root / "scripts").glob("*.ps1"))
+                + list((repo_root / "bridges").glob("*.ps1"))
+                + list((repo_root / "tunnels").glob("*.ps1"))
+            )
+            self.assertGreaterEqual(len(ps1_files), 5)
+            ps_check_cmd = (
+                "$ErrorActionPreference='Stop'; "
+                "foreach ($f in $args) { "
+                "$t=$null; $e=$null; "
+                "[void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$t, [ref]$e); "
+                "if ($e -and $e.Count -gt 0) { Write-Error ($e | Out-String); exit 1 } "
+                "}"
+            )
+            # Only invoke native PowerShell parser when paths are directly accessible (native OS, not WSL without path translation)
+            if os.name == "nt" or not str(pwsh_bin).lower().endswith(".exe"):
+                p_chk = subprocess.run(
+                    [pwsh_bin, "-NoLogo", "-NoProfile", "-Command", ps_check_cmd, *(str(p) for p in ps1_files)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(p_chk.returncode, 0, f"PowerShell syntax error: {p_chk.stderr}")
 
 
 if __name__ == "__main__":

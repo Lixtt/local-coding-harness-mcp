@@ -31,22 +31,86 @@ def strip_ansi_sequences(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
 
 
+def _semver_sort_key(version_dir_name: str) -> tuple[int, ...]:
+    nums = [int(tok) for tok in re.findall(r"\d+", version_dir_name)]
+    return tuple(nums) if nums else (0,)
+
+
 def enrich_service_path() -> None:
-    """Ensure Homebrew (/opt/homebrew, /usr/local) and user bins (~/.local/bin, ~/.cargo/bin) are on PATH."""
+    """
+    Ensure user CLI toolchains (nvm, fnm, volta, mise, asdf, pnpm, bun, npm-global, cargo, go,
+    uv/pipx ~/.local/bin, conda, Homebrew/Linuxbrew) and WSL2 Windows system interop are on PATH
+    even when running inside a non-login background daemon (`systemd --user`, `launchd`, `stdio`).
+    """
     if IS_WINDOWS:
         return
-    home = str(Path.home())
-    candidates = [
+    home_path = Path.home()
+    home = str(home_path)
+
+    # Discover latest nvm Node.js bin if installed (`~/.nvm/versions/node/vX.Y.Z/bin`)
+    nvm_bins: list[str] = []
+    nvm_root = Path(os.environ.get("NVM_DIR") or (home_path / ".nvm")) / "versions" / "node"
+    if nvm_root.is_dir():
+        try:
+            ver_dirs = sorted(
+                (p for p in nvm_root.iterdir() if p.is_dir()),
+                key=lambda p: _semver_sort_key(p.name),
+                reverse=True,
+            )
+            for vd in ver_dirs[:2]:
+                bdir = vd / "bin"
+                if bdir.is_dir():
+                    nvm_bins.append(str(bdir))
+        except OSError:
+            pass
+
+    prepend_candidates = [
+        f"{home}/.local/bin",
+        f"{home}/bin",
+        *nvm_bins,
+        f"{home}/.local/share/mise/shims",
+        f"{home}/.asdf/shims",
+        f"{home}/.volta/bin",
+        f"{home}/.fnm/current/bin",
+        f"{home}/.local/share/pnpm",
+        f"{home}/.bun/bin",
+        f"{home}/.npm-global/bin",
+        f"{home}/.yarn/bin",
+        f"{home}/.cargo/bin",
+        f"{home}/go/bin",
+        f"{home}/.kimi-code/bin",
+        f"{home}/miniconda3/bin",
+        f"{home}/miniconda3/condabin",
+        f"{home}/anaconda3/bin",
         "/opt/homebrew/bin",
         "/opt/homebrew/sbin",
+        "/home/linuxbrew/.linuxbrew/bin",
         "/usr/local/bin",
-        f"{home}/.local/bin",
-        f"{home}/.cargo/bin",
     ]
-    current = os.environ.get("PATH", "").split(os.pathsep)
-    prepend = [c for c in candidates if c not in current and os.path.isdir(c)]
-    if prepend:
-        os.environ["PATH"] = os.pathsep.join(prepend + current)
+    current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen = set(current)
+    prepend: list[str] = []
+    for cand in prepend_candidates:
+        if cand not in seen and os.path.isdir(cand):
+            prepend.append(cand)
+            seen.add(cand)
+
+    append: list[str] = []
+    is_wsl, _ = detect_wsl2()
+    if is_wsl:
+        mnt = get_wsl_automount_root().rstrip("/")
+        for win_sys in (
+            f"{mnt}/c/Windows/System32",
+            f"{mnt}/c/Windows",
+            f"{mnt}/c/Windows/System32/WindowsPowerShell/v1.0",
+            f"{mnt}/c/Program Files/PowerShell/7",
+        ):
+            if win_sys not in seen and os.path.isdir(win_sys):
+                append.append(win_sys)
+                seen.add(win_sys)
+
+    if prepend or append:
+        os.environ["PATH"] = os.pathsep.join(prepend + current + append)
 
 
 def detect_case_insensitive_fs(directory: Path) -> bool:

@@ -78,12 +78,12 @@ fi
 cd "$REPO_DIR"
 systemctl --user daemon-reload
 systemctl --user enable --now local-harness-mcp.service
-if [[ -f remote-access/relay.json ]]; then
+if [[ -f remote-access/tunnel.json || -f remote-access/relay.json ]]; then
   systemctl --user enable --now local-harness-relay.service
 fi
 sleep 3
 systemctl --user --no-pager status local-harness-mcp.service | head -n 12 || true
-if [[ -f remote-access/relay.json ]]; then
+if [[ -f remote-access/tunnel.json || -f remote-access/relay.json ]]; then
   systemctl --user --no-pager status local-harness-relay.service | head -n 12 || true
 fi
 PY_BIN=".venv/bin/python"

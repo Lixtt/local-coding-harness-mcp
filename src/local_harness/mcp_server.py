@@ -28,12 +28,13 @@ from .security import (
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.6.1) — Operational Playbook:
+Local Coding Harness MCP (v0.6.2) — Operational Playbook:
 1. ORIENT & SESSION ENV: Call `harness_init` first (pass `workspace`, `mode`, persistent `cwd`, `env`, or `session_id` to isolate concurrent projects). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` instructions.
 2. NAVIGATE & INSPECT RICH FILES CHEAPLY: Jump directly to any class/function definition across the workspace with `code_outline(symbol='Name')`, or map files/directories with `code_outline(path=...)`. Use `grep_search(context_lines=2)` or `files_only=True`, and batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf:1-100", "deck.pptx:1-80"]`) with `read_files`. `view_file` natively parses `.pdf` / `.pptx` / `.docx` / `.xlsx` documents, renders `.ipynb` cells cleanly, inspects local images multimodally (`ImageContent`), and supports `stat_only=True`.
 3. SURGICAL & ATOMIC EDITS: Always read a file (`view_file` or `read_files`) before modifying it. Use `edit_file` (4-tier adaptive matching + native `.ipynb` cell editing) for single-file edits, and `apply_patch` (Codex V4A `*** Begin Patch`, standard Unified Git Diff `--- a/...` / `+++ b/...`, or structured `operations`) for multi-file atomic transactions.
 4. FILESYSTEM & GIT: Prefer `fs_manage` (`stat`, `mkdir`, `copy`, `move`, `delete`) over shell commands for file structure changes, and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
 5. TERMINAL & TASKS: Use `execute_bash` for builds/tests (long outputs preserve the bottom 80% error tail and spill full logs to `.harness/tmp/cmd_*.log`) and `manage_task` to interact with or prune background PTY processes.
+6. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local skill (e.g. `@skill:lark-doc`, `@skill:lark-im`, domain workflows), call `view_file('@skill:<name>')` (and `view_file('@skill:<name>/references/...')` as needed — read-only across all workspaces) and invoke its CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if a binary is tagged `@pwsh` on WSL2).
 """
 
 

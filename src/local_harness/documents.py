@@ -32,13 +32,44 @@ MAX_PPTX_SLIDES = 150
 MAX_XLSX_SHEETS = 20
 MAX_XLSX_ROWS_PER_SHEET = 300
 MAX_XLSX_COLS_PER_ROW = 32
+MAX_OPENXML_PART_BYTES = 32 * 1024 * 1024  # 32 MiB uncompressed XML part cap (ZIP-bomb guard)
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ZIP_MAGIC_PREFIXES = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")
+_XML_ENTITY_DECL_RE = re.compile(rb"<!ENTITY\b", re.IGNORECASE)
 
 _CACHE_LOCK = threading.Lock()
 _DOC_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 _MAX_DOC_CACHE_ENTRIES = 16
+
+
+def _parse_zip_xml_safe(
+    zf: zipfile.ZipFile,
+    part_name: str,
+    *,
+    max_bytes: int = MAX_OPENXML_PART_BYTES,
+) -> ET.Element:
+    """
+    Read and parse an OpenXML ZIP entry safely, rejecting oversized uncompressed
+    entries (ZIP bombs) and XML `<!ENTITY` DTD expansion bombs.
+    """
+    zinfo = zf.getinfo(part_name)
+    if zinfo.file_size > max_bytes:
+        raise ValueError(
+            f"OpenXML part '{part_name}' uncompressed size ({zinfo.file_size} bytes) "
+            f"exceeds {max_bytes} byte safety limit"
+        )
+    with zf.open(zinfo) as fp:
+        xml_bytes = fp.read(max_bytes + 1)
+    if len(xml_bytes) > max_bytes:
+        raise ValueError(
+            f"OpenXML part '{part_name}' stream exceeds {max_bytes} byte safety limit"
+        )
+    if _XML_ENTITY_DECL_RE.search(xml_bytes):
+        raise ValueError(
+            f"OpenXML part '{part_name}' rejected: XML <!ENTITY declarations are forbidden"
+        )
+    return ET.fromstring(xml_bytes)
 
 
 def _local_tag(tag: str) -> str:
@@ -215,7 +246,7 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
         slide_parts: list[str] = []
 
         if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
-            rels_root = ET.fromstring(zf.read("ppt/_rels/presentation.xml.rels"))
+            rels_root = _parse_zip_xml_safe(zf, "ppt/_rels/presentation.xml.rels")
             rid_to_target: dict[str, str] = {}
             for rel in rels_root:
                 if _local_tag(rel.tag) == "Relationship":
@@ -225,7 +256,7 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
                         resolved = _resolve_opc_target("ppt/presentation.xml", tgt)
                         if resolved in names and resolved.startswith("ppt/slides/"):
                             rid_to_target[rid] = resolved
-            pres_root = ET.fromstring(zf.read("ppt/presentation.xml"))
+            pres_root = _parse_zip_xml_safe(zf, "ppt/presentation.xml")
             for elem in pres_root.iter():
                 if _local_tag(elem.tag) == "sldId":
                     rid = _attr_endswith(elem, "id") or ""
@@ -243,7 +274,7 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
         rendered_blocks: list[str] = []
 
         for idx, slide_part in enumerate(shown_slides, start=1):
-            s_root = ET.fromstring(zf.read(slide_part))
+            s_root = _parse_zip_xml_safe(zf, slide_part)
             sp_tree: ET.Element | None = None
             for elem in s_root.iter():
                 if _local_tag(elem.tag) == "spTree":
@@ -268,14 +299,14 @@ def parse_pptx_bytes(raw: bytes) -> dict[str, Any]:
                 posixpath.dirname(slide_part), "_rels", posixpath.basename(slide_part) + ".rels"
             )
             if slide_rels in names:
-                srels_root = ET.fromstring(zf.read(slide_rels))
+                srels_root = _parse_zip_xml_safe(zf, slide_rels)
                 for rel in srels_root:
                     if _local_tag(rel.tag) == "Relationship" and "notesSlide" in rel.attrib.get(
                         "Type", ""
                     ):
                         notes_part = _resolve_opc_target(slide_part, rel.attrib.get("Target", ""))
                         if notes_part in names:
-                            n_root = ET.fromstring(zf.read(notes_part))
+                            n_root = _parse_zip_xml_safe(zf, notes_part)
                             for elem in n_root.iter():
                                 if _local_tag(elem.tag) == "spTree":
                                     note_lines = _extract_pptx_shape_lines(
@@ -347,7 +378,7 @@ def parse_docx_bytes(raw: bytes) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         if "word/document.xml" not in zf.namelist():
             raise ValueError("Invalid .docx archive: missing word/document.xml")
-        root = ET.fromstring(zf.read("word/document.xml"))
+        root = _parse_zip_xml_safe(zf, "word/document.xml")
         body: ET.Element | None = None
         for elem in root:
             if _local_tag(elem.tag) == "body":
@@ -419,7 +450,7 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
         names = set(zf.namelist())
         shared_strings: list[str] = []
         if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            ss_root = _parse_zip_xml_safe(zf, "xl/sharedStrings.xml")
             for si in ss_root:
                 if _local_tag(si.tag) == "si":
                     shared_strings.append(
@@ -434,7 +465,7 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
         if "xl/workbook.xml" in names:
             rid_to_target: dict[str, str] = {}
             if "xl/_rels/workbook.xml.rels" in names:
-                rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                rels_root = _parse_zip_xml_safe(zf, "xl/_rels/workbook.xml.rels")
                 for rel in rels_root:
                     if _local_tag(rel.tag) == "Relationship":
                         rid = rel.attrib.get("Id", "")
@@ -443,7 +474,7 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
                             resolved = _resolve_opc_target("xl/workbook.xml", tgt)
                             if resolved in names:
                                 rid_to_target[rid] = resolved
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            wb_root = _parse_zip_xml_safe(zf, "xl/workbook.xml")
             for idx, elem in enumerate(wb_root.iter(), start=1):
                 if _local_tag(elem.tag) == "sheet":
                     s_name = elem.attrib.get("name", f"Sheet{idx}")
@@ -465,7 +496,7 @@ def parse_xlsx_bytes(raw: bytes) -> dict[str, Any]:
         total_sheets = len(sheets)
         blocks: list[str] = []
         for s_idx, (s_name, part) in enumerate(sheets[:MAX_XLSX_SHEETS], start=1):
-            ws_root = ET.fromstring(zf.read(part))
+            ws_root = _parse_zip_xml_safe(zf, part)
             parsed_rows: list[list[str]] = []
             total_rows = 0
             for row_elem in ws_root.iter():

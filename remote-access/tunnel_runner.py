@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime
@@ -56,7 +57,7 @@ TRYCLOUDFLARE_URL_RE = re.compile(
     re.IGNORECASE,
 )
 NGROK_URL_RE = re.compile(
-    r"https://[A-Za-z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io)(?::\d+)?",
+    r"https://[A-Za-z0-9.-]+\.ngrok(?:-free)?\.[A-Za-z]{2,12}(?::\d+)?",
     re.IGNORECASE,
 )
 TS_NET_URL_RE = re.compile(
@@ -114,7 +115,7 @@ def load_env(env_file: Path = ENV_FILE) -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key and (value != "" or key not in values):
+                if key:
                     values[key] = value
     return values
 
@@ -464,6 +465,8 @@ def main() -> int:
         rotate_log_if_needed(STDOUT_LOG)
         log(f"Starting tunnel provider='{provider}' -> local port {env.get('HARNESS_PORT', '8765')}", secrets_to_hide)
         published_base: str | None = None
+        publish_lock = threading.Lock()
+        stop_poller = threading.Event()
         started = time.monotonic()
 
         try:
@@ -483,9 +486,33 @@ def main() -> int:
             write_pid(CHILD_PID_FILE, proc.pid)
 
             if should_publish and static_base_url and secret:
-                publish_url(static_base_url, secret)
-                published_base = static_base_url
+                with publish_lock:
+                    publish_url(static_base_url, secret)
+                    published_base = static_base_url
                 log(f"Published static MCP endpoint at {static_base_url}/<secret>/mcp", secrets_to_hide)
+
+            if should_publish and secret and provider == "ngrok" and not static_base_url:
+                def _ngrok_bg_poller() -> None:
+                    nonlocal published_base
+                    for _ in range(30):
+                        if stop_poller.wait(1.0) or proc.poll() is not None:
+                            return
+                        with publish_lock:
+                            if published_base is not None:
+                                return
+                        api_url = poll_ngrok_agent_api()
+                        if api_url:
+                            with publish_lock:
+                                if published_base is None:
+                                    publish_url(api_url, secret)
+                                    published_base = api_url
+                                    log(
+                                        f"Published live MCP endpoint from ngrok API at {api_url}/<secret>/mcp",
+                                        secrets_to_hide,
+                                    )
+                            return
+
+                threading.Thread(target=_ngrok_bg_poller, daemon=True).start()
 
             with STDOUT_LOG.open("a", encoding="utf-8", buffering=1) as log_stream:
                 _chmod_private(STDOUT_LOG)
@@ -504,19 +531,23 @@ def main() -> int:
                             m_ts = TS_NET_URL_RE.search(raw_line)
                             found_url = m_ts.group(0).rstrip("/") if m_ts else None
                         if found_url:
-                            publish_url(found_url, secret)
-                            published_base = found_url
-                            log(
-                                f"Published live MCP endpoint at {found_url}/<secret>/mcp",
-                                secrets_to_hide,
-                            )
+                            with publish_lock:
+                                if published_base is None:
+                                    publish_url(found_url, secret)
+                                    published_base = found_url
+                                    log(
+                                        f"Published live MCP endpoint at {found_url}/<secret>/mcp",
+                                        secrets_to_hide,
+                                    )
 
+            stop_poller.set()
             rc = proc.wait()
             _active_child = None
             remove_pid(CHILD_PID_FILE)
             uptime = int(time.monotonic() - started)
             log(f"Tunnel provider '{provider}' exited with code {rc} after {uptime}s", secrets_to_hide)
         except Exception as exc:
+            stop_poller.set()
             _active_child = None
             remove_pid(CHILD_PID_FILE)
             log(f"Tunnel process error ({provider}): {exc}", secrets_to_hide)

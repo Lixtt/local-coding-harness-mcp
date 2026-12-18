@@ -35,7 +35,7 @@ CHILD_PID_FILE = LOG_DIR / "ngrok-child.pid"
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 NGROK_URL_RE = re.compile(
-    r"https://[A-Za-z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io)(?::\d+)?",
+    r"https://[A-Za-z0-9.-]+\.ngrok(?:-free)?\.[A-Za-z]{2,12}(?::\d+)?",
     re.IGNORECASE,
 )
 
@@ -67,7 +67,7 @@ def load_env() -> dict[str, str]:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip('"').strip("'")
-                if key and (value != "" or key not in values):
+                if key:
                     values[key] = value
     return values
 

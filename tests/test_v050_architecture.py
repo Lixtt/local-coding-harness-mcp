@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.6.1")
+        self.assertEqual(HARNESS_VERSION, "0.6.2")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.6.1")
+        self.assertEqual(info_a["version"], "0.6.2")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -1045,6 +1045,136 @@ diff --git a/src/service.py b/src/service.py
         self.assertIn("local-only", st_out.getvalue())
         self.assertNotIn(sec, st_out.getvalue())
         self.assertNotIn("ng_tok_super_secret", st_out.getvalue())
+
+    def test_18_v062_local_skills_openxml_hardening_and_tunnel_fallthrough(self) -> None:
+        import io
+        import zipfile
+        from local_harness.documents import parse_docx_bytes
+
+        # 1. Multi-ecosystem local Agent Skill discovery + read-only skill root access + write/symlink block
+        ext_skill_root = self.base / "fake_user_skills"
+        lark_dir = ext_skill_root / "lark-demo"
+        (lark_dir / "references").mkdir(parents=True)
+        (lark_dir / "SKILL.md").write_text(
+            "---\n"
+            "name: lark-demo\n"
+            'description: "Operate Lark docs and messages via lark-cli"\n'
+            "metadata:\n"
+            "  requires:\n"
+            '    bins: ["python3"]\n'
+            "---\n"
+            "# Lark Demo Skill\nSee references/guide.md.\n",
+            encoding="utf-8",
+        )
+        (lark_dir / "references" / "guide.md").write_text(
+            "Run `lark-cli docs +fetch` with `--as user`.\n",
+            encoding="utf-8",
+        )
+        # Backup skill dirs MUST be skipped
+        bak_dir = ext_skill_root / "lark-demo.backup.20261218"
+        bak_dir.mkdir(parents=True)
+        (bak_dir / "SKILL.md").write_text("---\nname: lark-demo-bak\n---\n", encoding="utf-8")
+
+        # Symlink inside skill root pointing to an outside secret MUST be blocked
+        outside_secret = self.base / "outside_secret.txt"
+        outside_secret.write_text("TOP_SECRET_KEY=12345\n", encoding="utf-8")
+        escape_link = lark_dir / "escape_secret.txt"
+        can_symlink = True
+        try:
+            os.symlink(outside_secret, escape_link)
+        except OSError:
+            can_symlink = False
+
+        with mock.patch.dict(os.environ, {"HARNESS_SKILL_DIRS": str(ext_skill_root)}):
+            init_res = self.engine.harness_init()
+            skills_ctx = init_res["project_context"]["installed_skills"]
+            names = [s["name"] for s in skills_ctx["skills"]]
+            self.assertIn("lark-demo", names)
+            self.assertNotIn("lark-demo-bak", names)
+            formatted_init = format_tool_result("harness_init", init_res)
+            self.assertIn("Installed Agent Skills", formatted_init)
+            self.assertIn("lark-demo", formatted_init)
+
+            # Read-only view_file & find_files work on external skill directory from `ws_a`!
+            viewed_skill = self.engine.view_file(str(lark_dir / "SKILL.md"))
+            self.assertIn("Lark Demo Skill", viewed_skill["content"])
+            # Virtual `@skill:<name>` handle works identically across all platforms!
+            viewed_via_handle = self.engine.view_file("@skill:lark-demo")
+            self.assertIn("Lark Demo Skill", viewed_via_handle["content"])
+            viewed_ref_via_handle = self.engine.view_file("@skill:lark-demo/references/guide.md")
+            self.assertIn("lark-cli docs +fetch", viewed_ref_via_handle["content"])
+            # Path traversal or write via `@skill:` MUST be blocked!
+            with self.assertRaises(HarnessError):
+                self.engine.view_file("@skill:lark-demo/../../outside_secret.txt")
+            with self.assertRaises(HarnessError):
+                self.engine.write_file("@skill:lark-demo/SKILL.md", content="nope", overwrite=True)
+            found_refs = self.engine.find_files(pattern="references/*.md", path=str(lark_dir))
+            self.assertEqual(found_refs["count"], 1)
+
+            # Write attempts (`edit_file`, `write_file`) to external skill directory MUST be blocked!
+            with self.assertRaises(HarnessError):
+                self.engine.edit_file(
+                    str(lark_dir / "SKILL.md"),
+                    old_text="Lark Demo Skill",
+                    new_text="Tampered",
+                )
+            with self.assertRaises(HarnessError):
+                self.engine.write_file(str(lark_dir / "injected.md"), content="nope", overwrite=True)
+
+            # Symlink escaping skill root MUST be blocked even for read-only `view_file`!
+            if can_symlink:
+                with self.assertRaises(HarnessError):
+                    self.engine.view_file(str(escape_link))
+
+        # 2. OpenXML `<!ENTITY` XML bomb & oversized uncompressed part guard
+        xml_bomb_buf = io.BytesIO()
+        with zipfile.ZipFile(xml_bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol">]><w:document/>',
+            )
+        with self.assertRaises(ValueError) as ctx_ent:
+            parse_docx_bytes(xml_bomb_buf.getvalue())
+        self.assertIn("<!ENTITY", str(ctx_ent.exception))
+
+        # 3. `resolve_public_base_url` zero-VPS non-fallthrough when stale `relay.json` coexists,
+        #    plus `.ngrok.pizza` URL extraction & `.env` empty-value override
+        tr_path = REPO_ROOT / "remote-access" / "tunnel_runner.py"
+        tr_spec = importlib.util.spec_from_file_location("tunnel_runner_v062", tr_path)
+        assert tr_spec and tr_spec.loader
+        tunnel_runner = importlib.util.module_from_spec(tr_spec)
+        tr_spec.loader.exec_module(tunnel_runner)
+
+        ctl_path = REPO_ROOT / "remote-access" / "harness_ctl.py"
+        ctl_spec = importlib.util.spec_from_file_location("harness_ctl_v062", ctl_path)
+        assert ctl_spec and ctl_spec.loader
+        harness_ctl = importlib.util.module_from_spec(ctl_spec)
+        ctl_spec.loader.exec_module(harness_ctl)
+
+        tun_cf = self.base / "tunnel_cf.json"
+        rel_stale = self.base / "relay_stale.json"
+        url_live = self.base / "current_url_cf.txt"
+        tun_cf.write_text('{"provider": "cloudflare-quick", "public_base_url": ""}\n', encoding="utf-8")
+        rel_stale.write_text('{"public_base_url": "https://stale-vps.example.com"}\n', encoding="utf-8")
+        # Before `current-url.txt` exists, MUST return None (not stale-vps.example.com!)
+        self.assertIsNone(
+            harness_ctl.resolve_public_base_url(rel_stale, url_live, "sec123", tunnel_file=tun_cf)
+        )
+        url_live.write_text("https://quick-demo.trycloudflare.com/sec123/mcp\n", encoding="utf-8")
+        self.assertEqual(
+            harness_ctl.resolve_public_base_url(rel_stale, url_live, "sec123", tunnel_file=tun_cf),
+            "https://quick-demo.trycloudflare.com",
+        )
+
+        self.assertEqual(
+            tunnel_runner.extract_ngrok_url("url=https://cool-cat.ngrok.pizza"),
+            "https://cool-cat.ngrok.pizza",
+        )
+        env_override = self.base / "empty_override.env"
+        env_override.write_text("HARNESS_AUTH_TOKEN=\n", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"HARNESS_AUTH_TOKEN": "inherited_stale_tok"}):
+            loaded = tunnel_runner.load_env(env_override)
+            self.assertEqual(loaded["HARNESS_AUTH_TOKEN"], "")
 
 
 if __name__ == "__main__":
