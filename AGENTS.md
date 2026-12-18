@@ -1,0 +1,17 @@
+# AGENTS.md — Local Coding Harness MCP (v0.5.0)
+
+## Architecture Overview
+- `src/local_harness/`: Modular core package:
+  - `engine.py`, `engine_files.py`, `engine_search_git.py`, `engine_terminal.py`: Multi-session `CodingHarnessEngine` mixins.
+  - `patcher.py`: 3-tier adaptive hunk matcher (`exact` -> `rstrip` -> `indent_shift`) & Codex V4A `*** Begin Patch` parser.
+  - `outline.py`: Python `ast` + multi-language structural symbol extractor (`code_outline` & directory RepoMap).
+  - `session.py`: `WorkspaceSession` isolation (`session_id`) & `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` project context discovery.
+  - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
+  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 14 orthogonal MCP tools + legacy alias middleware.
+- `src/harness_server.py`: Backward-compatible CLI & public re-export façade.
+- `remote-access/`: Stdlib-only bootstrap, `server_runner.py`, `relay_runner.py`, `ngrok_runner.py`, `harness_ctl.py` (`doctor`), and Windows/WSL2 cutover scripts.
+
+## Engineering & Security Rules
+- **Zero Secret Leakage**: Never print or commit `.env`, `HARNESS_URL_SECRET`, `HARNESS_AUTH_TOKEN`, `remote-access/relay.json`, `remote-access/ngrok.yml`, `remote-access/current-url.txt`, or `remote-access/keys/`.
+- **Live Self-Hosting Safety**: When editing this repository through a live `local-harness-mcp` instance, run the full unit test suite first and reload via a detached timer (`systemd-run --user --on-active=1s ...`) rather than killing the active server mid-call.
+- **Verification**: Always run `.venv/bin/python -W ignore::ResourceWarning -m unittest discover -s tests -v` before committing.

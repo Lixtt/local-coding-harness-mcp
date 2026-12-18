@@ -1,0 +1,1225 @@
+"""File viewing, AST outlines, 3-tier adaptive editing, atomic V4A patching, and safe fs_manage."""
+
+from __future__ import annotations
+
+import difflib
+import os
+import shutil
+import stat
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from .encoding import decode_text_bytes, encode_text_bytes
+from .exceptions import IS_WINDOWS, HarnessError
+from .outline import EXT_LANGUAGE_MAP, extract_file_outline
+from .patcher import PatchOperation, apply_adaptive_hunk, parse_structured_operations, parse_v4a_patch
+from .platform_utils import is_path_within
+
+
+class FileOperationsMixin:
+    """File reading, structural outlining, adaptive editing, multi-file atomic patching, and fs_manage."""
+
+
+    def view_file(
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_lines: int = 400,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        target = self.resolve_path(path, for_write=False, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+        if not target.exists():
+            raise HarnessError(f"File not found: {rel}")
+        if target.is_dir():
+            entries = sorted(
+                f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir()
+            )
+            return {
+                "path": rel,
+                "is_directory": True,
+                "entries": entries[:500],
+            }
+
+        raw = target.read_bytes()
+        rec = self._record_read(target, raw, session_id=session_id)
+
+        decoded = decode_text_bytes(raw)
+        if decoded is None:
+            return {
+                "path": rel,
+                "is_binary": True,
+                "size_bytes": rec.size,
+                "sha256": rec.sha256,
+                "note": "Binary file detected; line view skipped.",
+            }
+
+        all_lines = decoded.text.replace("\r\n", "\n").splitlines()
+        total_lines = len(all_lines)
+
+        s = max(1, start_line or 1)
+        max_lines = max(1, min(max_lines, 800))
+        if end_line is not None:
+            e = min(total_lines, max(s, end_line))
+            if e - s + 1 > max_lines:
+                e = s + max_lines - 1
+        else:
+            e = min(total_lines, s + max_lines - 1)
+
+        if total_lines == 0:
+            numbered = ""
+            s, e = 0, 0
+        else:
+            width = len(str(max(e, 1)))
+            selected = all_lines[s - 1 : e]
+            numbered = "\n".join(
+                f"{idx:>{width}} | {line}"
+                for idx, line in enumerate(selected, start=s)
+            )
+
+        self._audit(
+            "view_file",
+            {"path": rel, "start_line": s, "end_line": e},
+            session_id=session_id,
+        )
+        return {
+            "path": rel,
+            "total_lines": total_lines,
+            "shown_start_line": s,
+            "shown_end_line": e,
+            "has_more_after": e < total_lines,
+            "encoding": f"{decoded.encoding}{'+bom' if decoded.has_utf8_bom else ''}",
+            "line_ending": "CRLF" if decoded.uses_crlf else "LF",
+            "sha256": rec.sha256[:16],
+            "content": numbered,
+        }
+
+    def read_files(
+        self,
+        paths: list[str],
+        max_lines_per_file: int = 200,
+        start_line: int = 1,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if not paths:
+            raise HarnessError("`paths` cannot be empty.")
+        if len(paths) > 64:
+            raise HarnessError(
+                f"`paths` batch too large ({len(paths)} > 64). Split into smaller batches."
+            )
+        cap_lines = max(1, min(int(max_lines_per_file), 800))
+        s_base = max(1, int(start_line or 1))
+
+        results: list[dict[str, Any]] = []
+        succeeded = 0
+        failed = 0
+
+        for raw_p in paths:
+            if not str(raw_p).strip():
+                failed += 1
+                results.append({"path": str(raw_p), "ok": False, "error": "Empty path."})
+                continue
+            target = self.resolve_path(raw_p, for_write=False, session_id=session_id)
+            rel = self._rel(target, session_id=session_id)
+            if not target.exists():
+                failed += 1
+                results.append({"path": rel, "ok": False, "error": f"File not found: {rel}"})
+                continue
+            if target.is_dir():
+                entries = sorted(
+                    f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir()
+                )
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_directory": True,
+                        "entries": entries[:500],
+                    }
+                )
+                continue
+
+            try:
+                raw = target.read_bytes()
+            except OSError as exc:
+                failed += 1
+                results.append({"path": rel, "ok": False, "error": str(exc)})
+                continue
+
+            rec = self._record_read(target, raw, session_id=session_id)
+            decoded = decode_text_bytes(raw)
+            if decoded is None:
+                succeeded += 1
+                results.append(
+                    {
+                        "path": rel,
+                        "ok": True,
+                        "is_binary": True,
+                        "size_bytes": rec.size,
+                        "sha256": rec.sha256[:16],
+                        "note": "Binary file detected; line view skipped.",
+                    }
+                )
+                continue
+
+            all_lines = decoded.text.replace("\r\n", "\n").splitlines()
+            total_lines = len(all_lines)
+            if total_lines == 0:
+                numbered = ""
+                s, e = 0, 0
+            else:
+                s = min(s_base, total_lines)
+                e = min(total_lines, s + cap_lines - 1)
+                width = len(str(max(e, 1)))
+                selected = all_lines[s - 1 : e]
+                numbered = "\n".join(
+                    f"{idx:>{width}} | {line}"
+                    for idx, line in enumerate(selected, start=s)
+                )
+
+            succeeded += 1
+            results.append(
+                {
+                    "path": rel,
+                    "ok": True,
+                    "total_lines": total_lines,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": e < total_lines,
+                    "encoding": f"{decoded.encoding}{'+bom' if decoded.has_utf8_bom else ''}",
+                    "line_ending": "CRLF" if decoded.uses_crlf else "LF",
+                    "sha256": rec.sha256[:16],
+                    "content": numbered,
+                }
+            )
+
+        self._audit(
+            "read_files",
+            {"requested": len(paths), "succeeded": succeeded, "failed": failed},
+            session_id=session_id,
+        )
+        return {
+            "count": len(results),
+            "succeeded": succeeded,
+            "failed": failed,
+            "files": results,
+        }
+
+    def code_outline(
+        self,
+        path: str = ".",
+        max_depth: int = 2,
+        include_private: bool = True,
+        include_glob: str | None = None,
+        max_files: int = 40,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        target = self.resolve_path(path, for_write=False, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+        if not target.exists():
+            raise HarnessError(f"Path not found: {rel}")
+
+        max_depth = max(1, min(int(max_depth), 5))
+        max_files = max(1, min(int(max_files), 120))
+
+        if target.is_file():
+            out = extract_file_outline(
+                target,
+                rel,
+                max_depth=max_depth,
+                include_private=include_private,
+            )
+            out["mode"] = "file"
+            self._audit(
+                "code_outline",
+                {"path": rel, "mode": "file", "symbols": out["symbol_count"]},
+                session_id=session_id,
+            )
+            return out
+
+        candidates = self._walk_workspace_files(
+            target,
+            glob_pattern=include_glob,
+            limit=max_files * 4,
+            session_id=session_id,
+        )
+        if not include_glob:
+            candidates = [p for p in candidates if p.suffix.lower() in EXT_LANGUAGE_MAP]
+
+        truncated = len(candidates) > max_files
+        selected = candidates[:max_files]
+        file_outlines: list[dict[str, Any]] = []
+        total_symbols = 0
+        for fpath in selected:
+            frel = self._rel(fpath, session_id=session_id)
+            try:
+                fo = extract_file_outline(
+                    fpath,
+                    frel,
+                    max_depth=max_depth,
+                    include_private=include_private,
+                )
+            except OSError:
+                continue
+            if fo["language"] == "binary":
+                continue
+            total_symbols += fo["symbol_count"]
+            file_outlines.append(fo)
+
+        self._audit(
+            "code_outline",
+            {
+                "path": rel,
+                "mode": "directory",
+                "files": len(file_outlines),
+                "symbols": total_symbols,
+            },
+            session_id=session_id,
+        )
+        return {
+            "mode": "directory",
+            "path": rel,
+            "files_scanned": len(file_outlines),
+            "total_symbols": total_symbols,
+            "truncated": truncated,
+            "files": file_outlines,
+        }
+
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        overwrite: bool = False,
+        append: bool = False,
+        line_ending: Literal["auto", "lf", "crlf"] = "auto",
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if overwrite and append:
+            raise HarnessError("Cannot set both overwrite=True and append=True.")
+        target = self.resolve_path(path, for_write=True, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+
+        encoding = "utf-8"
+        has_bom = False
+        uses_crlf = (
+            True
+            if line_ending == "crlf"
+            else (False if line_ending == "lf" else ("\r\n" in content))
+        )
+
+        final_text_for_count = content
+        if target.exists():
+            if target.is_dir():
+                raise HarnessError(f"Target is a directory: {rel}")
+            if append:
+                existing_raw = target.read_bytes()
+                dec = decode_text_bytes(existing_raw)
+                if dec is not None:
+                    encoding = dec.encoding
+                    has_bom = dec.has_utf8_bom
+                    if line_ending == "auto":
+                        uses_crlf = dec.uses_crlf
+                    combined_lf = dec.text.replace("\r\n", "\n") + content.replace("\r\n", "\n")
+                    final_text_for_count = combined_lf
+                    new_bytes = encode_text_bytes(
+                        combined_lf,
+                        encoding=encoding,
+                        has_utf8_bom=has_bom,
+                        uses_crlf=uses_crlf,
+                    )
+                else:
+                    new_bytes = existing_raw + content.encode("utf-8")
+            elif overwrite:
+                existing_raw = self._verify_safe_to_modify(target, session_id=session_id)
+                dec = decode_text_bytes(existing_raw)
+                if dec is not None and len(existing_raw) > 0:
+                    encoding = dec.encoding
+                    has_bom = dec.has_utf8_bom
+                    if line_ending == "auto":
+                        uses_crlf = dec.uses_crlf
+                new_bytes = encode_text_bytes(
+                    content,
+                    encoding=encoding,
+                    has_utf8_bom=has_bom,
+                    uses_crlf=uses_crlf,
+                )
+            else:
+                raise HarnessError(
+                    f"File '{rel}' already exists. "
+                    "Use edit_file / apply_patch for surgical edits, or pass overwrite=True after view_file."
+                )
+        else:
+            new_bytes = encode_text_bytes(
+                content,
+                encoding="utf-8",
+                has_utf8_bom=False,
+                uses_crlf=uses_crlf,
+            )
+
+        self._atomic_write_bytes(target, new_bytes)
+        rec = self._record_read(target, new_bytes, session_id=session_id)
+        line_count = len(final_text_for_count.replace("\r\n", "\n").splitlines())
+
+        self._audit(
+            "write_file",
+            {
+                "path": rel,
+                "bytes": len(new_bytes),
+                "overwrite": overwrite,
+                "append": append,
+            },
+            session_id=session_id,
+        )
+        return {
+            "path": rel,
+            "bytes_written": len(new_bytes),
+            "total_lines": line_count,
+            "line_ending": "CRLF" if uses_crlf else "LF",
+            "sha256": rec.sha256[:16],
+        }
+
+    def edit_file(
+        self,
+        path: str,
+        old_text: str | None = None,
+        new_text: str | None = None,
+        replace_all: bool = False,
+        edits: list[dict[str, Any]] | None = None,
+        dry_run: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        target = self.resolve_path(path, for_write=True, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+        original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
+        decoded = decode_text_bytes(original_bytes)
+        if decoded is None:
+            raise HarnessError(f"Cannot apply text edit to binary file: {rel}")
+
+        original_lf = decoded.text.replace("\r\n", "\n")
+        working = original_lf
+
+        hunk_list: list[dict[str, Any]] = []
+        if edits:
+            hunk_list.extend(edits)
+        elif old_text is not None and new_text is not None:
+            hunk_list.append(
+                {"old_text": old_text, "new_text": new_text, "replace_all": replace_all}
+            )
+        else:
+            raise HarnessError(
+                "Provide either (old_text, new_text) or a non-empty `edits` list."
+            )
+
+        total_replacements = 0
+        strategies_used: list[str] = []
+        for idx, hunk in enumerate(hunk_list, start=1):
+            if "old_text" not in hunk or "new_text" not in hunk:
+                raise HarnessError(f"Edit #{idx}: missing `old_text` or `new_text`.")
+            rep_all = bool(hunk.get("replace_all", False))
+            anchor = str(hunk["anchor"]) if hunk.get("anchor") else None
+            working, count, strat = apply_adaptive_hunk(
+                working,
+                str(hunk["old_text"]),
+                str(hunk["new_text"]),
+                replace_all=rep_all,
+                anchor=anchor,
+                hunk_index=idx,
+                rel_path=rel,
+            )
+            total_replacements += count
+            if strat not in strategies_used:
+                strategies_used.append(strat)
+
+        new_bytes = encode_text_bytes(
+            working,
+            encoding=decoded.encoding,
+            has_utf8_bom=decoded.has_utf8_bom,
+            uses_crlf=decoded.uses_crlf,
+        )
+        new_sha = self._sha256_bytes(new_bytes)[:16]
+        if not dry_run:
+            self._atomic_write_bytes(target, new_bytes)
+            rec = self._record_read(target, new_bytes, session_id=session_id)
+            new_sha = rec.sha256[:16]
+
+        diff_lines = list(
+            difflib.unified_diff(
+                original_lf.splitlines(),
+                working.splitlines(),
+                fromfile=f"a/{rel}",
+                tofile=f"b/{rel}",
+                lineterm="",
+                n=3,
+            )
+        )
+        diff_preview = "\n".join(diff_lines[:180])
+        if len(diff_lines) > 180:
+            diff_preview += f"\n... ({len(diff_lines) - 180} more diff lines)"
+
+        self._audit(
+            "edit_file",
+            {
+                "path": rel,
+                "hunks": len(hunk_list),
+                "replacements": total_replacements,
+                "strategies": strategies_used,
+                "dry_run": dry_run,
+            },
+            session_id=session_id,
+        )
+        return {
+            "path": rel,
+            "dry_run": dry_run,
+            "hunks_applied": len(hunk_list),
+            "replacements": total_replacements,
+            "match_strategies": strategies_used,
+            "encoding_preserved": f"{decoded.encoding}{'+bom' if decoded.has_utf8_bom else ''}",
+            "line_ending_preserved": "CRLF" if decoded.uses_crlf else "LF",
+            "sha256": new_sha,
+            "diff": diff_preview,
+        }
+
+    def apply_patch(
+        self,
+        patch_text: str | None = None,
+        operations: list[dict[str, Any]] | None = None,
+        dry_run: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        """
+        Two-phase atomic multi-file patch transaction (Codex V4A `*** Begin Patch` grammar
+        OR structured `operations` list). Validates every path, write boundary, read-lock,
+        and hunk match in memory first; commits atomically with automatic snapshot rollback.
+        """
+        if patch_text and operations:
+            raise HarnessError("Provide either `patch_text` (V4A patch) OR `operations`, not both.")
+        if patch_text is not None:
+            parsed_ops: list[PatchOperation] = parse_v4a_patch(patch_text)
+        elif operations is not None:
+            parsed_ops = parse_structured_operations(operations)
+        else:
+            raise HarnessError("Provide `patch_text` ('*** Begin Patch ... *** End Patch') or `operations`.")
+
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            ws_root = sess.workspace_root
+
+        # Virtual filesystem state during Phase 1 validation
+        vfs_bytes: dict[str, bytes | None] = {}
+        vfs_paths: dict[str, Path] = {}
+        vfs_trusted_created: set[str] = set()
+        original_disk_snapshots: dict[str, tuple[Path, bytes | None]] = {}
+        unread_conflicts: list[str] = []
+
+        def _load_vfs(p: Path) -> bytes | None:
+            k = self._path_key(p, sess)
+            if k in vfs_bytes:
+                return vfs_bytes[k]
+            vfs_paths[k] = p
+            if p.exists() and not p.is_dir():
+                raw = p.read_bytes()
+                original_disk_snapshots.setdefault(k, (p, raw))
+                vfs_bytes[k] = raw
+                return raw
+            original_disk_snapshots.setdefault(k, (p, None))
+            vfs_bytes[k] = None
+            return None
+
+        def _check_read_lock_once(p: Path, raw: bytes) -> None:
+            k = self._path_key(p, sess)
+            if k in vfs_trusted_created:
+                return
+            ok, err_msg = self._has_valid_read_lock(p, raw, sess)
+            if not ok and err_msg:
+                if err_msg not in unread_conflicts:
+                    unread_conflicts.append(err_msg)
+
+        commit_actions: list[dict[str, Any]] = []
+        op_summaries: list[dict[str, Any]] = []
+        all_diffs: list[str] = []
+        created_list: list[str] = []
+        edited_list: list[str] = []
+        moved_list: list[str] = []
+        deleted_list: list[str] = []
+
+        # --- Phase 1: Validate all operations & compute resulting byte buffers in memory ---
+        for op_idx, pop in enumerate(parsed_ops, start=1):
+            if pop.op == "create":
+                target = self.resolve_path(pop.path, for_write=True, session_id=sess.session_id)
+                rel = self._rel(target, session_id=sess.session_id)
+                k = self._path_key(target, sess)
+                if target.exists() and target.is_dir():
+                    raise HarnessError(f"Patch op #{op_idx} (create '{rel}'): target is an existing directory.")
+                cur_raw = _load_vfs(target)
+                if cur_raw is not None and not pop.overwrite:
+                    raise HarnessError(
+                        f"Patch op #{op_idx} (create '{rel}'): file already exists. "
+                        "Use '*** Update File:' / op='edit', or set overwrite=True."
+                    )
+                if cur_raw is not None and pop.overwrite:
+                    _check_read_lock_once(target, cur_raw)
+                text_content = pop.content or ""
+                uses_crlf = "\r\n" in text_content
+                new_raw = encode_text_bytes(
+                    text_content, encoding="utf-8", has_utf8_bom=False, uses_crlf=uses_crlf
+                )
+                vfs_bytes[k] = new_raw
+                vfs_paths[k] = target
+                vfs_trusted_created.add(k)
+                commit_actions.append({"kind": "write", "path": target, "data": new_raw})
+                created_list.append(rel)
+                op_summaries.append({"op": "create", "path": rel, "bytes": len(new_raw)})
+                diff_chunk = list(
+                    difflib.unified_diff(
+                        [],
+                        text_content.replace("\r\n", "\n").splitlines(),
+                        fromfile="/dev/null",
+                        tofile=f"b/{rel}",
+                        lineterm="",
+                    )
+                )
+                all_diffs.extend(diff_chunk[:80])
+
+            elif pop.op == "edit":
+                src_target = self.resolve_path(pop.path, for_write=True, session_id=sess.session_id)
+                rel_src = self._rel(src_target, session_id=sess.session_id)
+                src_k = self._path_key(src_target, sess)
+                cur_raw = _load_vfs(src_target)
+                if cur_raw is None:
+                    raise HarnessError(f"Patch op #{op_idx} (edit '{rel_src}'): file does not exist.")
+                _check_read_lock_once(src_target, cur_raw)
+                dec = decode_text_bytes(cur_raw)
+                if dec is None:
+                    raise HarnessError(f"Patch op #{op_idx} (edit '{rel_src}'): binary file cannot be text-patched.")
+
+                orig_lf = dec.text.replace("\r\n", "\n")
+                working_lf = orig_lf
+                strats: list[str] = []
+                for h_idx, h in enumerate(pop.hunks, start=1):
+                    working_lf, _, st_used = apply_adaptive_hunk(
+                        working_lf,
+                        h.old_text,
+                        h.new_text,
+                        replace_all=False,
+                        anchor=h.anchor,
+                        hunk_index=h_idx,
+                        rel_path=rel_src,
+                    )
+                    if st_used not in strats:
+                        strats.append(st_used)
+
+                new_raw = encode_text_bytes(
+                    working_lf,
+                    encoding=dec.encoding,
+                    has_utf8_bom=dec.has_utf8_bom,
+                    uses_crlf=dec.uses_crlf,
+                )
+
+                dst_rel: str | None = None
+                if pop.dst:
+                    dst_target = self.resolve_path(pop.dst, for_write=True, session_id=sess.session_id)
+                    dst_rel = self._rel(dst_target, session_id=sess.session_id)
+                    dst_k = self._path_key(dst_target, sess)
+                    if dst_k != src_k:
+                        dst_existing = _load_vfs(dst_target)
+                        if dst_existing is not None:
+                            raise HarnessError(
+                                f"Patch op #{op_idx} (Move to '{dst_rel}'): destination already exists."
+                            )
+                        vfs_bytes[src_k] = None
+                        vfs_bytes[dst_k] = new_raw
+                        vfs_paths[dst_k] = dst_target
+                        vfs_trusted_created.add(dst_k)
+                        commit_actions.append({"kind": "write", "path": dst_target, "data": new_raw})
+                        commit_actions.append({"kind": "unlink_file", "path": src_target})
+                        moved_list.append(f"{rel_src} -> {dst_rel}")
+                    else:
+                        vfs_bytes[src_k] = new_raw
+                        commit_actions.append({"kind": "write", "path": src_target, "data": new_raw})
+                else:
+                    vfs_bytes[src_k] = new_raw
+                    vfs_trusted_created.add(src_k)
+                    commit_actions.append({"kind": "write", "path": src_target, "data": new_raw})
+
+                edited_list.append(dst_rel or rel_src)
+                op_summaries.append(
+                    {
+                        "op": "edit",
+                        "path": rel_src,
+                        "moved_to": dst_rel,
+                        "hunks": len(pop.hunks),
+                        "strategies": strats,
+                    }
+                )
+                diff_chunk = list(
+                    difflib.unified_diff(
+                        orig_lf.splitlines(),
+                        working_lf.splitlines(),
+                        fromfile=f"a/{rel_src}",
+                        tofile=f"b/{dst_rel or rel_src}",
+                        lineterm="",
+                        n=3,
+                    )
+                )
+                all_diffs.extend(diff_chunk[:120])
+
+            elif pop.op == "move":
+                assert pop.dst is not None
+                src_entry = self._resolve_entry_path(pop.path, for_write=True, session_id=sess.session_id)
+                dst_entry = self._resolve_entry_path(pop.dst, for_write=True, session_id=sess.session_id)
+                rel_src = self._rel(src_entry, session_id=sess.session_id)
+                rel_dst = self._rel(dst_entry, session_id=sess.session_id)
+                if self._path_key(src_entry, sess) == self._path_key(ws_root, sess):
+                    raise HarnessError("Refusing to move workspace root directory.")
+                if self._path_key(dst_entry, sess) == self._path_key(ws_root, sess):
+                    raise HarnessError("Refusing to overwrite workspace root directory.")
+                src_k = self._path_key(src_entry, sess)
+                dst_k = self._path_key(dst_entry, sess)
+                cur_raw = _load_vfs(src_entry)
+                if cur_raw is None and not os.path.lexists(src_entry):
+                    raise HarnessError(f"Patch op #{op_idx} (move '{rel_src}'): source does not exist.")
+                dst_raw = _load_vfs(dst_entry)
+                if (dst_raw is not None or os.path.lexists(dst_entry)) and not pop.overwrite:
+                    raise HarnessError(
+                        f"Patch op #{op_idx} (move '{rel_src}' -> '{rel_dst}'): destination exists."
+                    )
+                if cur_raw is not None:
+                    vfs_bytes[src_k] = None
+                    vfs_bytes[dst_k] = cur_raw
+                    vfs_paths[dst_k] = dst_entry
+                    vfs_trusted_created.add(dst_k)
+                    commit_actions.append({"kind": "write", "path": dst_entry, "data": cur_raw})
+                    commit_actions.append({"kind": "unlink_file", "path": src_entry})
+                else:
+                    commit_actions.append(
+                        {"kind": "fs_move", "src": pop.path, "dst": pop.dst, "overwrite": pop.overwrite}
+                    )
+                moved_list.append(f"{rel_src} -> {rel_dst}")
+                op_summaries.append({"op": "move", "src": rel_src, "dst": rel_dst})
+
+            elif pop.op == "delete":
+                del_entry = self._resolve_entry_path(pop.path, for_write=True, session_id=sess.session_id)
+                rel_del = self._rel(del_entry, session_id=sess.session_id)
+                if self._path_key(del_entry, sess) == self._path_key(ws_root, sess):
+                    raise HarnessError("Refusing to delete workspace root directory.")
+                del_k = self._path_key(del_entry, sess)
+                cur_raw = _load_vfs(del_entry)
+                is_link = self._is_link_or_junction(del_entry)
+                if cur_raw is None and not os.path.lexists(del_entry) and not is_link:
+                    raise HarnessError(f"Patch op #{op_idx} (delete '{rel_del}'): path does not exist.")
+                if not is_link and del_entry.is_dir() and not pop.recursive:
+                    if any(del_entry.iterdir()):
+                        raise HarnessError(
+                            f"Patch op #{op_idx} (delete '{rel_del}'): non-empty directory requires recursive=True."
+                        )
+                vfs_bytes[del_k] = None
+                commit_actions.append(
+                    {"kind": "fs_delete", "raw_path": pop.path, "path": del_entry, "recursive": pop.recursive}
+                )
+                deleted_list.append(rel_del)
+                op_summaries.append({"op": "delete", "path": rel_del})
+
+        if unread_conflicts:
+            raise HarnessError(" | ".join(unread_conflicts))
+
+        diff_preview = "\n".join(all_diffs[:240])
+        if len(all_diffs) > 240:
+            diff_preview += f"\n... ({len(all_diffs) - 240} more diff lines)"
+
+        if dry_run:
+            return {
+                "dry_run": True,
+                "operations_count": len(parsed_ops),
+                "created": created_list,
+                "edited": edited_list,
+                "moved": moved_list,
+                "deleted": deleted_list,
+                "results": op_summaries,
+                "diff": diff_preview,
+            }
+
+        # --- Phase 2: Commit with Automatic Snapshot Rollback on Unexpected I/O Error ---
+        newly_written_paths: list[Path] = []
+        try:
+            # Execute writes & file unlinks first, directory moves/deletes after
+            deferred_dir_deletes: list[dict[str, Any]] = []
+            for act in commit_actions:
+                kind = act["kind"]
+                if kind == "write":
+                    p_out: Path = act["path"]
+                    existed_before = p_out.exists()
+                    self._atomic_write_bytes(p_out, act["data"])
+                    if not existed_before:
+                        newly_written_paths.append(p_out)
+                elif kind == "unlink_file":
+                    p_rm: Path = act["path"]
+                    if p_rm.exists() and not p_rm.is_dir():
+                        p_rm.unlink()
+                    self._forget_read_records_under(p_rm, recursive=False, session_id=sess.session_id)
+                elif kind == "fs_move":
+                    self.move_path(
+                        act["src"],
+                        act["dst"],
+                        overwrite=act["overwrite"],
+                        session_id=sess.session_id,
+                    )
+                elif kind == "fs_delete":
+                    p_del: Path = act["path"]
+                    if not self._is_link_or_junction(p_del) and p_del.is_dir():
+                        deferred_dir_deletes.append(act)
+                    elif os.path.lexists(p_del) or self._is_link_or_junction(p_del):
+                        self.delete_path(
+                            act["raw_path"],
+                            recursive=act["recursive"],
+                            session_id=sess.session_id,
+                        )
+
+            for d_act in deferred_dir_deletes:
+                if os.path.lexists(d_act["path"]):
+                    self.delete_path(
+                        d_act["raw_path"],
+                        recursive=d_act["recursive"],
+                        session_id=sess.session_id,
+                    )
+        except Exception as exc:
+            # Roll back file snapshots on unexpected commit failure
+            for _, (snap_path, snap_bytes) in original_disk_snapshots.items():
+                try:
+                    if snap_bytes is not None:
+                        self._atomic_write_bytes(snap_path, snap_bytes)
+                    elif snap_path in newly_written_paths and snap_path.exists() and not snap_path.is_dir():
+                        snap_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise HarnessError(
+                f"Atomic patch commit failed and was rolled back ({type(exc).__name__}: {exc})"
+            ) from exc
+
+        # Refresh read locks on all surviving written files
+        for k, final_bytes in vfs_bytes.items():
+            if final_bytes is not None and k in vfs_paths and vfs_paths[k].is_file():
+                try:
+                    self._record_read(vfs_paths[k], final_bytes, session_id=sess.session_id)
+                except OSError:
+                    pass
+
+        self._audit(
+            "apply_patch",
+            {
+                "ops": len(parsed_ops),
+                "created": len(created_list),
+                "edited": len(edited_list),
+                "moved": len(moved_list),
+                "deleted": len(deleted_list),
+            },
+            session_id=sess.session_id,
+        )
+        return {
+            "dry_run": False,
+            "operations_count": len(parsed_ops),
+            "created": created_list,
+            "edited": edited_list,
+            "moved": moved_list,
+            "deleted": deleted_list,
+            "results": op_summaries,
+            "diff": diff_preview,
+        }
+
+    # ------------------------------------------------------------------
+    # 3. Safe Symlink-Aware Filesystem Structure Operations (`fs_manage`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_link_or_junction(path: Path) -> bool:
+        if path.is_symlink():
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None:
+            try:
+                if isjunction(str(path)):
+                    return True
+            except OSError:
+                pass
+        if IS_WINDOWS:
+            try:
+                st = os.lstat(path)
+                reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def _forget_read_records_under(
+        self,
+        target: Path,
+        *,
+        recursive: bool = False,
+        session_id: str = "default",
+    ) -> None:
+        sess = self._get_session(session_id)
+        key = self._path_key(target, sess)
+        sess.read_records.pop(key, None)
+        if recursive:
+            prefix = key.rstrip("\\/") + os.sep
+            for k in [existing for existing in sess.read_records if existing.startswith(prefix)]:
+                sess.read_records.pop(k, None)
+
+    def fs_manage(
+        self,
+        action: Literal["stat", "mkdir", "copy", "move", "delete"],
+        path: str,
+        dst: str | None = None,
+        recursive: bool = False,
+        overwrite: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if action == "stat":
+            return self.stat_path(path, session_id=session_id)
+        if action == "mkdir":
+            return self.mkdir_path(path, session_id=session_id)
+        if action == "copy":
+            if not dst or not dst.strip():
+                raise HarnessError("`dst` is required when action='copy'.")
+            return self.copy_path(
+                src=path,
+                dst=dst,
+                recursive=recursive,
+                overwrite=overwrite,
+                session_id=session_id,
+            )
+        if action == "move":
+            if not dst or not dst.strip():
+                raise HarnessError("`dst` is required when action='move'.")
+            return self.move_path(src=path, dst=dst, overwrite=overwrite, session_id=session_id)
+        if action == "delete":
+            return self.delete_path(path=path, recursive=recursive, session_id=session_id)
+        raise HarnessError(
+            f"Unsupported fs_manage action '{action}'. Expected 'stat', 'mkdir', 'copy', 'move', or 'delete'."
+        )
+
+    def stat_path(self, path: str, session_id: str = "default") -> dict[str, Any]:
+        if not path or not path.strip():
+            raise HarnessError("`path` cannot be empty.")
+        entry = self._resolve_entry_path(path, for_write=False, session_id=session_id)
+        rel = self._rel(entry, session_id=session_id)
+        is_link = self._is_link_or_junction(entry)
+        if not os.path.lexists(entry) and not is_link:
+            return {"action": "stat", "path": rel, "exists": False}
+
+        lst = os.lstat(entry)
+        mtime_iso = datetime.fromtimestamp(lst.st_mtime, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        info: dict[str, Any] = {
+            "action": "stat",
+            "path": rel,
+            "exists": True,
+            "mode_octal": oct(stat.S_IMODE(lst.st_mode)),
+            "mtime_iso": mtime_iso,
+        }
+        if is_link:
+            info["kind"] = "symlink"
+            try:
+                info["symlink_target"] = os.readlink(entry)
+            except OSError:
+                pass
+            return info
+        if entry.is_dir():
+            info["kind"] = "directory"
+            try:
+                info["entry_count"] = sum(1 for _ in entry.iterdir())
+            except OSError:
+                pass
+            return info
+
+        info["kind"] = "file"
+        info["size_bytes"] = lst.st_size
+        if lst.st_size <= 2 * 1024 * 1024:
+            try:
+                raw = entry.read_bytes()
+                dec = decode_text_bytes(raw)
+                if dec is not None:
+                    info["encoding"] = f"{dec.encoding}{'+bom' if dec.has_utf8_bom else ''}"
+                    info["line_ending"] = "CRLF" if dec.uses_crlf else "LF"
+                    info["total_lines"] = len(dec.text.replace("\r\n", "\n").splitlines())
+                else:
+                    info["is_binary"] = True
+            except OSError:
+                pass
+        return info
+
+    def mkdir_path(self, path: str, session_id: str = "default") -> dict[str, Any]:
+        if not path or not path.strip():
+            raise HarnessError("`path` cannot be empty.")
+        target = self.resolve_path(path, for_write=True, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+        if target.exists() and not target.is_dir():
+            raise HarnessError(f"Cannot create directory '{rel}': a file already exists at that path.")
+        existed = target.is_dir()
+        target.mkdir(parents=True, exist_ok=True)
+        self._audit("mkdir_path", {"path": rel, "already_existed": existed}, session_id=session_id)
+        return {"action": "mkdir", "path": rel, "created": not existed, "already_existed": existed}
+
+    def copy_path(
+        self,
+        src: str,
+        dst: str,
+        recursive: bool = False,
+        overwrite: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if not src or not src.strip():
+            raise HarnessError("`src` cannot be empty.")
+        if not dst or not dst.strip():
+            raise HarnessError("`dst` cannot be empty.")
+        sess = self._get_session(session_id)
+        src_path = self._resolve_entry_path(src, for_write=False, session_id=session_id)
+        dst_path = self._resolve_entry_path(dst, for_write=True, session_id=session_id)
+        rel_src = self._rel(src_path, session_id=session_id)
+        rel_dst = self._rel(dst_path, session_id=session_id)
+
+        src_is_link = self._is_link_or_junction(src_path)
+        if not os.path.lexists(src_path) and not src_is_link:
+            raise HarnessError(f"Source path does not exist: {rel_src}")
+        if self._path_key(src_path, sess) == self._path_key(dst_path, sess):
+            raise HarnessError("Source and destination paths are identical.")
+
+        dst_exists = os.path.lexists(dst_path) or self._is_link_or_junction(dst_path)
+        if dst_exists and not overwrite:
+            raise HarnessError(f"Destination '{rel_dst}' already exists. Pass overwrite=True to replace.")
+
+        if src_is_link:
+            link_target = os.readlink(src_path)
+            if dst_exists:
+                self.delete_path(dst, recursive=False, session_id=session_id)
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            os.symlink(link_target, dst_path)
+            kind = "symlink"
+        elif src_path.is_dir():
+            if not recursive:
+                raise HarnessError(
+                    f"Source '{rel_src}' is a directory. Pass recursive=True to copy directory trees."
+                )
+            if is_path_within(dst_path, src_path, windows_semantics=self.is_windows):
+                raise HarnessError(f"Cannot copy directory '{rel_src}' into a subdirectory of itself.")
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_path, dst_path, symlinks=True, dirs_exist_ok=overwrite)
+            kind = "directory"
+        else:
+            if dst_exists and dst_path.is_dir() and not self._is_link_or_junction(dst_path):
+                raise HarnessError(f"Destination '{rel_dst}' is an existing directory.")
+            raw = src_path.read_bytes()
+            self._atomic_write_bytes(dst_path, raw)
+            self._record_read(dst_path, raw, session_id=session_id)
+            kind = "file"
+
+        self._audit(
+            "copy_path",
+            {"src": rel_src, "dst": rel_dst, "kind": kind, "overwritten": dst_exists},
+            session_id=session_id,
+        )
+        return {
+            "action": "copy",
+            "src": rel_src,
+            "dst": rel_dst,
+            "copied": True,
+            "kind": kind,
+            "overwritten": dst_exists,
+        }
+
+    def delete_path(
+        self,
+        path: str,
+        recursive: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if not path or not path.strip():
+            raise HarnessError("`path` cannot be empty.")
+        sess = self._get_session(session_id)
+        target = self._resolve_entry_path(path, for_write=True, session_id=session_id)
+        with self._state_lock:
+            ws_root = sess.workspace_root
+
+        if self._path_key(target, sess) == self._path_key(ws_root, sess):
+            raise HarnessError("Refusing to delete workspace root directory itself.")
+        if not self.allow_outside_workspace and is_path_within(
+            ws_root, target, windows_semantics=self.is_windows
+        ):
+            raise HarnessError("Refusing to delete workspace root or its ancestor directory.")
+
+        if not os.path.lexists(target) and not self._is_link_or_junction(target):
+            raise HarnessError(f"Path does not exist: {self._rel(target, session_id=session_id)}")
+
+        rel = self._rel(target, session_id=session_id)
+        is_link = self._is_link_or_junction(target)
+
+        if is_link:
+            st = os.lstat(target)
+            if self.is_windows and (
+                stat.S_ISDIR(st.st_mode)
+                or getattr(os.path, "isjunction", lambda _: False)(str(target))
+            ):
+                os.rmdir(target)
+            else:
+                try:
+                    os.unlink(target)
+                except (IsADirectoryError, PermissionError):
+                    if self.is_windows:
+                        os.rmdir(target)
+                    else:
+                        raise
+            kind = "symlink"
+            self._forget_read_records_under(target, recursive=False, session_id=session_id)
+        elif target.is_dir():
+            if not recursive:
+                if any(target.iterdir()):
+                    raise HarnessError(
+                        f"Directory '{rel}' is not empty. Pass recursive=True to delete recursively."
+                    )
+                target.rmdir()
+            else:
+                def _handle_remove_readonly(func: Any, fpath: str, exc_info: Any) -> None:
+                    _ = exc_info
+                    p_obj = Path(fpath)
+                    if not self._is_link_or_junction(p_obj):
+                        os.chmod(fpath, stat.S_IWRITE)
+                    func(fpath)
+
+                shutil.rmtree(target, onerror=_handle_remove_readonly)
+            kind = "directory"
+            self._forget_read_records_under(target, recursive=True, session_id=session_id)
+        else:
+            try:
+                target.unlink()
+            except PermissionError:
+                if self.is_windows:
+                    os.chmod(target, stat.S_IWRITE)
+                    target.unlink()
+                else:
+                    raise
+            kind = "file"
+            self._forget_read_records_under(target, recursive=False, session_id=session_id)
+
+        with self._state_lock:
+            if not sess.current_cwd.exists():
+                sess.current_cwd = sess.workspace_root
+
+        self._audit(
+            "delete_path",
+            {"path": rel, "kind": kind, "recursive": recursive},
+            session_id=session_id,
+        )
+        return {
+            "action": "delete",
+            "path": rel,
+            "deleted": True,
+            "kind": kind,
+            "recursive": recursive,
+        }
+
+    def move_path(
+        self,
+        src: str,
+        dst: str,
+        overwrite: bool = False,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if not src or not src.strip():
+            raise HarnessError("`src` cannot be empty.")
+        if not dst or not dst.strip():
+            raise HarnessError("`dst` cannot be empty.")
+
+        sess = self._get_session(session_id)
+        src_path = self._resolve_entry_path(src, for_write=True, session_id=session_id)
+        dst_path = self._resolve_entry_path(dst, for_write=True, session_id=session_id)
+
+        with self._state_lock:
+            ws_root = sess.workspace_root
+
+        if self._path_key(src_path, sess) == self._path_key(ws_root, sess):
+            raise HarnessError("Refusing to move workspace root directory itself.")
+        if self._path_key(dst_path, sess) == self._path_key(ws_root, sess):
+            raise HarnessError("Refusing to overwrite workspace root directory itself.")
+
+        if not os.path.lexists(src_path) and not self._is_link_or_junction(src_path):
+            raise HarnessError(f"Source path does not exist: {self._rel(src_path, session_id=session_id)}")
+
+        if str(src_path) == str(dst_path):
+            raise HarnessError("Source and destination paths are identical.")
+
+        same_key = self._path_key(src_path, sess) == self._path_key(dst_path, sess)
+        src_is_link = self._is_link_or_junction(src_path)
+        src_is_real_dir = not src_is_link and src_path.is_dir()
+
+        if (
+            src_is_real_dir
+            and not same_key
+            and is_path_within(dst_path, src_path, windows_semantics=self.is_windows)
+        ):
+            raise HarnessError(
+                f"Cannot move directory '{self._rel(src_path, session_id=session_id)}' into a subdirectory of itself."
+            )
+
+        dst_existed = not same_key and (
+            os.path.lexists(dst_path) or self._is_link_or_junction(dst_path)
+        )
+        if dst_existed:
+            if not overwrite:
+                raise HarnessError(
+                    f"Destination '{self._rel(dst_path, session_id=session_id)}' already exists. "
+                    "Pass overwrite=True to replace it."
+                )
+            dst_is_link = self._is_link_or_junction(dst_path)
+            if not dst_is_link and dst_path.is_dir():
+                raise HarnessError(
+                    f"Destination '{self._rel(dst_path, session_id=session_id)}' is an existing directory; "
+                    "delete it explicitly first."
+                )
+            if dst_is_link:
+                st = os.lstat(dst_path)
+                if self.is_windows and (
+                    stat.S_ISDIR(st.st_mode)
+                    or getattr(os.path, "isjunction", lambda _: False)(str(dst_path))
+                ):
+                    os.rmdir(dst_path)
+                else:
+                    os.unlink(dst_path)
+            else:
+                dst_path.unlink()
+            self._forget_read_records_under(dst_path, recursive=False, session_id=session_id)
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.replace(src_path, dst_path)
+        except OSError:
+            shutil.move(str(src_path), str(dst_path))
+
+        src_key = self._path_key(src_path, sess)
+        dst_key = self._path_key(dst_path, sess)
+        if src_key != dst_key and src_key in sess.read_records:
+            sess.read_records[dst_key] = sess.read_records.pop(src_key)
+
+        rel_src = self._rel(src_path, session_id=session_id)
+        rel_dst = self._rel(dst_path, session_id=session_id)
+        with self._state_lock:
+            if not sess.current_cwd.exists():
+                sess.current_cwd = sess.workspace_root
+
+        self._audit(
+            "move_path",
+            {"src": rel_src, "dst": rel_dst, "overwritten": dst_existed},
+            session_id=session_id,
+        )
+        return {
+            "action": "move",
+            "src": rel_src,
+            "dst": rel_dst,
+            "moved": True,
+            "overwritten": dst_existed,
+        }
+
+    # ------------------------------------------------------------------
+    # 4. Context-Rich Code Search & Mtime-Aware File Discovery
+    # ------------------------------------------------------------------

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,4 +19,5 @@ dependencies = [
 local-harness-mcp = "harness_server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
+packages = ["src/local_harness"]
+force-include = { "src/harness_server.py" = "harness_server.py" }

@@ -1,0 +1,499 @@
+"""3-Tier Adaptive Matching Engine (exact -> rstrip -> indent_shift) & Codex V4A Patch Parser."""
+
+from __future__ import annotations
+
+import difflib
+from dataclasses import dataclass, field
+from typing import Any
+
+from .exceptions import HarnessError
+
+
+@dataclass
+class V4AHunk:
+    old_text: str
+    new_text: str
+    anchor: str | None = None
+
+
+@dataclass
+class PatchOperation:
+    op: str  # "create" | "edit" | "delete" | "move"
+    path: str
+    dst: str | None = None
+    content: str | None = None
+    overwrite: bool = False
+    recursive: bool = False
+    hunks: list[V4AHunk] = field(default_factory=list)
+
+
+def find_occurrence_lines(text: str, needle: str) -> list[int]:
+    lines: list[int] = []
+    start = 0
+    while True:
+        pos = text.find(needle, start)
+        if pos == -1:
+            break
+        line_no = text.count("\n", 0, pos) + 1
+        lines.append(line_no)
+        start = pos + max(1, len(needle))
+    return lines
+
+
+def closest_line_hint(text: str, old_block: str) -> str:
+    first_non_empty = next((ln.strip() for ln in old_block.splitlines() if ln.strip()), "")
+    if not first_non_empty:
+        return "Call view_file to verify exact indentation and whitespace."
+    best_ratio = 0.0
+    best_line_no = 0
+    best_line = ""
+    for idx, line in enumerate(text.splitlines(), start=1):
+        ratio = difflib.SequenceMatcher(None, first_non_empty, line.strip()).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_line_no = idx
+            best_line = line
+    if best_ratio >= 0.55:
+        return (
+            f"Closest match for first line is at line {best_line_no} "
+            f"(similarity {best_ratio:.0%}): {best_line[:100]!r}. "
+            "Check exact lines via view_file."
+        )
+    return "Call view_file to verify current file lines."
+
+
+def _leading_spaces(line: str) -> int | None:
+    """Return number of leading spaces, or None if leading indentation uses tabs."""
+    count = 0
+    for ch in line:
+        if ch == " ":
+            count += 1
+        elif ch == "\t":
+            return None
+        else:
+            break
+    return count
+
+
+def _resolve_anchor_start_idx(w_lines: list[str], anchor: str | None) -> int | None:
+    """If an `@@ anchor` header uniquely identifies a starting line, return its 0-based index."""
+    if not anchor or not anchor.strip():
+        return None
+    needle = anchor.strip()
+    hits = [idx for idx, ln in enumerate(w_lines) if needle in ln]
+    if len(hits) == 1:
+        return hits[0]
+    exact_hits = [idx for idx, ln in enumerate(w_lines) if ln.strip() == needle]
+    if len(exact_hits) == 1:
+        return exact_hits[0]
+    return None
+
+
+def _join_preserving_eof_newline(lines: list[str], had_trailing_newline: bool) -> str:
+    if not lines:
+        return ""
+    body = "\n".join(lines)
+    return body + ("\n" if had_trailing_newline else "")
+
+
+def apply_adaptive_hunk(
+    working_lf: str,
+    old_block_raw: str,
+    new_block_raw: str,
+    *,
+    replace_all: bool = False,
+    anchor: str | None = None,
+    hunk_index: int = 1,
+    rel_path: str = "",
+) -> tuple[str, int, str]:
+    """
+    Apply a single SEARCH/REPLACE hunk using 3-tier adaptive matching:
+      1. `exact`        : Exact LF-normalized substring match.
+      2. `rstrip`       : Trailing-whitespace-insensitive line-window match.
+      3. `indent_shift` : Relative-indentation-preserving match (auto-shifts `new_block` indentation
+                          by the exact delta when strictly 1 unique match exists).
+    Returns `(updated_working_lf, replacements_count, strategy_used)`.
+    """
+    old_block = old_block_raw.replace("\r\n", "\n").lstrip("\ufeff")
+    new_block = new_block_raw.replace("\r\n", "\n")
+
+    if old_block == "":
+        raise HarnessError(f"Edit #{hunk_index}: `old_text` cannot be empty.")
+    if old_block == new_block:
+        raise HarnessError(f"Edit #{hunk_index}: `old_text` and `new_text` are identical.")
+
+    # --- Tier 1: Exact substring match (when no disambiguating anchor is needed, or unique) ---
+    exact_count = working_lf.count(old_block)
+    if exact_count == 1 or (replace_all and exact_count >= 1):
+        if replace_all:
+            return working_lf.replace(old_block, new_block), exact_count, "exact"
+        return working_lf.replace(old_block, new_block, 1), 1, "exact"
+
+    w_lines = working_lf.splitlines()
+    had_trailing_nl = working_lf.endswith("\n")
+    o_lines = old_block.splitlines()
+    n_lines = new_block.splitlines()
+    m = len(o_lines)
+    anchor_idx = _resolve_anchor_start_idx(w_lines, anchor)
+
+    if exact_count > 1 and not replace_all:
+        # Check if V4A `@@ anchor` disambiguates to the first exact match at/after anchor
+        if anchor_idx is not None:
+            exact_window_hits = [
+                i for i in range(anchor_idx, len(w_lines) - m + 1) if w_lines[i : i + m] == o_lines
+            ]
+            if exact_window_hits:
+                hit = exact_window_hits[0]
+                updated_lines = w_lines[:hit] + n_lines + w_lines[hit + m :]
+                return _join_preserving_eof_newline(updated_lines, had_trailing_nl), 1, "exact"
+
+        lines_found = find_occurrence_lines(working_lf, old_block)
+        raise HarnessError(
+            f"Edit #{hunk_index} ambiguous: `old_text` matched {exact_count} locations in '{rel_path}' "
+            f"(at lines {lines_found}). Include 2-3 surrounding context lines or set replace_all=True."
+        )
+
+    if m == 0 or len(w_lines) < m:
+        hint = closest_line_hint(working_lf, old_block)
+        raise HarnessError(f"Edit #{hunk_index} failed: `old_text` not found in '{rel_path}'. {hint}")
+
+    # --- Tier 2: Trailing-whitespace normalized line match (`rstrip`) ---
+    o_rstripped = [ln.rstrip(" \t") for ln in o_lines]
+    w_rstripped = [ln.rstrip(" \t") for ln in w_lines]
+    rstrip_hits: list[int] = []
+    idx = 0
+    while idx <= len(w_rstripped) - m:
+        if w_rstripped[idx : idx + m] == o_rstripped:
+            rstrip_hits.append(idx)
+            if replace_all:
+                idx += m
+                continue
+        idx += 1
+
+    if len(rstrip_hits) > 1 and not replace_all and anchor_idx is not None:
+        scoped = [i for i in rstrip_hits if i >= anchor_idx]
+        if scoped:
+            rstrip_hits = [scoped[0]]
+
+    if len(rstrip_hits) == 1 or (replace_all and len(rstrip_hits) >= 1):
+        out_lines: list[str] = []
+        cursor = 0
+        for hit in rstrip_hits:
+            out_lines.extend(w_lines[cursor:hit])
+            out_lines.extend(n_lines)
+            cursor = hit + m
+        out_lines.extend(w_lines[cursor:])
+        return (
+            _join_preserving_eof_newline(out_lines, had_trailing_nl),
+            len(rstrip_hits),
+            "rstrip",
+        )
+
+    if len(rstrip_hits) > 1 and not replace_all:
+        line_nums = [i + 1 for i in rstrip_hits]
+        raise HarnessError(
+            f"Edit #{hunk_index} ambiguous (whitespace-normalized): matched {len(rstrip_hits)} locations "
+            f"in '{rel_path}' (at lines {line_nums}). Add surrounding context lines."
+        )
+
+    # --- Tier 3: Relative-indentation adaptive block match (`indent_shift`) ---
+    non_empty_o = [ln for ln in o_lines if ln.strip()]
+    can_try_indent_shift = (
+        not replace_all
+        and len(non_empty_o) >= 1
+        and (m >= 2 or len(non_empty_o[0].strip()) >= 10)
+    )
+    if can_try_indent_shift:
+        o_indents = [_leading_spaces(ln) for ln in non_empty_o]
+        n_non_empty = [ln for ln in n_lines if ln.strip()]
+        n_indents = [_leading_spaces(ln) for ln in n_non_empty]
+        if all(x is not None for x in o_indents) and all(x is not None for x in n_indents):
+            o_min = min(x for x in o_indents if x is not None)
+            o_rel = [("" if not ln.strip() else ln[o_min:].rstrip(" \t")) for ln in o_lines]
+            o_blank_mask = [not bool(ln.strip()) for ln in o_lines]
+
+            indent_candidates: list[tuple[int, int]] = []
+            for i in range(0, len(w_lines) - m + 1):
+                win = w_lines[i : i + m]
+                if [not bool(ln.strip()) for ln in win] != o_blank_mask:
+                    continue
+                win_non_empty = [ln for ln in win if ln.strip()]
+                win_indents = [_leading_spaces(ln) for ln in win_non_empty]
+                if any(x is None for x in win_indents):
+                    continue
+                w_min = min(x for x in win_indents if x is not None)
+                w_rel = [("" if not ln.strip() else ln[w_min:].rstrip(" \t")) for ln in win]
+                if w_rel == o_rel:
+                    indent_candidates.append((i, w_min))
+
+            if len(indent_candidates) > 1 and anchor_idx is not None:
+                scoped_cands = [c for c in indent_candidates if c[0] >= anchor_idx]
+                if len(scoped_cands) == 1:
+                    indent_candidates = scoped_cands
+
+            if len(indent_candidates) == 1:
+                hit_idx, w_min = indent_candidates[0]
+                delta = w_min - o_min
+                shifted_new: list[str] = []
+                for ln in n_lines:
+                    if not ln.strip():
+                        shifted_new.append("")
+                    else:
+                        cur_sp = _leading_spaces(ln) or 0
+                        target_sp = max(0, cur_sp + delta)
+                        shifted_new.append((" " * target_sp) + ln[cur_sp:])
+                updated_lines = w_lines[:hit_idx] + shifted_new + w_lines[hit_idx + m :]
+                return (
+                    _join_preserving_eof_newline(updated_lines, had_trailing_nl),
+                    1,
+                    "indent_shift",
+                )
+
+            if len(indent_candidates) > 1:
+                cand_lines = [c[0] + 1 for c in indent_candidates]
+                raise HarnessError(
+                    f"Edit #{hunk_index} ambiguous (indentation-shifted): matched {len(indent_candidates)} "
+                    f"locations in '{rel_path}' (at lines {cand_lines}). Provide exact indentation or more context."
+                )
+
+    hint = closest_line_hint(working_lf, old_block)
+    raise HarnessError(f"Edit #{hunk_index} failed: `old_text` not found in '{rel_path}'. {hint}")
+
+
+def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
+    """
+    Parse Codex-style V4A multi-file patch text (`*** Begin Patch` ... `*** End Patch`)
+    into structured `PatchOperation` items.
+    """
+    cleaned = patch_text.replace("\r\n", "\n").strip()
+    if not cleaned:
+        raise HarnessError("`patch_text` cannot be empty.")
+
+    # Strip accidental outer Markdown code fences (` ```diff ... ``` `)
+    lines = cleaned.splitlines()
+    if len(lines) >= 2 and lines[0].lstrip().startswith("```") and lines[-1].strip() == "```":
+        lines = lines[1:-1]
+
+    # Locate `*** Begin Patch` if present
+    start_idx = 0
+    for i, ln in enumerate(lines):
+        if ln.strip() == "*** Begin Patch":
+            start_idx = i + 1
+            break
+
+    ops: list[PatchOperation] = []
+    i = start_idx
+    n = len(lines)
+
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped == "*** End Patch":
+            break
+
+        if stripped.startswith("*** Add File:"):
+            path = stripped[len("*** Add File:") :].strip()
+            if not path:
+                raise HarnessError(f"Patch line {i + 1}: missing file path after '*** Add File:'.")
+            i += 1
+            content_lines: list[str] = []
+            while i < n and not lines[i].startswith("*** "):
+                raw_ln = lines[i]
+                if raw_ln.startswith("+"):
+                    content_lines.append(raw_ln[1:])
+                elif raw_ln == "\\ No newline at end of file":
+                    pass
+                else:
+                    raise HarnessError(
+                        f"Patch line {i + 1} (Add File '{path}'): expected '+' prefix, got {raw_ln[:40]!r}."
+                    )
+                i += 1
+            content = "\n".join(content_lines) + ("\n" if content_lines else "")
+            ops.append(PatchOperation(op="create", path=path, content=content, overwrite=False))
+            continue
+
+        if stripped.startswith("*** Delete File:"):
+            path = stripped[len("*** Delete File:") :].strip()
+            if not path:
+                raise HarnessError(f"Patch line {i + 1}: missing file path after '*** Delete File:'.")
+            ops.append(PatchOperation(op="delete", path=path))
+            i += 1
+            continue
+
+        if stripped.startswith("*** Update File:"):
+            path = stripped[len("*** Update File:") :].strip()
+            if not path:
+                raise HarnessError(f"Patch line {i + 1}: missing file path after '*** Update File:'.")
+            i += 1
+            move_to: str | None = None
+            if i < n and lines[i].strip().startswith("*** Move to:"):
+                move_to = lines[i].strip()[len("*** Move to:") :].strip()
+                if not move_to:
+                    raise HarnessError(f"Patch line {i + 1}: missing target path after '*** Move to:'.")
+                i += 1
+
+            hunks: list[V4AHunk] = []
+            cur_anchor: str | None = None
+            old_buf: list[str] = []
+            new_buf: list[str] = []
+            has_changes = False
+
+            def _flush_hunk() -> None:
+                nonlocal old_buf, new_buf, has_changes
+                if old_buf or new_buf:
+                    if not has_changes:
+                        raise HarnessError(
+                            f"Update File '{path}' contains a context-only hunk with no '-' or '+' lines."
+                        )
+                    hunks.append(
+                        V4AHunk(
+                            old_text="\n".join(old_buf),
+                            new_text="\n".join(new_buf),
+                            anchor=cur_anchor,
+                        )
+                    )
+                old_buf = []
+                new_buf = []
+                has_changes = False
+
+            while i < n and not lines[i].startswith("*** "):
+                raw_ln = lines[i]
+                if raw_ln.startswith("@@"):
+                    _flush_hunk()
+                    hdr = raw_ln[2:].strip()
+                    if hdr.endswith("@@"):
+                        hdr = hdr[:-2].strip()
+                    cur_anchor = hdr or None
+                    i += 1
+                    continue
+                if raw_ln == "\\ No newline at end of file":
+                    i += 1
+                    continue
+                if raw_ln == "":
+                    # Transport-trimmed blank context line
+                    old_buf.append("")
+                    new_buf.append("")
+                elif raw_ln.startswith(" "):
+                    old_buf.append(raw_ln[1:])
+                    new_buf.append(raw_ln[1:])
+                elif raw_ln.startswith("-"):
+                    old_buf.append(raw_ln[1:])
+                    has_changes = True
+                elif raw_ln.startswith("+"):
+                    new_buf.append(raw_ln[1:])
+                    has_changes = True
+                else:
+                    raise HarnessError(
+                        f"Patch line {i + 1} (Update File '{path}'): expected ' ', '+', '-', or '@@', got {raw_ln[:40]!r}."
+                    )
+                i += 1
+
+            _flush_hunk()
+            if not hunks and not move_to:
+                raise HarnessError(f"Update File '{path}' specified no hunks and no '*** Move to:'.")
+            ops.append(PatchOperation(op="edit", path=path, dst=move_to, hunks=hunks))
+            continue
+
+        raise HarnessError(
+            f"Patch line {i + 1}: unrecognized directive {stripped[:60]!r}. "
+            "Expected '*** Begin Patch', '*** Add File:', '*** Update File:', '*** Delete File:', or '*** End Patch'."
+        )
+
+    if not ops:
+        raise HarnessError("No file operations found in patch.")
+    return ops
+
+
+def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchOperation]:
+    if not operations:
+        raise HarnessError("`operations` list cannot be empty.")
+    parsed: list[PatchOperation] = []
+    for idx, item in enumerate(operations, start=1):
+        if not isinstance(item, dict):
+            raise HarnessError(f"Operation #{idx} must be a dict.")
+        op = str(item.get("op") or "").strip().lower()
+        if op == "create":
+            p = str(item.get("path") or "").strip()
+            if not p:
+                raise HarnessError(f"Operation #{idx} (create): missing `path`.")
+            if "content" not in item or item["content"] is None:
+                raise HarnessError(f"Operation #{idx} (create '{p}'): missing `content`.")
+            parsed.append(
+                PatchOperation(
+                    op="create",
+                    path=p,
+                    content=str(item["content"]),
+                    overwrite=bool(item.get("overwrite", False)),
+                )
+            )
+        elif op == "edit":
+            p = str(item.get("path") or "").strip()
+            if not p:
+                raise HarnessError(f"Operation #{idx} (edit): missing `path`.")
+            raw_edits = item.get("edits")
+            hunks: list[V4AHunk] = []
+            if isinstance(raw_edits, list) and raw_edits:
+                for h_item in raw_edits:
+                    if not isinstance(h_item, dict) or "old_text" not in h_item or "new_text" not in h_item:
+                        raise HarnessError(
+                            f"Operation #{idx} (edit '{p}'): each edit item needs `old_text` and `new_text`."
+                        )
+                    hunks.append(
+                        V4AHunk(
+                            old_text=str(h_item["old_text"]),
+                            new_text=str(h_item["new_text"]),
+                            anchor=str(h_item["anchor"]) if h_item.get("anchor") else None,
+                        )
+                    )
+            elif "old_text" in item and "new_text" in item:
+                hunks.append(
+                    V4AHunk(
+                        old_text=str(item["old_text"]),
+                        new_text=str(item["new_text"]),
+                        anchor=str(item["anchor"]) if item.get("anchor") else None,
+                    )
+                )
+            else:
+                raise HarnessError(
+                    f"Operation #{idx} (edit '{p}'): provide `edits` list or (`old_text`, `new_text`)."
+                )
+            parsed.append(
+                PatchOperation(
+                    op="edit",
+                    path=p,
+                    dst=str(item["dst"]).strip() if item.get("dst") else None,
+                    hunks=hunks,
+                )
+            )
+        elif op == "move":
+            src = str(item.get("src") or item.get("path") or "").strip()
+            dst = str(item.get("dst") or "").strip()
+            if not src or not dst:
+                raise HarnessError(f"Operation #{idx} (move): require both `src` (or `path`) and `dst`.")
+            parsed.append(
+                PatchOperation(
+                    op="move",
+                    path=src,
+                    dst=dst,
+                    overwrite=bool(item.get("overwrite", False)),
+                )
+            )
+        elif op == "delete":
+            p = str(item.get("path") or "").strip()
+            if not p:
+                raise HarnessError(f"Operation #{idx} (delete): missing `path`.")
+            parsed.append(
+                PatchOperation(
+                    op="delete",
+                    path=p,
+                    recursive=bool(item.get("recursive", False)),
+                )
+            )
+        else:
+            raise HarnessError(
+                f"Operation #{idx}: unsupported `op={op!r}` (expected 'create', 'edit', 'move', or 'delete')."
+            )
+    return parsed

@@ -1,0 +1,373 @@
+"""AST & Multi-Language Structural Code Outline / RepoMap Extractor (`code_outline`)."""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+from typing import Any
+
+from .encoding import decode_text_bytes
+
+EXT_LANGUAGE_MAP: dict[str, str] = {
+    ".py": "python",
+    ".pyi": "python",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".cs": "csharp",
+    ".c": "c",
+    ".h": "c-header",
+    ".cc": "cpp",
+    ".cpp": "cpp",
+    ".cxx": "cpp",
+    ".hpp": "cpp-header",
+    ".ps1": "powershell",
+    ".psm1": "powershell",
+    ".sh": "shell",
+    ".bash": "shell",
+    ".zsh": "shell",
+    ".md": "markdown",
+}
+
+REGEX_SYMBOL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
+    "typescript": [
+        ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
+        ("interface", re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)")),
+        ("type", re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=")),
+        ("enum", re.compile(r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)")),
+        (
+            "function",
+            re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\("),
+        ),
+        (
+            "const-fn",
+            re.compile(
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+            ),
+        ),
+    ],
+    "go": [
+        ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")),
+        ("method", re.compile(r"^\s*func\s*\(([^)]+)\)\s*([A-Za-z_]\w*)\s*\(")),
+        ("func", re.compile(r"^\s*func\s+([A-Za-z_]\w*)\s*\(")),
+    ],
+    "rust": [
+        ("struct", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_]\w*)")),
+        ("enum", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?enum\s+([A-Za-z_]\w*)")),
+        ("trait", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?trait\s+([A-Za-z_]\w*)")),
+        ("impl", re.compile(r"^\s*impl(?:<[^>]*>)?\s+([^{]+?)\s*\{?\s*$")),
+        ("fn", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+([A-Za-z_]\w*)")),
+        ("mod", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)")),
+    ],
+    "cpp": [
+        ("namespace", re.compile(r"^\s*namespace\s+([A-Za-z_][\w:]*)")),
+        ("class", re.compile(r"^\s*(?:template\s*<[^>]+>\s*)?(?:class|struct)\s+([A-Za-z_]\w*)")),
+        (
+            "func",
+            re.compile(
+                r"^(?:[A-Za-z_][\w:<>,\s*&~]+)\s+([A-Za-z_~][\w:]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{?\s*$"
+            ),
+        ),
+    ],
+    "java": [
+        (
+            "class",
+            re.compile(
+                r"^\s*(?:public|protected|private|abstract|final|static|\s)*\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"
+            ),
+        ),
+        (
+            "method",
+            re.compile(
+                r"^\s*(?:public|protected|private|static|final|synchronized|abstract|\s)+[\w<>\[\], ?]+\s+([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:throws\s+[\w,\s]+)?\{?\s*$"
+            ),
+        ),
+    ],
+    "powershell": [
+        ("function", re.compile(r"^\s*(?:function|filter)\s+([A-Za-z_][\w-]*)", re.IGNORECASE)),
+    ],
+    "shell": [
+        ("function", re.compile(r"^\s*(?:function\s+([A-Za-z_][\w-]*)|([A-Za-z_][\w-]*)\s*\(\s*\))")),
+    ],
+    "python_fallback": [
+        ("class", re.compile(r"^(\s*)class\s+([A-Za-z_]\w*)")),
+        ("def", re.compile(r"^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)")),
+    ],
+}
+REGEX_SYMBOL_PATTERNS["javascript"] = REGEX_SYMBOL_PATTERNS["typescript"]
+REGEX_SYMBOL_PATTERNS["c"] = REGEX_SYMBOL_PATTERNS["cpp"]
+REGEX_SYMBOL_PATTERNS["c-header"] = REGEX_SYMBOL_PATTERNS["cpp"]
+REGEX_SYMBOL_PATTERNS["cpp-header"] = REGEX_SYMBOL_PATTERNS["cpp"]
+REGEX_SYMBOL_PATTERNS["csharp"] = REGEX_SYMBOL_PATTERNS["java"]
+REGEX_SYMBOL_PATTERNS["kotlin"] = [
+    ("class", re.compile(r"^\s*(?:data\s+|sealed\s+|open\s+|abstract\s+)?(?:class|interface|object)\s+([A-Za-z_]\w*)")),
+    ("fun", re.compile(r"^\s*(?:suspend\s+|private\s+|public\s+|internal\s+|override\s+)*fun\s+([A-Za-z_]\w*)")),
+]
+
+
+def _short_unparse(node: ast.AST | None, max_len: int = 36) -> str:
+    if node is None:
+        return ""
+    try:
+        s = ast.unparse(node)
+    except Exception:
+        return "..."
+    return s if len(s) <= max_len else (s[: max_len - 3] + "...")
+
+
+def _format_py_args(args: ast.arguments) -> str:
+    parts: list[str] = []
+    pos_args = list(args.posonlyargs) + list(args.args)
+    num_defaults = len(args.defaults)
+    default_start = len(pos_args) - num_defaults
+
+    for idx, arg in enumerate(pos_args):
+        piece = arg.arg
+        if arg.annotation is not None:
+            piece += f": {_short_unparse(arg.annotation, 28)}"
+        if idx >= default_start:
+            d_node = args.defaults[idx - default_start]
+            piece += f" = {_short_unparse(d_node, 18)}"
+        parts.append(piece)
+        if args.posonlyargs and idx == len(args.posonlyargs) - 1:
+            parts.append("/")
+
+    if args.vararg is not None:
+        va = f"*{args.vararg.arg}"
+        if args.vararg.annotation is not None:
+            va += f": {_short_unparse(args.vararg.annotation, 24)}"
+        parts.append(va)
+    elif args.kwonlyargs:
+        parts.append("*")
+
+    for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults):
+        piece = kw_arg.arg
+        if kw_arg.annotation is not None:
+            piece += f": {_short_unparse(kw_arg.annotation, 28)}"
+        if kw_def is not None:
+            piece += f" = {_short_unparse(kw_def, 18)}"
+        parts.append(piece)
+
+    if args.kwarg is not None:
+        ka = f"**{args.kwarg.arg}"
+        if args.kwarg.annotation is not None:
+            ka += f": {_short_unparse(args.kwarg.annotation, 24)}"
+        parts.append(ka)
+
+    joined = ", ".join(parts)
+    if len(joined) > 110:
+        return joined[:107] + "..."
+    return joined
+
+
+def _extract_python_ast_symbols(
+    text_lf: str,
+    *,
+    max_depth: int,
+    include_private: bool,
+) -> tuple[list[dict[str, Any]], str | None]:
+    try:
+        tree = ast.parse(text_lf)
+    except SyntaxError as exc:
+        syms = _extract_regex_symbols(text_lf, "python_fallback", include_private=include_private)
+        return syms, f"SyntaxError at line {exc.lineno}: fell back to regex scanner"
+
+    def visit_body(body: list[ast.stmt], depth: int, in_class: bool = False) -> list[dict[str, Any]]:
+        if depth > max_depth:
+            return []
+        items: list[dict[str, Any]] = []
+        for node in body:
+            if isinstance(node, ast.ClassDef):
+                if not include_private and node.name.startswith("_") and not node.name.startswith("__"):
+                    continue
+                bases = ", ".join(_short_unparse(b, 28) for b in node.bases)
+                sig = f"class {node.name}({bases})" if bases else f"class {node.name}"
+                doc = ast.get_docstring(node)
+                doc_first = doc.strip().splitlines()[0][:90] if doc and doc.strip() else None
+                children = visit_body(node.body, depth + 1, in_class=True)
+                items.append(
+                    {
+                        "kind": "class",
+                        "name": node.name,
+                        "signature": sig,
+                        "line": node.lineno,
+                        "end_line": getattr(node, "end_lineno", node.lineno),
+                        "doc": doc_first,
+                        "children": children,
+                    }
+                )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                is_dunder = node.name.startswith("__") and node.name.endswith("__")
+                if not include_private and node.name.startswith("_") and not is_dunder:
+                    continue
+                prefix = "async def" if isinstance(node, ast.AsyncFunctionDef) else "def"
+                arg_str = _format_py_args(node.args)
+                ret = f" -> {_short_unparse(node.returns, 32)}" if node.returns is not None else ""
+                decos = [
+                    f"@{_short_unparse(d, 24)}" for d in node.decorator_list[:2]
+                ]
+                deco_prefix = (" ".join(decos) + " ") if decos else ""
+                sig = f"{deco_prefix}{prefix} {node.name}({arg_str}){ret}"
+                doc = ast.get_docstring(node)
+                doc_first = doc.strip().splitlines()[0][:90] if doc and doc.strip() else None
+                children = visit_body(node.body, depth + 1, in_class=False) if depth < max_depth else []
+                items.append(
+                    {
+                        "kind": "method" if in_class else "function",
+                        "name": node.name,
+                        "signature": sig,
+                        "line": node.lineno,
+                        "end_line": getattr(node, "end_lineno", node.lineno),
+                        "doc": doc_first,
+                        "children": children,
+                    }
+                )
+        return items
+
+    return visit_body(tree.body, depth=1, in_class=False), None
+
+
+def _extract_markdown_headings(text_lf: str, max_depth: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+    in_fence = False
+    for idx, line in enumerate(text_lf.splitlines(), start=1):
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = heading_re.match(line)
+        if m:
+            level = len(m.group(1))
+            if level <= max(3, max_depth + 1):
+                items.append(
+                    {
+                        "kind": f"h{level}",
+                        "name": m.group(2),
+                        "signature": line.strip()[:120],
+                        "line": idx,
+                        "end_line": idx,
+                        "doc": None,
+                        "children": [],
+                    }
+                )
+    return items
+
+
+def _extract_regex_symbols(
+    text_lf: str,
+    language: str,
+    *,
+    include_private: bool = True,
+) -> list[dict[str, Any]]:
+    patterns = REGEX_SYMBOL_PATTERNS.get(language, [])
+    if not patterns:
+        return []
+    items: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(text_lf.splitlines(), start=1):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+            continue
+        for kind, pat in patterns:
+            m = pat.match(raw_line)
+            if not m:
+                continue
+            groups = [g for g in m.groups() if g is not None]
+            name = groups[-1].strip() if groups else stripped[:40]
+            if not include_private and name.startswith("_"):
+                break
+            sig = stripped.rstrip("{").strip()
+            if len(sig) > 120:
+                sig = sig[:117] + "..."
+            items.append(
+                {
+                    "kind": kind,
+                    "name": name,
+                    "signature": sig,
+                    "line": idx,
+                    "end_line": idx,
+                    "doc": None,
+                    "children": [],
+                }
+            )
+            break
+    return items
+
+
+def count_symbols(symbols: list[dict[str, Any]]) -> int:
+    total = 0
+    for s in symbols:
+        total += 1 + count_symbols(s.get("children") or [])
+    return total
+
+
+def format_symbol_lines(symbols: list[dict[str, Any]], indent: int = 0) -> list[str]:
+    lines: list[str] = []
+    pad = "  " * indent
+    for sym in symbols:
+        s_line = sym["line"]
+        e_line = sym.get("end_line") or s_line
+        span = f"L{s_line}-L{e_line}" if e_line > s_line else f"L{s_line}"
+        lines.append(f"{pad}{span:<11} {sym['signature']}")
+        for child_line in format_symbol_lines(sym.get("children") or [], indent + 1):
+            lines.append(child_line)
+    return lines
+
+
+def extract_file_outline(
+    path: Path,
+    rel_path: str,
+    *,
+    max_depth: int = 2,
+    include_private: bool = True,
+) -> dict[str, Any]:
+    raw = path.read_bytes()
+    dec = decode_text_bytes(raw)
+    if dec is None:
+        return {
+            "path": rel_path,
+            "language": "binary",
+            "total_lines": 0,
+            "symbol_count": 0,
+            "symbols": [],
+        }
+
+    text_lf = dec.text.replace("\r\n", "\n")
+    total_lines = len(text_lf.splitlines())
+    ext = path.suffix.lower()
+    lang = EXT_LANGUAGE_MAP.get(ext, "text")
+    warning: str | None = None
+
+    if lang == "python":
+        symbols, warning = _extract_python_ast_symbols(
+            text_lf,
+            max_depth=max_depth,
+            include_private=include_private,
+        )
+    elif lang == "markdown":
+        symbols = _extract_markdown_headings(text_lf, max_depth=max_depth)
+    elif lang in REGEX_SYMBOL_PATTERNS:
+        symbols = _extract_regex_symbols(text_lf, lang, include_private=include_private)
+    else:
+        symbols = []
+
+    res: dict[str, Any] = {
+        "path": rel_path,
+        "language": lang,
+        "total_lines": total_lines,
+        "symbol_count": count_symbols(symbols),
+        "symbols": symbols,
+        "rendered": "\n".join(format_symbol_lines(symbols)),
+    }
+    if warning:
+        res["parse_warning"] = warning
+    return res

@@ -1,0 +1,770 @@
+"""Core multi-session Cross-Platform Coding Harness Engine (v0.5.0)."""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import platform
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .engine_files import FileOperationsMixin
+from .engine_search_git import SearchAndGitMixin
+from .engine_terminal import TerminalAndTaskMixin
+from .exceptions import DEFAULT_IGNORED_DIRS, HARNESS_VERSION, IS_MACOS, IS_WINDOWS, MAX_AUDIT_LOG_BYTES, HarnessError, HarnessMode
+from .platform_utils import (
+    detect_available_shells,
+    detect_case_insensitive_fs,
+    detect_wsl2,
+    enrich_service_path,
+    format_posix_relpath,
+    get_wsl_automount_root,
+    is_path_within,
+    parse_windows_wsl_unc_path,
+    strip_windows_unc_prefix,
+    translate_cross_platform_path,
+)
+from .session import FileReadRecord, WorkspaceSession, discover_project_context
+from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask
+
+
+class CodingHarnessEngine(FileOperationsMixin, SearchAndGitMixin, TerminalAndTaskMixin):
+    """
+    Stateful coding agent harness supporting Native Windows, WSL2, Linux, and macOS,
+    with per-session workspace isolation, 3-tier adaptive editing, atomic multi-file V4A patching,
+    AST/multi-language code outlines, context-rich ripgrep search, and tail-priority PTY execution.
+    """
+
+    def __init__(
+        self,
+        workspace_root: str | Path,
+        default_mode: HarnessMode = "code_writer",
+        allow_outside_workspace: bool = False,
+        require_read_before_edit: bool = True,
+        enable_cli_dispatch: bool = False,
+        default_shell: str | None = None,
+        prefer_pipe_backend: bool = False,
+        node_name: str | None = None,
+        max_retained_completed_tasks: int = 32,
+        completed_task_ttl_sec: float = 1800.0,
+        max_sessions: int = 32,
+    ) -> None:
+        enrich_service_path()
+        self._state_lock = threading.RLock()
+        self.is_windows = IS_WINDOWS
+        self.is_macos = IS_MACOS
+        self.is_wsl, self.wsl_distro = detect_wsl2()
+        self.wsl_mount_root = get_wsl_automount_root() if self.is_wsl else "/mnt"
+        self.available_shells = detect_available_shells(self.is_wsl, self.wsl_mount_root)
+        self._explicit_default_shell = bool(default_shell)
+        self.prefer_pipe_backend = prefer_pipe_backend
+        self.hostname = platform.node() or socket.gethostname() or "localhost"
+        self.node_name = (
+            (node_name or os.environ.get("HARNESS_NODE_NAME") or self.hostname).strip()
+            or self.hostname
+        )
+        self.max_retained_completed_tasks = max(1, int(max_retained_completed_tasks))
+        self.completed_task_ttl_sec = max(0.0, float(completed_task_ttl_sec))
+        self.max_sessions = max(2, int(max_sessions))
+
+        raw_ws_str = translate_cross_platform_path(
+            str(workspace_root),
+            target_is_windows=self.is_windows,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
+        resolved_ws = Path(raw_ws_str).expanduser().resolve()
+        if self.is_windows:
+            resolved_ws = Path(strip_windows_unc_prefix(str(resolved_ws)))
+        if not resolved_ws.exists():
+            raise ValueError(f"Workspace root does not exist: {resolved_ws}")
+
+        self._initial_workspace_root = resolved_ws
+        self._default_mode_initial: HarnessMode = default_mode
+        self.allow_outside_workspace = allow_outside_workspace
+        self.require_read_before_edit = require_read_before_edit
+        self.enable_cli_dispatch = enable_cli_dispatch
+
+        if default_shell:
+            self.default_shell = default_shell
+        elif self.is_windows:
+            self.default_shell = (
+                self.available_shells.get("pwsh")
+                or self.available_shells.get("powershell")
+                or self.available_shells.get("cmd")
+                or "cmd.exe"
+            )
+        else:
+            env_sh = os.environ.get("SHELL", "")
+            if env_sh and Path(env_sh).exists():
+                self.default_shell = env_sh
+            else:
+                self.default_shell = (
+                    self.available_shells.get("bash")
+                    or self.available_shells.get("zsh")
+                    or self.available_shells.get("sh")
+                    or "/bin/sh"
+                )
+
+        default_sess = WorkspaceSession(
+            session_id="default",
+            workspace_root=resolved_ws,
+            current_cwd=resolved_ws,
+            mode=default_mode,
+            case_insensitive_fs=detect_case_insensitive_fs(resolved_ws),
+        )
+        self._sessions: dict[str, WorkspaceSession] = {"default": default_sess}
+
+        self._tasks: dict[str, BackgroundTask] = {}
+        self._tasks_lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # Default-Session Compatibility Properties & Multi-Session Registry
+    # ------------------------------------------------------------------
+
+    def _normalize_session_id(self, session_id: str | None) -> str:
+        s = (session_id or "default").strip()
+        return s if s else "default"
+
+    def _get_session(self, session_id: str | None = None) -> WorkspaceSession:
+        sid = self._normalize_session_id(session_id)
+        with self._state_lock:
+            sess = self._sessions.get(sid)
+            if sess is None:
+                if len(self._sessions) >= self.max_sessions:
+                    evict_candidates = [
+                        (k, v.last_accessed) for k, v in self._sessions.items() if k != "default"
+                    ]
+                    if evict_candidates:
+                        oldest_key = min(evict_candidates, key=lambda item: item[1])[0]
+                        self._sessions.pop(oldest_key, None)
+                base_ws = self._sessions["default"].workspace_root
+                sess = WorkspaceSession(
+                    session_id=sid,
+                    workspace_root=base_ws,
+                    current_cwd=base_ws,
+                    mode=self._default_mode_initial,
+                    case_insensitive_fs=detect_case_insensitive_fs(base_ws),
+                )
+                self._sessions[sid] = sess
+            sess.touch()
+            return sess
+
+    @property
+    def workspace_root(self) -> Path:
+        return self._sessions["default"].workspace_root
+
+    @workspace_root.setter
+    def workspace_root(self, value: Path) -> None:
+        self._sessions["default"].workspace_root = value
+
+    @property
+    def current_cwd(self) -> Path:
+        return self._sessions["default"].current_cwd
+
+    @current_cwd.setter
+    def current_cwd(self, value: Path) -> None:
+        self._sessions["default"].current_cwd = value
+
+    @property
+    def mode(self) -> HarnessMode:
+        return self._sessions["default"].mode
+
+    @mode.setter
+    def mode(self, value: HarnessMode) -> None:
+        self._sessions["default"].mode = value
+
+    @property
+    def allowed_write_subpaths(self) -> list[Path]:
+        return self._sessions["default"].allowed_write_subpaths
+
+    @allowed_write_subpaths.setter
+    def allowed_write_subpaths(self, value: list[Path]) -> None:
+        self._sessions["default"].allowed_write_subpaths = value
+
+    @property
+    def case_insensitive_fs(self) -> bool:
+        return self._sessions["default"].case_insensitive_fs
+
+    @case_insensitive_fs.setter
+    def case_insensitive_fs(self, value: bool) -> None:
+        self._sessions["default"].case_insensitive_fs = value
+
+    @property
+    def harness_dir(self) -> Path:
+        return self._sessions["default"].harness_dir
+
+    @property
+    def audit_log_path(self) -> Path:
+        return self._sessions["default"].audit_log_path
+
+    @property
+    def _read_records(self) -> dict[str, FileReadRecord]:
+        return self._sessions["default"].read_records
+
+    @property
+    def _inode_records(self) -> dict[tuple[int, int], FileReadRecord]:
+        return self._sessions["default"].inode_records
+
+    # ------------------------------------------------------------------
+    # Security, Sandboxing, Path Normalization & Windows Lock Retry
+    # ------------------------------------------------------------------
+
+    def _path_key(self, path: Path, sess: WorkspaceSession | None = None) -> str:
+        active = sess or self._sessions["default"]
+        s = strip_windows_unc_prefix(str(path))
+        norm = os.path.normpath(s)
+        if self.is_windows or active.case_insensitive_fs:
+            return norm.lower()
+        return norm
+
+    def _audit(self, tool: str, summary: dict[str, Any], session_id: str = "default") -> None:
+        try:
+            sess = self._get_session(session_id)
+            with self._state_lock:
+                harness_dir = sess.harness_dir
+                audit_path = sess.audit_log_path
+                current_mode = sess.mode
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            if audit_path.exists() and audit_path.stat().st_size >= MAX_AUDIT_LOG_BYTES:
+                backup = audit_path.with_name(audit_path.name + ".1")
+                os.replace(audit_path, backup)
+            entry = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "node": self.node_name,
+                "session": sess.session_id,
+                "mode": current_mode,
+                "tool": tool,
+                **summary,
+            }
+            with audit_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _check_containment_and_write_policy(
+        self,
+        candidate: Path,
+        raw_path: str | Path,
+        *,
+        for_write: bool,
+        workspace_root: Path,
+        mode: HarnessMode,
+        allowed_write_subpaths: list[Path],
+    ) -> None:
+        if not self.allow_outside_workspace:
+            if not is_path_within(
+                candidate, workspace_root, windows_semantics=self.is_windows
+            ):
+                raise HarnessError(
+                    f"Path '{raw_path}' resolves to '{candidate}', which is outside "
+                    f"workspace root '{workspace_root}'."
+                )
+
+        if for_write:
+            if mode == "architect":
+                raise HarnessError(
+                    "Write denied: harness is currently in 'architect' (read-only) mode. "
+                    "Call harness_init(mode='code_writer' or 'full') if writes are intended."
+                )
+            if mode == "code_writer" and allowed_write_subpaths:
+                if not any(
+                    is_path_within(candidate, sub, windows_semantics=self.is_windows)
+                    for sub in allowed_write_subpaths
+                ):
+                    allowed_str = ", ".join(
+                        format_posix_relpath(s, workspace_root)
+                        for s in allowed_write_subpaths
+                    )
+                    raise HarnessError(
+                        f"Write denied: '{format_posix_relpath(candidate, workspace_root)}' is outside "
+                        f"allowed write subpaths [{allowed_str}]."
+                    )
+
+    def resolve_path(
+        self,
+        raw_path: str | Path,
+        *,
+        for_write: bool = False,
+        session_id: str = "default",
+    ) -> Path:
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            ws_root = sess.workspace_root
+            cwd = sess.current_cwd
+            mode = sess.mode
+            allowed_subs = list(sess.allowed_write_subpaths)
+
+        translated = translate_cross_platform_path(
+            str(raw_path),
+            target_is_windows=self.is_windows,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
+        p = Path(translated).expanduser()
+        resolved = (cwd / p).resolve() if not p.is_absolute() else p.resolve()
+        if self.is_windows:
+            resolved = Path(strip_windows_unc_prefix(str(resolved)))
+
+        self._check_containment_and_write_policy(
+            resolved,
+            raw_path,
+            for_write=for_write,
+            workspace_root=ws_root,
+            mode=mode,
+            allowed_write_subpaths=allowed_subs,
+        )
+        return resolved
+
+    def _resolve_entry_path(
+        self,
+        raw_path: str | Path,
+        *,
+        for_write: bool = False,
+        session_id: str = "default",
+    ) -> Path:
+        """
+        Resolve parent directory symlinks while preserving the final path component as-is
+        if it is a symlink/junction (preventing delete/move/copy from traversing external symlink targets).
+        """
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            ws_root = sess.workspace_root
+            cwd = sess.current_cwd
+            mode = sess.mode
+            allowed_subs = list(sess.allowed_write_subpaths)
+
+        translated = translate_cross_platform_path(
+            str(raw_path),
+            target_is_windows=self.is_windows,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
+        p = Path(translated).expanduser()
+        lexical = Path(os.path.normpath(str(cwd / p if not p.is_absolute() else p)))
+        if lexical.parent == lexical:
+            entry = lexical.resolve()
+        else:
+            parent_resolved = lexical.parent.resolve()
+            entry = parent_resolved / lexical.name
+
+        if self.is_windows:
+            entry = Path(strip_windows_unc_prefix(str(entry)))
+
+        self._check_containment_and_write_policy(
+            entry,
+            raw_path,
+            for_write=for_write,
+            workspace_root=ws_root,
+            mode=mode,
+            allowed_write_subpaths=allowed_subs,
+        )
+        return entry
+
+    def _rel(self, path: Path, session_id: str = "default") -> str:
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            ws_root = sess.workspace_root
+        return format_posix_relpath(path, ws_root)
+
+    @staticmethod
+    def _sha256_bytes(data: bytes) -> str:
+        return hashlib.sha256(data).hexdigest()
+
+    def _record_read(
+        self,
+        path: Path,
+        raw_bytes: bytes,
+        session_id: str = "default",
+    ) -> FileReadRecord:
+        sess = self._get_session(session_id)
+        st = path.stat()
+        rec = FileReadRecord(
+            sha256=self._sha256_bytes(raw_bytes),
+            mtime_ns=st.st_mtime_ns,
+            size=st.st_size,
+            read_at=time.time(),
+        )
+        sess.read_records[self._path_key(path, sess)] = rec
+        if st.st_ino and st.st_dev:
+            sess.inode_records[(st.st_dev, st.st_ino)] = rec
+        return rec
+
+    def _has_valid_read_lock(self, path: Path, current_bytes: bytes, sess: WorkspaceSession) -> tuple[bool, str | None]:
+        if len(current_bytes) == 0:
+            return True, None
+        key = self._path_key(path, sess)
+        rec = sess.read_records.get(key)
+        if rec is None:
+            try:
+                st = path.stat()
+                if st.st_ino and st.st_dev:
+                    rec = sess.inode_records.get((st.st_dev, st.st_ino))
+            except OSError:
+                pass
+        rel = format_posix_relpath(path, sess.workspace_root)
+        if self.require_read_before_edit and rec is None:
+            return (
+                False,
+                f"Safety lock: '{rel}' has not been read in session '{sess.session_id}' yet. "
+                "Call view_file or read_files on it first before editing or overwriting.",
+            )
+        if rec is not None:
+            current_hash = self._sha256_bytes(current_bytes)
+            if current_hash != rec.sha256:
+                return (
+                    False,
+                    f"Stale file conflict: '{rel}' changed on disk since you last read it. "
+                    "Call view_file again to inspect the latest contents before editing.",
+                )
+        return True, None
+
+    def _verify_safe_to_modify(self, path: Path, session_id: str = "default") -> bytes:
+        sess = self._get_session(session_id)
+        rel = self._rel(path, session_id=session_id)
+        if not path.exists():
+            raise HarnessError(f"File does not exist: {rel}")
+        if path.is_dir():
+            raise HarnessError(f"Path is a directory, not a file: {rel}")
+
+        current_bytes = path.read_bytes()
+        ok, err_msg = self._has_valid_read_lock(path, current_bytes, sess)
+        if not ok and err_msg:
+            raise HarnessError(err_msg)
+        return current_bytes
+
+    @staticmethod
+    def _atomic_write_bytes(
+        target: Path,
+        data: bytes,
+        *,
+        replace_fn: Callable[[Path, Path], None] = os.replace,
+        max_retries: int = 6,
+    ) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        existing_mode: int | None = None
+        if target.exists() and not IS_WINDOWS:
+            existing_mode = stat.S_IMODE(target.stat().st_mode)
+
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            if existing_mode is not None:
+                os.chmod(tmp_path, existing_mode)
+
+            delay = 0.015
+            for attempt in range(max_retries):
+                try:
+                    replace_fn(tmp_path, target)
+                    break
+                except PermissionError:
+                    if attempt == max_retries - 1:
+                        raise
+                    time.sleep(delay)
+                    delay = min(delay * 2.0, 0.25)
+                except OSError as exc:
+                    if exc.errno in (errno.EACCES, errno.EBUSY) and attempt < max_retries - 1:
+                        time.sleep(delay)
+                        delay = min(delay * 2.0, 0.25)
+                        continue
+                    raise
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+    # ------------------------------------------------------------------
+    # 1. Workspace, Session & Project Context Initialization
+    # ------------------------------------------------------------------
+
+    def harness_init(
+        self,
+        mode: HarnessMode | None = None,
+        allowed_write_subpaths: list[str] | None = None,
+        max_tree_entries: int = 120,
+        workspace: str | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            if workspace is not None:
+                self.switch_workspace(
+                    workspace=workspace,
+                    mode=mode,
+                    allowed_write_subpaths=allowed_write_subpaths,
+                    session_id=sess.session_id,
+                )
+            elif mode is not None:
+                self.switch_mode(
+                    mode=mode,
+                    allowed_write_subpaths=allowed_write_subpaths,
+                    session_id=sess.session_id,
+                )
+            elif allowed_write_subpaths is not None:
+                self.switch_mode(
+                    mode=sess.mode,
+                    allowed_write_subpaths=allowed_write_subpaths,
+                    session_id=sess.session_id,
+                )
+            ws_root = sess.workspace_root
+            cur_cwd = sess.current_cwd
+            cur_mode = sess.mode
+            allowed_subs = [format_posix_relpath(p, ws_root) for p in sess.allowed_write_subpaths]
+            harness_dir = sess.harness_dir
+            active_sessions = list(self._sessions.keys())
+
+        max_tree_entries = max(10, min(int(max_tree_entries), 600))
+        tree_entries: list[str] = []
+        truncated = False
+        for root, dirs, files in os.walk(ws_root):
+            dirs[:] = sorted(
+                d
+                for d in dirs
+                if d not in DEFAULT_IGNORED_DIRS and not d.startswith(".harness")
+            )
+            rel_root_str = format_posix_relpath(Path(root), ws_root)
+            is_top = rel_root_str in ("", ".")
+            for d in dirs:
+                entry = f"{d}/" if is_top else f"{rel_root_str}/{d}/"
+                tree_entries.append(entry)
+                if len(tree_entries) >= max_tree_entries:
+                    truncated = True
+                    break
+            if truncated:
+                break
+            for fname in sorted(files):
+                if fname in (".DS_Store", "Thumbs.db", "desktop.ini"):
+                    continue
+                entry = fname if is_top else f"{rel_root_str}/{fname}"
+                tree_entries.append(entry)
+                if len(tree_entries) >= max_tree_entries:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+        git_summary = self._quick_git_summary(ws_root)
+        project_ctx = discover_project_context(ws_root)
+        task_file = harness_dir / "task.md"
+        active_task_md = (
+            task_file.read_text(encoding="utf-8", errors="replace")
+            if task_file.exists()
+            else None
+        )
+
+        with self._tasks_lock:
+            running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
+
+        if self.is_windows:
+            runtime_env = "windows-native"
+            pty_backend = "winpty-conpty" if (HAS_WINPTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
+        elif self.is_macos:
+            runtime_env = f"macos ({platform.machine()})"
+            pty_backend = "posix-pty" if (HAS_POSIX_PTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
+        elif self.is_wsl:
+            runtime_env = f"wsl2 ({self.wsl_distro})"
+            pty_backend = "posix-pty" if (HAS_POSIX_PTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
+        else:
+            runtime_env = sys.platform
+            pty_backend = "posix-pty" if (HAS_POSIX_PTY and not self.prefer_pipe_backend) else "unbuffered-pipe"
+
+        result = {
+            "version": HARNESS_VERSION,
+            "node_name": self.node_name,
+            "hostname": self.hostname,
+            "session_id": sess.session_id,
+            "active_sessions": active_sessions,
+            "active_background_tasks": running_bg,
+            "workspace_root": str(ws_root),
+            "current_cwd": str(cur_cwd),
+            "runtime_environment": runtime_env,
+            "platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+            "mode": cur_mode,
+            "allowed_write_subpaths": allowed_subs,
+            "default_shell": self.default_shell,
+            "available_shells": list(self.available_shells.keys()),
+            "terminal_backend": pty_backend,
+            "wsl_path_interop": self.is_wsl or self.is_windows,
+            "ripgrep_available": shutil.which("rg") is not None,
+            "git": git_summary,
+            "project_context": project_ctx,
+            "workspace_tree_preview": tree_entries,
+            "workspace_tree_truncated": truncated,
+            "active_task_checklist": active_task_md,
+        }
+        self._audit("harness_init", {"mode": cur_mode, "env": runtime_env}, session_id=sess.session_id)
+        return result
+
+    def switch_mode(
+        self,
+        mode: HarnessMode,
+        allowed_write_subpaths: list[str] | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if mode not in ("architect", "code_writer", "full"):
+            raise HarnessError(
+                f"Invalid mode '{mode}'. Expected architect, code_writer, or full."
+            )
+        sess = self._get_session(session_id)
+        with self._state_lock:
+            resolved_subs: list[Path] = []
+            if allowed_write_subpaths:
+                for sub in allowed_write_subpaths:
+                    resolved_subs.append(
+                        self.resolve_path(sub, for_write=False, session_id=sess.session_id)
+                    )
+            sess.mode = mode
+            sess.allowed_write_subpaths = resolved_subs
+            rel_subs = [self._rel(p, session_id=sess.session_id) for p in resolved_subs]
+        self._audit(
+            "switch_mode",
+            {"new_mode": mode, "allowed_write_subpaths": rel_subs},
+            session_id=sess.session_id,
+        )
+        return {
+            "node_name": self.node_name,
+            "session_id": sess.session_id,
+            "mode": mode,
+            "allowed_write_subpaths": rel_subs,
+        }
+
+    def switch_workspace(
+        self,
+        workspace: str,
+        mode: HarnessMode | None = None,
+        allowed_write_subpaths: list[str] | None = None,
+        session_id: str = "default",
+    ) -> dict[str, Any]:
+        if not workspace or not workspace.strip():
+            raise HarnessError("`workspace` cannot be empty.")
+        sess = self._get_session(session_id)
+        translated = translate_cross_platform_path(
+            str(workspace),
+            target_is_windows=self.is_windows,
+            is_wsl=self.is_wsl,
+            wsl_mount_root=self.wsl_mount_root,
+        )
+        p = Path(translated).expanduser()
+        with self._state_lock:
+            base_ws = sess.workspace_root
+            resolved = (base_ws / p).resolve() if not p.is_absolute() else p.resolve()
+            if self.is_windows:
+                resolved = Path(strip_windows_unc_prefix(str(resolved)))
+            if not resolved.exists():
+                raise HarnessError(f"Workspace directory does not exist: {resolved}")
+            if not resolved.is_dir():
+                raise HarnessError(f"Workspace path is not a directory: {resolved}")
+
+            previous_workspace = str(sess.workspace_root)
+            sess.workspace_root = resolved
+            sess.current_cwd = resolved
+            sess.case_insensitive_fs = detect_case_insensitive_fs(resolved)
+
+            if mode is not None:
+                self.switch_mode(
+                    mode=mode,
+                    allowed_write_subpaths=allowed_write_subpaths,
+                    session_id=sess.session_id,
+                )
+            elif allowed_write_subpaths is not None:
+                resolved_subs: list[Path] = []
+                for sub in allowed_write_subpaths:
+                    resolved_subs.append(
+                        self.resolve_path(sub, for_write=False, session_id=sess.session_id)
+                    )
+                sess.allowed_write_subpaths = resolved_subs
+            else:
+                sess.allowed_write_subpaths = []
+
+            cur_mode = sess.mode
+            rel_subs = [self._rel(s, session_id=sess.session_id) for s in sess.allowed_write_subpaths]
+
+        self._audit(
+            "switch_workspace",
+            {
+                "previous_workspace": previous_workspace,
+                "workspace_root": str(resolved),
+                "mode": cur_mode,
+                "allowed_write_subpaths": rel_subs,
+            },
+            session_id=sess.session_id,
+        )
+        return {
+            "node_name": self.node_name,
+            "session_id": sess.session_id,
+            "previous_workspace": previous_workspace,
+            "workspace_root": str(resolved),
+            "current_cwd": str(resolved),
+            "mode": cur_mode,
+            "allowed_write_subpaths": rel_subs,
+            "git": self._quick_git_summary(resolved),
+        }
+
+    def _quick_git_summary(self, ws_root: Path | None = None) -> dict[str, Any]:
+        target_root = ws_root or self.workspace_root
+        wsl_unc = (
+            parse_windows_wsl_unc_path(str(target_root))
+            if self.is_windows
+            else None
+        )
+        if wsl_unc is not None and "wsl" in self.available_shells:
+            distro_name, linux_root = wsl_unc
+            git_cmd = [
+                self.available_shells["wsl"],
+                "-d",
+                distro_name,
+                "--cd",
+                linux_root,
+                "--",
+                "git",
+                "status",
+                "--porcelain",
+                "-b",
+            ]
+            git_cwd = str(Path.home())
+        else:
+            if shutil.which("git") is None:
+                return {"available": False}
+            git_cmd = ["git", "status", "--porcelain", "-b"]
+            git_cwd = str(target_root)
+        try:
+            proc = subprocess.run(
+                git_cmd,
+                cwd=git_cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=4,
+            )
+            if proc.returncode != 0:
+                return {"is_repo": False}
+            lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+            branch = lines[0][3:] if lines and lines[0].startswith("## ") else "unknown"
+            changed = len(lines) - (1 if lines and lines[0].startswith("## ") else 0)
+            return {"is_repo": True, "branch": branch, "changed_entries": changed}
+        except Exception:
+            return {"is_repo": False}
+
+    # ------------------------------------------------------------------
+    # 2. Code Reading, Structural Outlines, Adaptive Editing & Atomic V4A Patching
+    # ------------------------------------------------------------------
