@@ -1456,6 +1456,8 @@ diff --git a/src/service.py b/src/service.py
                 ]
             )
         self.assertEqual(rc_ln, 0)
+        if (REPO_ROOT / ".venv").exists():
+            self.assertIn(".venv", ln_buf.getvalue())
         launcher_file = bin_dir / ("local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp")
         self.assertTrue(launcher_file.is_file())
         if os.name != "nt":

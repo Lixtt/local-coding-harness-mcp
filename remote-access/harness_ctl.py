@@ -612,7 +612,9 @@ def install_local_launcher(
         venv_py = PROJECT_ROOT / ".venv" / "Scripts" / "python.exe"
     else:
         venv_py = PROJECT_ROOT / ".venv" / "bin" / "python"
-    py_bin = str((venv_py if venv_py.is_file() else Path(sys.executable)).resolve())
+    # Preserve the `.venv/bin/python` symlink path (do NOT `.resolve()` it to `/usr/bin/python3.X`,
+    # or Python will not detect `.venv/pyvenv.cfg` and `.venv` site-packages!).
+    py_bin = os.path.abspath(str(venv_py if venv_py.exists() else Path(sys.executable)))
     server_script = str((PROJECT_ROOT / "src" / "harness_server.py").resolve())
 
     if os.name == "nt":
