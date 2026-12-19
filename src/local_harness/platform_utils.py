@@ -435,8 +435,15 @@ def build_shell_invocation(
             "[System.Text.UTF8Encoding]::new($false); "
             "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
         )
+        ps_cmd = command.lstrip()
+        if re.match(
+            r'^"[^"]+"\s+(?!-(?:eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|in|notin|contains|split|replace|join|f|is|as)\b)\S',
+            ps_cmd,
+            re.IGNORECASE,
+        ):
+            ps_cmd = f"& {ps_cmd}"
         return (
-            [exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", utf8_prelude + command],
+            [exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", utf8_prelude + ps_cmd],
             chosen,
         )
 

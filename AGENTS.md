@@ -1,4 +1,4 @@
-# AGENTS.md — Local Coding Harness MCP (v0.8.1)
+# AGENTS.md — Local Coding Harness MCP (v0.8.2)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package (15 orthogonal Web-first Local + Remote-SSH IDE MCP tools, zero local coding CLI coupling):
@@ -14,7 +14,7 @@
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
   - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 15 orthogonal IDE MCP tools, rich `serverInfo.description` metadata for zero-`@` auto-discovery, and `HARNESS_ANNOTATION_PROFILE=standard|trusted` annotation profile control.
 - `src/harness_server.py`: CLI entrypoint & public package façade.
-- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, `autopilot_runner.py` (pure-Python deterministic multi-stage pipeline & zero-token sentinel daemon with 4 circuit breakers and zero local LLM CLI dependency), unified zero-VPS & VPS `tunnel_runner.py`, `harness_ctl.py` (`autopilot`, `set-workspace`, `client-config`, `install-local-launcher`, `use-tunnel`, 6-step `doctor`), `skills/local-coding-harness/SKILL.md` (for Web/Cloud clients only), and Windows/WSL2/macOS daemon scripts.
+- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, `autopilot_runner.py` (pure-Python deterministic multi-stage pipeline & zero-token sentinel daemon with 4 circuit breakers and zero local LLM CLI dependency), unified zero-VPS & self-healing VPS `tunnel_runner.py` (auto-reaps zombie `sshd` port locks & detects port conflicts), `harness_ctl.py` (`provision-vps`, `fleet`, `autopilot`, `set-workspace`, `client-config`, `install-local-launcher`, `use-tunnel`, 6-step `doctor`), `skills/local-coding-harness/SKILL.md` (for Web/Cloud clients only), and Windows/WSL2/Linux/macOS daemon scripts.
 
 ## Engineering & Security Rules
 - **Web-First Purity**: Never install this MCP or skill into local coding CLIs, and never invoke local coding CLIs (`claude` / `codex` / `gemini` CLI) as a continuation crutch — Web AI provides 100% of reasoning while local Python runtime provides 100% deterministic execution & verification.

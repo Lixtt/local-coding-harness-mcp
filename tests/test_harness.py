@@ -363,7 +363,8 @@ class CrossPlatformHarnessTests(unittest.TestCase):
             self.assertGreaterEqual(len(ps1_files), 5)
             ps_check_cmd = (
                 "$ErrorActionPreference='Stop'; "
-                "foreach ($f in $args) { "
+                "foreach ($f in ($env:_HARNESS_PS1_FILES -split [IO.Path]::PathSeparator)) { "
+                "if (-not $f) { continue }; "
                 "$t=$null; $e=$null; "
                 "[void][System.Management.Automation.Language.Parser]::ParseFile($f, [ref]$t, [ref]$e); "
                 "if ($e -and $e.Count -gt 0) { Write-Error ($e | Out-String); exit 1 } "
@@ -371,8 +372,10 @@ class CrossPlatformHarnessTests(unittest.TestCase):
             )
             # Only invoke native PowerShell parser when paths are directly accessible (native OS, not WSL without path translation)
             if os.name == "nt" or not str(pwsh_bin).lower().endswith(".exe"):
+                ps_env = {**os.environ, "_HARNESS_PS1_FILES": os.pathsep.join(str(p) for p in ps1_files)}
                 p_chk = subprocess.run(
-                    [pwsh_bin, "-NoLogo", "-NoProfile", "-Command", ps_check_cmd, *(str(p) for p in ps1_files)],
+                    [pwsh_bin, "-NoLogo", "-NoProfile", "-Command", ps_check_cmd],
+                    env=ps_env,
                     capture_output=True,
                     text=True,
                 )

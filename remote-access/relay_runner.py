@@ -102,6 +102,16 @@ def remove_pid(path: Path) -> None:
 def _cleanup() -> None:
     global _active_child
     if _active_child is not None and _active_child.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(_active_child.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
         try:
             _active_child.terminate()
             _active_child.wait(timeout=3)
@@ -193,9 +203,7 @@ def main() -> int:
             "-o",
             "ConnectTimeout=15",
             "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            f"UserKnownHostsFile={known_hosts}",
+            "StrictHostKeyChecking=accept-new",
             "-R",
             f"{bind_host}:{remote_port}:127.0.0.1:{local_port}",
             target,

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.8.1"
+version = "0.8.2"
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) Local & Remote-SSH IDE MCP server for Web, Mobile & Desktop AI clients"
 readme = "README.md"
 requires-python = ">=3.10"

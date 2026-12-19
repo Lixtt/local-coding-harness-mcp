@@ -307,12 +307,12 @@ def build_provider_command(
     explicit_proxy = (
         str(cfg.get("proxy") or env.get("HARNESS_TUNNEL_PROXY") or "").strip()
     )
-    if explicit_proxy and norm != "ngrok":
+    if explicit_proxy and norm not in ("ngrok", "vps-ssh"):
         for pk in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
             child_env[pk] = explicit_proxy
 
     has_any_proxy = any((child_env.get(pk) or "").strip() for pk in _PROXY_ENV_KEYS)
-    if has_any_proxy and norm != "ngrok":
+    if has_any_proxy and norm not in ("ngrok", "vps-ssh"):
         existing_no_proxy = [
             tok.strip()
             for tok in (child_env.get("NO_PROXY") or child_env.get("no_proxy") or "").split(",")
@@ -392,7 +392,7 @@ def build_provider_command(
             raise ValueError("`ssh_target` is required for vps-ssh provider.")
         bind_host = str(cfg.get("bind_host") or "127.0.0.1").strip()
         remote_port = int(cfg.get("remote_port") or 18765)
-        known_hosts = Path.home() / ".ssh" / "known_hosts"
+        host_key_policy = str(cfg.get("strict_host_key_checking") or "accept-new").strip()
         argv = [
             ssh_bin,
             "-N",
@@ -410,13 +410,17 @@ def build_provider_command(
             "-o",
             "ConnectTimeout=15",
             "-o",
-            "StrictHostKeyChecking=yes",
-            "-o",
-            f"UserKnownHostsFile={known_hosts}",
-            "-R",
-            f"{bind_host}:{remote_port}:127.0.0.1:{local_port}",
-            target,
+            f"StrictHostKeyChecking={host_key_policy}",
         ]
+        if cfg.get("ssh_port"):
+            argv.extend(["-p", str(int(cfg["ssh_port"]))])
+        argv.extend(
+            [
+                "-R",
+                f"{bind_host}:{remote_port}:127.0.0.1:{local_port}",
+                target,
+            ]
+        )
         return argv, child_env, public_base
 
     raise ValueError(
@@ -424,9 +428,114 @@ def build_provider_command(
     )
 
 
+def heal_or_diagnose_vps_remote_port(
+    cfg: dict[str, Any],
+    local_node_name: str,
+) -> tuple[str, str]:
+    """Inspect a failed `vps-ssh` remote port on the VPS and reap dead half-open zombie `sshd` locks.
+
+    Returns `(outcome, detail)` where `outcome` is one of:
+      - `'conflict'`       : Port is actively serving a DIFFERENT live node (`detail` = other node_name).
+      - `'already_live'`   : Port is already serving THIS live node (`detail` = local_node_name).
+      - `'reaped_zombie'`  : Port was locked by a dead half-open user `sshd` socket (`detail` = killed PID).
+      - `'free_or_unknown'`: Port is free or SSH check did not detect a stale lock.
+    """
+    ssh_fallbacks = (
+        [Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"]
+        if os.name == "nt"
+        else []
+    )
+    try:
+        ssh_bin = find_binary("ssh", win_fallbacks=ssh_fallbacks)
+    except FileNotFoundError:
+        return ("free_or_unknown", "ssh_missing")
+    target = str(cfg.get("ssh_target") or "").strip()
+    if not target:
+        return ("free_or_unknown", "no_target")
+    remote_port = int(cfg.get("remote_port") or 18765)
+    host_key_policy = str(cfg.get("strict_host_key_checking") or "accept-new").strip()
+
+    remote_py = (
+        "import json,os,re,subprocess,sys,urllib.request\n"
+        f"p={remote_port}\n"
+        "try:\n"
+        "  with urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=2.0) as r:\n"
+        "    d=json.loads(r.read().decode('utf-8','replace'))\n"
+        "    print(json.dumps({'state':'live','node':d.get('node_name','unknown')}))\n"
+        "    sys.exit(0)\n"
+        "except Exception:\n"
+        "  pass\n"
+        "ss=subprocess.run(['ss','-tlnp'],capture_output=True,text=True)\n"
+        "pids=[]\n"
+        "for ln in (ss.stdout or '').splitlines():\n"
+        "  if f':{p} ' in ln or ln.rstrip().endswith(f':{p}'):\n"
+        "    pids.extend(int(x) for x in re.findall(r'pid=(\\d+)', ln))\n"
+        "reaped=[]\n"
+        "for pid in sorted(set(pids)):\n"
+        "  try:\n"
+        "    os.kill(pid, 15)\n"
+        "    reaped.append(pid)\n"
+        "  except OSError:\n"
+        "    pass\n"
+        "print(json.dumps({'state':'reaped' if reaped else 'free','pids':reaped}))\n"
+    )
+    ssh_cmd = [
+        ssh_bin,
+        "-n",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        f"StrictHostKeyChecking={host_key_policy}",
+    ]
+    if cfg.get("ssh_port"):
+        ssh_cmd.extend(["-p", str(int(cfg["ssh_port"]))])
+    ssh_cmd.extend([target, f"python3 -c {json.dumps(remote_py)}"])
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        res = subprocess.run(
+            ssh_cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=12,
+            creationflags=creationflags,
+            check=False,
+        )
+        if res.returncode != 0:
+            return ("free_or_unknown", (res.stderr or "").strip()[:160])
+        last_line = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
+        if not last_line:
+            return ("free_or_unknown", "empty_probe")
+        parsed = json.loads(last_line[-1])
+        if parsed.get("state") == "live":
+            other = str(parsed.get("node") or "unknown")
+            if local_node_name and other == local_node_name:
+                return ("already_live", other)
+            return ("conflict", other)
+        if parsed.get("state") == "reaped" and parsed.get("pids"):
+            return ("reaped_zombie", ",".join(str(x) for x in parsed["pids"]))
+    except Exception as exc:
+        return ("free_or_unknown", str(exc)[:160])
+    return ("free_or_unknown", "ok")
+
+
 def _cleanup() -> None:
     global _active_child
     if _active_child is not None and _active_child.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(_active_child.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
         try:
             _active_child.terminate()
             _active_child.wait(timeout=3)
@@ -585,6 +694,27 @@ def main() -> int:
             remove_pid(CHILD_PID_FILE)
             uptime = int(time.monotonic() - started)
             log(f"Tunnel provider '{provider}' exited with code {rc} after {uptime}s", secrets_to_hide)
+            if provider == "vps-ssh" and rc != 0:
+                local_node = (env.get("HARNESS_NODE_NAME") or "").strip()
+                outcome, detail = heal_or_diagnose_vps_remote_port(cfg, local_node)
+                r_port = cfg.get("remote_port", 18765)
+                if outcome == "conflict":
+                    log(
+                        f"[PORT CONFLICT] VPS port {r_port} is actively used by another live machine ({detail!r})! "
+                        f"Run `python3 remote-access/harness_ctl.py provision-vps --ssh-target {cfg.get('ssh_target')}` "
+                        "to auto-assign a free port & Caddy route. Backing off 30s...",
+                        secrets_to_hide,
+                    )
+                    time.sleep(30)
+                    continue
+                if outcome == "reaped_zombie":
+                    log(
+                        f"[SELF-HEAL] Reaped dead half-open zombie sshd (PID {detail}) holding VPS port {r_port}; "
+                        "reconnecting in 1s...",
+                        secrets_to_hide,
+                    )
+                    time.sleep(1)
+                    continue
         except Exception as exc:
             stop_poller.set()
             _active_child = None

@@ -94,6 +94,16 @@ def remove_pid(path: Path) -> None:
 def _cleanup() -> None:
     global _active_child
     if _active_child is not None and _active_child.poll() is None:
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(_active_child.pid), "/T", "/F"],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                pass
         try:
             _active_child.terminate()
             _active_child.wait(timeout=3)

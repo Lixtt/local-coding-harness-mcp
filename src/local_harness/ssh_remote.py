@@ -28,6 +28,7 @@ import shlex
 import shutil
 import subprocess
 from typing import Any, Callable
+import zlib
 
 from .exceptions import IS_WINDOWS, HarnessError
 
@@ -48,7 +49,7 @@ class SshEndpoint:
         return f"{self.target}:{self.port}" if self.port else self.target
 
     def format_uri(self, resolved_remote_path: str | None = None) -> str:
-        rpath = (resolved_remote_path or self.remote_path or "~").strip()
+        rpath = (resolved_remote_path or self.remote_path or "~").strip().replace("\\", "/")
         if rpath.startswith("/"):
             return f"ssh://{self.authority}{rpath}"
         return f"ssh://{self.authority}/{rpath}"
@@ -100,10 +101,12 @@ def parse_ssh_workspace_uri(raw: str) -> SshEndpoint | None:
         host_part = auth_part
 
     target = validate_ssh_target(host_part)
-    cleaned_tail = path_tail.strip()
+    cleaned_tail = path_tail.strip().replace("\\", "/")
     if not cleaned_tail:
         remote_path = "~"
     elif cleaned_tail == "~" or cleaned_tail.startswith("~/"):
+        remote_path = cleaned_tail
+    elif len(cleaned_tail) >= 2 and cleaned_tail[0].isalpha() and cleaned_tail[1] == ":":
         remote_path = cleaned_tail
     else:
         remote_path = "/" + cleaned_tail
@@ -112,22 +115,26 @@ def parse_ssh_workspace_uri(raw: str) -> SshEndpoint | None:
 
 
 def join_remote_posix_path(base_dir: str, raw_rel: str) -> str:
-    """Resolve a user-supplied path string relative to `base_dir` on a POSIX remote host."""
+    """Resolve a user-supplied path string relative to `base_dir` on a POSIX or Windows SSH remote host."""
+    b = (base_dir or ".").strip().replace("\\", "/")
     s = (raw_rel or ".").strip().replace("\\", "/")
     if not s or s == ".":
-        return base_dir
+        return b
     if s == "~" or s.startswith("~/") or s.startswith("/"):
         return s
-    return posixpath.normpath(posixpath.join(base_dir, s))
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+        return s
+    return posixpath.normpath(posixpath.join(b, s))
 
 
 def format_remote_relpath(target_abs: str, ws_abs: str) -> str:
-    t = posixpath.normpath(target_abs)
-    w = posixpath.normpath(ws_abs)
-    if t == w:
+    t = posixpath.normpath(target_abs.replace("\\", "/"))
+    w = posixpath.normpath(ws_abs.replace("\\", "/"))
+    is_win_drive = len(w) >= 2 and w[0].isalpha() and w[1] == ":"
+    if (t.lower() == w.lower()) if is_win_drive else (t == w):
         return "."
     prefix = w.rstrip("/") + "/"
-    if t.startswith(prefix):
+    if (t.lower().startswith(prefix.lower())) if is_win_drive else t.startswith(prefix):
         return t[len(prefix) :]
     return t
 
@@ -285,9 +292,11 @@ def is_ignored_dir(name):
 
 def expand_remote(p_str, base=None):
     s = (p_str or ".").strip().replace("\\", "/")
+    if os.name == "nt" and len(s) >= 3 and s[0] == "/" and s[1].isalpha() and s[2] == ":":
+        s = s[1:]
     if s == "~" or s.startswith("~/"):
         return os.path.expanduser(s)
-    if s.startswith("/"):
+    if s.startswith("/") or (len(s) >= 2 and s[0].isalpha() and s[1] == ":"):
         return s
     if base:
         return os.path.join(base, s)
@@ -297,18 +306,23 @@ def check_within(real_cand, real_ws, allow_outside=False):
     if allow_outside:
         return
     try:
-        if os.path.commonpath([real_cand, real_ws]) != real_ws:
+        c_norm = os.path.normcase(os.path.normpath(real_cand))
+        w_norm = os.path.normcase(os.path.normpath(real_ws))
+        if os.path.commonpath([c_norm, w_norm]) != w_norm:
             raise ValueError(f"Remote path '{real_cand}' is outside remote workspace '{real_ws}'.")
     except ValueError as e:
         raise ValueError(str(e))
 
 def rel_to_ws(target_path, ws_root):
-    t = posixpath.normpath(target_path)
-    w = posixpath.normpath(ws_root)
-    if t == w:
+    t = posixpath.normpath(str(target_path).replace("\\", "/"))
+    w = posixpath.normpath(str(ws_root).replace("\\", "/"))
+    fold = os.name == "nt" or (len(w) >= 2 and w[0].isalpha() and w[1] == ":")
+    if (t.lower() == w.lower()) if fold else (t == w):
         return "."
     pref = w.rstrip("/") + "/"
-    return t[len(pref):] if t.startswith(pref) else t
+    if (t.lower().startswith(pref.lower())) if fold else t.startswith(pref):
+        return t[len(pref):]
+    return t
 
 def resolve_checked(raw_p, ws_root, cwd, allow_outside=False, preserve_leaf_symlink=False, allowed_subs=None, for_write=False):
     expanded = expand_remote(raw_p, base=cwd)
@@ -1119,6 +1133,13 @@ main()
 '''
 
 _REMOTE_PY_AGENT_B64 = base64.b64encode(_REMOTE_PY_AGENT_SRC.encode("utf-8")).decode("ascii")
+_REMOTE_PY_AGENT_ZLIB_B64 = base64.b64encode(
+    zlib.compress(_REMOTE_PY_AGENT_SRC.encode("utf-8"), level=6)
+)
+_REMOTE_STDIN_BOOTSTRAP = (
+    "import base64,sys,zlib;"
+    "exec(zlib.decompress(base64.b64decode(sys.stdin.buffer.readline())).decode('utf-8'))"
+)
 
 
 def parse_framed_rpc_output(stdout: str, stderr: str = "", returncode: int = 0) -> dict[str, Any]:
@@ -1213,12 +1234,13 @@ class SshRemoteClient:
             return self._rpc_runner(endpoint, payload, timeout)
 
         base_args = self.build_ssh_base_args(endpoint, allocate_pty=False, batch_mode=True)
-        remote_cmd = (
-            "python3 -u -c "
-            f"\"import base64;exec(base64.b64decode('{_REMOTE_PY_AGENT_B64}').decode('utf-8'))\""
-        )
+        remote_cmd = f'python3 -u -c "{_REMOTE_STDIN_BOOTSTRAP}"'
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
-        in_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        in_bytes = (
+            _REMOTE_PY_AGENT_ZLIB_B64
+            + b"\n"
+            + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        )
         proc = subprocess.run(
             [*base_args, remote_cmd],
             input=in_bytes,
@@ -1328,9 +1350,14 @@ def run_agent_in_local_subprocess(
     _ = endpoint
     import sys
 
+    in_bytes = (
+        _REMOTE_PY_AGENT_ZLIB_B64
+        + b"\n"
+        + json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
     proc = subprocess.run(
-        [sys.executable, "-u", "-c", _REMOTE_PY_AGENT_SRC],
-        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        [sys.executable, "-u", "-c", _REMOTE_STDIN_BOOTSTRAP],
+        input=in_bytes,
         capture_output=True,
         timeout=timeout,
     )

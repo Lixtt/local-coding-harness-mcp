@@ -28,20 +28,26 @@ mcp.example.com {
 #     }
 # }
 
-# --- Option 3: Multi-Machine on One Domain (Path Prefix via `handle_path`) ---
-# Machine A: remote_port=18765, public_base_url="https://mcp.example.com/node-a"
-# Machine B: remote_port=18766, public_base_url="https://mcp.example.com/node-b"
-# Note: `handle_path` strips `/node-a` before forwarding `/<HARNESS_URL_SECRET>/mcp`
-# to the corresponding loopback tunnel!
+# --- Option 3: Multi-Machine on One Domain (Automated via `harness_ctl.py provision-vps`) ---
+# TIP: You do NOT need to edit `/etc/caddy/Caddyfile` manually! Running:
+#   python3 remote-access/harness_ctl.py provision-vps --ssh-target my-vps
+# on each machine automatically picks a collision-free loopback port (18765, 18766, 18767...),
+# inserts & validates `handle_path /<node-name>/*` before any fallback `handle` block, reloads
+# Caddy, and configures `/etc/ssh/sshd_config.d/90-local-harness-keepalive.conf`!
 #
 # mcp.example.com {
-#     handle_path /node-a/* {
-#         reverse_proxy 127.0.0.1:18765 {
+#     handle_path /node-b/* {
+#         reverse_proxy 127.0.0.1:18766 {
 #             flush_interval -1
 #         }
 #     }
-#     handle_path /node-b/* {
-#         reverse_proxy 127.0.0.1:18766 {
+#     handle_path /node-c/* {
+#         reverse_proxy 127.0.0.1:18767 {
+#             flush_interval -1
+#         }
+#     }
+#     handle {
+#         reverse_proxy 127.0.0.1:18765 {
 #             flush_interval -1
 #         }
 #     }

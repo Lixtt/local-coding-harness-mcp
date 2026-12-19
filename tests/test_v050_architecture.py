@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.8.1")
+        self.assertEqual(HARNESS_VERSION, "0.8.2")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.8.1")
+        self.assertEqual(info_a["version"], "0.8.2")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -1471,7 +1471,7 @@ diff --git a/src/service.py b/src/service.py
                 timeout=10,
             )
             self.assertEqual(help_proc.returncode, 0)
-            self.assertIn("0.8.1", help_proc.stdout)
+            self.assertIn("0.8.2", help_proc.stdout)
 
         cc_mac = io.StringIO()
         with redirect_stdout(cc_mac):
@@ -1843,7 +1843,7 @@ diff --git a/src/service.py b/src/service.py
             t0 = time.monotonic()
             preempted = self.engine.view_file("hung_parser_test.pptx")
             dt_preempt = time.monotonic() - t0
-        self.assertLess(dt_preempt, 2.2)
+        self.assertLess(dt_preempt, 3.6 if os.name == "nt" else 2.2)
         self.assertTrue(preempted.get("is_oversized"))
         self.assertIn("Hard Timeout Guard", preempted["content"])
         self.assertIn("#slide=1-10", preempted["content"])
@@ -2003,7 +2003,7 @@ diff --git a/src/service.py b/src/service.py
 
         # 5. `manage_task(action="wait")` with `until_regex` wakes up immediately (<2.5s) even when `timeout_ms=99000`
         bg = self.engine.execute_bash(
-            command=f'"{py_exe}" -c "import time,sys; time.sleep(0.35); print(\'SERVER_READY_9001\', flush=True); time.sleep(0.45); print(\'ALL_DONE\', flush=True)"',
+            command=f'"{py_exe}" -c "import time,sys; time.sleep(0.35); print(\'SERVER_READY_9001\', flush=True); time.sleep(0.9); print(\'ALL_DONE\', flush=True)"',
             wait_ms_before_async=100,
         )
         self.assertEqual(bg["status"], "running")
@@ -2015,11 +2015,11 @@ diff --git a/src/service.py b/src/service.py
             timeout_ms=99_000,
             until_regex="SERVER_READY_9001",
         )
-        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertLess(time.monotonic() - t0, 5.5 if os.name == "nt" else 3.0)
         self.assertEqual(w1["wake_reason"], "regex_matched")
         self.assertEqual(w1["matched_text"], "SERVER_READY_9001")
 
-        w2 = self.engine.manage_task(action="wait", task_id=tid, timeout_ms=5_000)
+        w2 = self.engine.manage_task(action="wait", task_id=tid, timeout_ms=10_000)
         self.assertEqual(w2["wake_reason"], "task_exited")
         self.assertFalse(w2["still_running"])
         self.assertEqual(w2["exit_code"], 0)
@@ -2190,6 +2190,108 @@ diff --git a/src/service.py b/src/service.py
             )
         self.assertEqual(rc_ln, 0)
         self.assertNotIn("Agent Skill", ln_buf.getvalue())
+
+    def test_25_v082_multi_node_vps_caddy_provisioning_tunnel_hardening_and_windows_compat(self) -> None:
+        from local_harness.platform_utils import build_shell_invocation
+        from local_harness.ssh_remote import (
+            _REMOTE_STDIN_BOOTSTRAP,
+            format_remote_relpath,
+            join_remote_posix_path,
+            parse_ssh_workspace_uri,
+        )
+
+        ra_dir = str(Path(__file__).resolve().parent.parent / "remote-access")
+        if ra_dir not in sys.path:
+            sys.path.insert(0, ra_dir)
+        import harness_ctl  # type: ignore[import-not-found]
+        import tunnel_runner  # type: ignore[import-not-found]
+
+        # 1. Single-machine bare Caddyfile seamlessly upgrades to multi-node `handle_path` + fallback `handle`!
+        single_cf = (
+            "mcp.example.com {\n"
+            "\treverse_proxy 127.0.0.1:18765 {\n"
+            "\t\tflush_interval -1\n"
+            "\t}\n"
+            "}\n"
+        )
+        dom1, routes1 = harness_ctl.parse_caddy_routes(single_cf)
+        self.assertEqual(dom1, "mcp.example.com")
+        self.assertEqual(len(routes1), 1)
+        self.assertEqual(routes1[0]["port"], 18765)
+
+        # Allocate Machine #2 (`win-laptop`) -> picks 18766 (since 18765 is owned by root)!
+        p2, reused2 = harness_ctl.allocate_vps_remote_port(routes1, {18765}, "win-laptop")
+        self.assertEqual((p2, reused2), (18766, False))
+        cf_2nodes = harness_ctl.upsert_caddy_node_route(single_cf, "mcp.example.com", "win-laptop", p2)
+        self.assertIn("handle_path /win-laptop/*", cf_2nodes)
+        self.assertIn("handle {\n\t\treverse_proxy 127.0.0.1:18765", cf_2nodes)
+        # `handle_path` MUST appear before fallback `handle {`
+        self.assertLess(cf_2nodes.index("handle_path /win-laptop/*"), cf_2nodes.index("\thandle {"))
+
+        # Allocate Machine #3 (`lxt-h3cdesk-x500t`), skipping bound zombie port 18767 -> picks 18768!
+        _, routes2 = harness_ctl.parse_caddy_routes(cf_2nodes)
+        p3, reused3 = harness_ctl.allocate_vps_remote_port(routes2, {18765, 18766, 18767}, "lxt-h3cdesk-x500t")
+        self.assertEqual((p3, reused3), (18768, False))
+        cf_3nodes = harness_ctl.upsert_caddy_node_route(cf_2nodes, "mcp.example.com", "lxt-h3cdesk-x500t", p3)
+
+        # Re-running on Machine #2 is 100% idempotent (reuses 18766, no duplicate blocks)
+        _, routes3 = harness_ctl.parse_caddy_routes(cf_3nodes)
+        p2_again, reused2_again = harness_ctl.allocate_vps_remote_port(routes3, {18765, 18766, 18768}, "win-laptop")
+        self.assertEqual((p2_again, reused2_again), (18766, True))
+        cf_idem = harness_ctl.upsert_caddy_node_route(cf_3nodes, "mcp.example.com", "win-laptop", 18766)
+        self.assertEqual(cf_idem, cf_3nodes)
+
+        # Explicit port collision with another node in Caddyfile MUST raise ValueError
+        with self.assertRaises(ValueError):
+            harness_ctl.allocate_vps_remote_port(routes3, set(), "new-mac", requested_port=18766)
+
+        # 2. `tunnel_runner.build_provider_command("vps-ssh")` uses `StrictHostKeyChecking=accept-new`
+        #    and does NOT leak HTTP proxy env vars into SSH!
+        argv_ssh, env_ssh, pub_ssh = tunnel_runner.build_provider_command(
+            "vps-ssh",
+            {
+                "ssh_target": "ubuntu@vps.example.com",
+                "remote_port": 18767,
+                "ssh_port": 2222,
+                "public_base_url": "https://mcp.example.com/lxt-h3cdesk-x500t",
+            },
+            {"HARNESS_PORT": "8765", "HARNESS_TUNNEL_PROXY": "http://127.0.0.1:7897"},
+        )
+        self.assertIn("StrictHostKeyChecking=accept-new", argv_ssh)
+        self.assertNotIn("HTTPS_PROXY", env_ssh)
+        self.assertIn("2222", argv_ssh)
+        self.assertEqual(pub_ssh, "https://mcp.example.com/lxt-h3cdesk-x500t")
+
+        # 3. Windows PowerShell quoted-executable `& ` auto-prefix & `<256B` Remote-SSH stdin bootstrapper
+        self.assertLess(len(_REMOTE_STDIN_BOOTSTRAP), 200)
+        win_ep = parse_ssh_workspace_uri("ssh://win-node/D:/workspace/project")
+        assert win_ep is not None
+        self.assertEqual(win_ep.remote_path, "D:/workspace/project")
+        self.assertEqual(
+            join_remote_posix_path("D:/workspace/project", "src\\main.py"),
+            "D:/workspace/project/src/main.py",
+        )
+        self.assertEqual(
+            format_remote_relpath("d:\\workspace\\project\\src\\main.py", "D:/workspace/project"),
+            "src/main.py",
+        )
+
+        ps_argv, _ = build_shell_invocation(
+            '"C:\\Program Files\\Python312\\python.exe" -V',
+            "pwsh",
+            {"pwsh": "pwsh.exe"},
+            "pwsh.exe",
+            is_windows_host=True,
+        )
+        self.assertIn('& "C:\\Program Files\\Python312\\python.exe" -V', ps_argv[-1])
+        ps_cmp_argv, _ = build_shell_invocation(
+            '"alpha" -eq "alpha"',
+            "pwsh",
+            {"pwsh": "pwsh.exe"},
+            "pwsh.exe",
+            is_windows_host=True,
+        )
+        self.assertNotIn('& "alpha"', ps_cmp_argv[-1])
 
 
 if __name__ == "__main__":

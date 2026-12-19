@@ -8,6 +8,8 @@ Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|cursor|claude-desktop] [--reveal]
     python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|env|/path] [--write-gemini-config]
     python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh [--proxy http://127.0.0.1:7897]
+    python3 remote-access/harness_ctl.py provision-vps --ssh-target <alias-or-user@vps> [--domain <domain>] [--remote-port <auto|port>]
+    python3 remote-access/harness_ctl.py fleet [--ssh-target <alias-or-user@vps>]
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
     python3 remote-access/harness_ctl.py doctor
 """
@@ -1400,6 +1402,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             emit("FAIL", "3. SSH relay connectivity", "OpenSSH client (`ssh`) not found on PATH.")
         else:
             try:
+                probe_py = (
+                    "import json,os,re,subprocess,urllib.request\n"
+                    f"p={int(remote_port)}\n"
+                    "out={'ssh':'ok','port_listening':False,'health':None}\n"
+                    "ss=subprocess.run(['ss','-tln'],capture_output=True,text=True)\n"
+                    "for ln in (ss.stdout or '').splitlines():\n"
+                    "  if f':{p} ' in ln or ln.rstrip().endswith(f':{p}'):\n"
+                    "    out['port_listening']=True\n"
+                    "try:\n"
+                    "  with urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=2.5) as r:\n"
+                    "    out['health']=json.loads(r.read().decode('utf-8','replace'))\n"
+                    "except Exception as e:\n"
+                    "  out['health_err']=str(e)[:120]\n"
+                    "print(json.dumps(out))\n"
+                )
                 proc = subprocess.run(
                     [
                         ssh_bin,
@@ -1408,9 +1425,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "-o",
                         "BatchMode=yes",
                         "-o",
+                        "StrictHostKeyChecking=accept-new",
+                        "-o",
                         "ConnectTimeout=15",
                         ssh_target,
-                        "true",
+                        f"python3 -c {json.dumps(probe_py)}",
                     ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -1421,11 +1440,45 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     check=False,
                 )
                 if proc.returncode == 0:
-                    emit(
-                        "PASS",
-                        "3. SSH relay connectivity",
-                        f"`ssh {ssh_target} true` succeeded (configured remote_port={remote_port})",
-                    )
+                    local_node = (env.get("HARNESS_NODE_NAME") or "").strip()
+                    probe_info: dict[str, Any] = {}
+                    lines_out = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+                    if lines_out:
+                        try:
+                            probe_info = json.loads(lines_out[-1])
+                        except ValueError:
+                            probe_info = {}
+                    h_obj = probe_info.get("health")
+                    if isinstance(h_obj, dict) and h_obj.get("status") == "ok":
+                        rem_node = str(h_obj.get("node_name") or "")
+                        if local_node and rem_node and rem_node != local_node:
+                            failures += 1
+                            emit(
+                                "FAIL",
+                                "3. SSH relay & port ownership",
+                                f"PORT CONFLICT on VPS 127.0.0.1:{remote_port} — currently bound to node {rem_node!r} "
+                                f"(local node is {local_node!r})! Run `harness_ctl.py provision-vps --ssh-target {ssh_target}`.",
+                            )
+                        else:
+                            emit(
+                                "PASS",
+                                "3. SSH relay connectivity",
+                                f"`ssh {ssh_target}` & VPS loopback 127.0.0.1:{remote_port}/healthz verified (node={rem_node or local_node})",
+                            )
+                    elif probe_info.get("port_listening"):
+                        failures += 1
+                        emit(
+                            "FAIL",
+                            "3. SSH relay connectivity",
+                            f"VPS 127.0.0.1:{remote_port} is bound by a dead/unresponsive socket ({probe_info.get('health_err', 'no healthz')}). "
+                            "Restart tunnel_runner to auto-reap the stale zombie sshd process.",
+                        )
+                    else:
+                        emit(
+                            "PASS",
+                            "3. SSH relay connectivity",
+                            f"`ssh {ssh_target}` succeeded (Note: VPS 127.0.0.1:{remote_port} is not listening yet — ensure relay service is started)",
+                        )
                 else:
                     failures += 1
                     stderr_msg = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -1433,11 +1486,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     emit(
                         "FAIL",
                         "3. SSH relay connectivity",
-                        f"`ssh {ssh_target} true` failed ({short_err})",
+                        f"`ssh {ssh_target}` failed ({short_err})",
                     )
             except subprocess.TimeoutExpired:
                 failures += 1
-                emit("FAIL", "3. SSH relay connectivity", f"`ssh {ssh_target} true` timed out after 15s")
+                emit("FAIL", "3. SSH relay connectivity", f"`ssh {ssh_target}` timed out after 15s")
     else:
         emit("SKIP", "3. Tunnel provider check", "No tunnel configured")
 
@@ -1563,6 +1616,551 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     return 1
 
 
+# ---------------------------------------------------------------------------
+# Multi-Node VPS Auto-Provisioner (`provision-vps`) & Fleet Inspector (`fleet`)
+# ---------------------------------------------------------------------------
+
+_CADDY_SITE_HDR_RE = re.compile(r"^([A-Za-z0-9.*-]+(?::\d+)?)\s*\{", re.MULTILINE)
+_CADDY_HANDLE_PATH_RE = re.compile(
+    r"handle_path\s+/([A-Za-z0-9._-]+)/\*\s*\{[\s\S]*?reverse_proxy\s+127\.0\.0\.1:(\d+)[\s\S]*?\}\s*\}",
+    re.MULTILINE,
+)
+_CADDY_FALLBACK_HANDLE_RE = re.compile(
+    r"(?<!handle_path )\bhandle\s*\{[\s\S]*?reverse_proxy\s+127\.0\.0\.1:(\d+)[\s\S]*?\}\s*\}",
+    re.MULTILINE,
+)
+_CADDY_BARE_PROXY_RE = re.compile(
+    r"(^[ \t]*reverse_proxy\s+127\.0\.0\.1:(\d+)\s*\{[^}]*\})",
+    re.MULTILINE,
+)
+
+
+def sanitize_node_slug(node_name: str) -> str:
+    raw = re.sub(r"[^A-Za-z0-9._-]+", "-", (node_name or "").strip()).strip("-.")
+    return raw or "node-1"
+
+
+def parse_caddy_routes(caddyfile_text: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """Parse primary site domain and `127.0.0.1:<port>` reverse_proxy routes from a Caddyfile."""
+    domain: str | None = None
+    for m in _CADDY_SITE_HDR_RE.finditer(caddyfile_text or ""):
+        cand = m.group(1).strip()
+        if cand and not cand.startswith(":80"):
+            domain = cand
+            break
+
+    routes: list[dict[str, Any]] = []
+    seen_ports_routes: set[tuple[str, int]] = set()
+    for m_hp in _CADDY_HANDLE_PATH_RE.finditer(caddyfile_text or ""):
+        slug = m_hp.group(1)
+        p = int(m_hp.group(2))
+        key = (f"/{slug}", p)
+        if key not in seen_ports_routes:
+            seen_ports_routes.add(key)
+            routes.append({"route": f"/{slug}", "slug": slug, "port": p, "kind": "handle_path"})
+
+    for m_fb in _CADDY_FALLBACK_HANDLE_RE.finditer(caddyfile_text or ""):
+        p = int(m_fb.group(1))
+        key = ("/", p)
+        if key not in seen_ports_routes:
+            seen_ports_routes.add(key)
+            routes.append({"route": "/", "slug": "(root)", "port": p, "kind": "root"})
+
+    if not routes:
+        for m_bp in _CADDY_BARE_PROXY_RE.finditer(caddyfile_text or ""):
+            p = int(m_bp.group(2))
+            routes.append({"route": "/", "slug": "(root)", "port": p, "kind": "bare_root"})
+    return domain, routes
+
+
+def allocate_vps_remote_port(
+    caddy_routes: list[dict[str, Any]],
+    bound_ports: set[int],
+    node_slug: str,
+    requested_port: int | None = None,
+    *,
+    route_mode: str = "path",
+    start_port: int = 18765,
+) -> tuple[int, bool]:
+    """Deterministically reuse or allocate a collision-free VPS loopback port (`18765..18899`)."""
+    target_slug = "(root)" if route_mode == "root" else node_slug
+    for r in caddy_routes:
+        if r.get("slug") == target_slug:
+            existing_p = int(r["port"])
+            if requested_port is None or int(requested_port) == existing_p:
+                return existing_p, True
+
+    port_owners = {int(r["port"]): str(r.get("slug")) for r in caddy_routes}
+    if requested_port is not None:
+        rp = int(requested_port)
+        owner = port_owners.get(rp)
+        if owner and owner != target_slug:
+            raise ValueError(
+                f"Requested --remote-port {rp} is already assigned to route '{owner}' in /etc/caddy/Caddyfile!"
+            )
+        return rp, False
+
+    taken = set(port_owners.keys()) | set(bound_ports)
+    for cand in range(start_port, start_port + 135):
+        if cand not in taken:
+            return cand, False
+    raise RuntimeError("No free VPS loopback ports available in range 18765..18899.")
+
+
+def upsert_caddy_node_route(
+    caddyfile_text: str,
+    domain: str,
+    node_slug: str,
+    remote_port: int,
+    *,
+    route_mode: str = "path",
+) -> str:
+    """Idempotently add or update a machine's reverse-proxy route inside `/etc/caddy/Caddyfile`."""
+    clean_domain = domain.strip()
+    text = (caddyfile_text or "").replace("\r\n", "\n")
+
+    if route_mode == "root":
+        new_root_block = (
+            "\thandle {\n"
+            f"\t\treverse_proxy 127.0.0.1:{remote_port} {{\n"
+            "\t\t\tflush_interval -1\n"
+            "\t\t}\n"
+            "\t}"
+        )
+        if _CADDY_FALLBACK_HANDLE_RE.search(text):
+            return _CADDY_FALLBACK_HANDLE_RE.sub(lambda _: new_root_block.lstrip("\t"), text, count=1)
+        if clean_domain not in text:
+            return f"{clean_domain} {{\n{new_root_block}\n}}\n"
+
+    new_hp_block = (
+        f"\thandle_path /{node_slug}/* {{\n"
+        f"\t\treverse_proxy 127.0.0.1:{remote_port} {{\n"
+        "\t\t\tflush_interval -1\n"
+        "\t\t}\n"
+        "\t}"
+    )
+
+    # 1. Existing `handle_path /<node_slug>/*` -> update port in place
+    slug_pat = re.compile(
+        rf"([ \t]*handle_path\s+/{re.escape(node_slug)}/\*\s*\{{[\s\S]*?reverse_proxy\s+127\.0\.0\.1:)(\d+)([\s\S]*?\}}\s*\}})",
+        re.MULTILINE,
+    )
+    if slug_pat.search(text):
+        return slug_pat.sub(rf"\g<1>{remote_port}\g<3>", text, count=1)
+
+    # 2. Existing `<clean_domain> { ... }` block -> insert before fallback `handle {` or before block closing `}`
+    dom_pat = re.compile(rf"^{re.escape(clean_domain)}\s*\{{", re.MULTILINE)
+    m_dom = dom_pat.search(text)
+    if m_dom:
+        brace_depth = 0
+        block_start = m_dom.end() - 1
+        block_end = -1
+        for idx in range(block_start, len(text)):
+            if text[idx] == "{":
+                brace_depth += 1
+            elif text[idx] == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    block_end = idx
+                    break
+        if block_end != -1:
+            inner = text[block_start + 1 : block_end]
+            # Upgrade bare single-node `reverse_proxy 127.0.0.1:<p>` into fallback `handle { ... }`
+            if "handle_path " not in inner and not re.search(r"\bhandle\s*\{", inner):
+                m_bare = _CADDY_BARE_PROXY_RE.search(inner)
+                if m_bare:
+                    bare_port = int(m_bare.group(2))
+                    wrapped_root = (
+                        "\thandle {\n"
+                        f"\t\treverse_proxy 127.0.0.1:{bare_port} {{\n"
+                        "\t\t\tflush_interval -1\n"
+                        "\t\t}\n"
+                        "\t}"
+                    )
+                    inner = inner[: m_bare.start()] + wrapped_root + inner[m_bare.end() :]
+
+            m_fb_pos = re.search(r"^[ \t]*handle\s*\{", inner, re.MULTILINE)
+            if m_fb_pos:
+                ins = m_fb_pos.start()
+                updated_inner = inner[:ins].rstrip("\n") + "\n" + new_hp_block + "\n" + inner[ins:]
+            else:
+                updated_inner = inner.rstrip() + "\n" + new_hp_block + "\n"
+            if not updated_inner.startswith("\n"):
+                updated_inner = "\n" + updated_inner
+            return text[: block_start + 1] + updated_inner + text[block_end:]
+
+    # 3. Fresh Caddyfile (strip default Ubuntu `:80` welcome stub if untouched)
+    stripped = text.strip()
+    if not stripped or (":80 {" in stripped and "/usr/share/caddy" in stripped and "reverse_proxy" not in stripped):
+        return (
+            "# Auto-managed by Local Coding Harness MCP (`harness_ctl.py provision-vps`)\n"
+            f"{clean_domain} {{\n"
+            f"{new_hp_block}\n"
+            "}\n"
+        )
+    return text.rstrip() + f"\n\n{clean_domain} {{\n{new_hp_block}\n}}\n"
+
+
+def _restart_local_relay_service_if_installed() -> str | None:
+    if sys.platform == "darwin" and shutil.which("launchctl"):
+        uid = os.getuid()
+        lbl = f"gui/{uid}/com.local.harness-relay"
+        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, check=False)
+        if chk.returncode == 0:
+            subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, check=False)
+            return f"restarted macOS LaunchAgent ({lbl})"
+    elif os.name == "nt":
+        chk = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-Command", "Get-ScheduledTask -TaskName LocalCodingHarnessRelay -ErrorAction Stop | Out-Null"],
+            capture_output=True,
+            check=False,
+        )
+        if chk.returncode == 0:
+            gw = PROJECT_ROOT / "remote-access" / "gateway.ps1"
+            pwsh = shutil.which("pwsh") or "powershell.exe"
+            subprocess.run(
+                [pwsh, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(gw), "-Action", "RestartTunnel"],
+                capture_output=True,
+                check=False,
+            )
+            return "restarted Windows Scheduled Task LocalCodingHarnessRelay"
+    elif shutil.which("systemctl"):
+        chk = subprocess.run(
+            ["systemctl", "--user", "list-unit-files", "local-harness-relay.service"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if "local-harness-relay.service" in (chk.stdout or ""):
+            subprocess.run(
+                ["systemctl", "--user", "restart", "local-harness-relay.service"],
+                capture_output=True,
+                check=False,
+            )
+            return "restarted systemd --user local-harness-relay.service"
+    return None
+
+
+def cmd_provision_vps(args: argparse.Namespace) -> int:
+    """Auto-allocate a collision-free VPS loopback port, update & validate `/etc/caddy/Caddyfile`,
+    harden VPS `sshd` ClientAliveInterval against zombie port locks, and wire local `tunnel.json`.
+    """
+    env_path = Path(args.env_file).resolve()
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
+    relay_path = Path(args.relay_file).resolve()
+    url_path = Path(args.url_file).resolve()
+
+    if not env_path.is_file():
+        rc_boot = cmd_configure(
+            argparse.Namespace(
+                env_file=str(env_path),
+                workspace=str(PROJECT_ROOT),
+                mode="code_writer",
+                port=8765,
+                node_name=args.node_slug or platform.node() or "local-node",
+                annotation_profile="standard",
+            )
+        )
+        if rc_boot != 0:
+            return rc_boot
+
+    env = parse_env_file(env_path)
+    secret = (env.get("HARNESS_URL_SECRET") or "").strip().strip("/")
+    node_name = (args.node_slug or env.get("HARNESS_NODE_NAME") or platform.node() or "node-1").strip()
+    node_slug = sanitize_node_slug(node_name)
+    ssh_target = str(args.ssh_target or "").strip()
+    if not ssh_target:
+        active = resolve_active_tunnel_config(tunnel_path, relay_path) or {}
+        ssh_target = str(active.get("ssh_target") or "").strip()
+    if not ssh_target:
+        print("Error: `--ssh-target <alias-or-user@vps>` is required.", file=sys.stderr)
+        return 2
+
+    ssh_bin = find_ssh_binary()
+    if not ssh_bin:
+        print("Error: OpenSSH client (`ssh`) not found on local PATH.", file=sys.stderr)
+        return 2
+
+    discover_py = (
+        "import json,pathlib,re,subprocess,urllib.request\n"
+        "cf=''\n"
+        "for cmd in (['sudo','-n','cat','/etc/caddy/Caddyfile'],['cat','/etc/caddy/Caddyfile']):\n"
+        "  p=subprocess.run(cmd,capture_output=True,text=True)\n"
+        "  if p.returncode==0:\n"
+        "    cf=p.stdout; break\n"
+        "ss=subprocess.run(['ss','-tln'],capture_output=True,text=True)\n"
+        "ports=[int(m) for m in re.findall(r':(18[78]\\d\\d)\\b', ss.stdout or '')]\n"
+        "pub_ip=''\n"
+        "for u in ('https://api.ipify.org','https://ifconfig.me/ip'):\n"
+        "  try:\n"
+        "    with urllib.request.urlopen(u, timeout=3) as r:\n"
+        "      cand=r.read().decode().strip()\n"
+        "      if re.match(r'^\\d+\\.\\d+\\.\\d+\\.\\d+$', cand): pub_ip=cand; break\n"
+        "  except Exception: pass\n"
+        "sshd_T=subprocess.run(['sudo','-n','sshd','-T'],capture_output=True,text=True)\n"
+        "cai=None\n"
+        "for ln in (sshd_T.stdout or '').splitlines():\n"
+        "  if ln.lower().startswith('clientaliveinterval '):\n"
+        "    cai=int(ln.split()[1]); break\n"
+        "print(json.dumps({'caddyfile':cf,'bound_ports':sorted(set(ports)),'public_ip':pub_ip,'client_alive_interval':cai}))\n"
+    )
+    disc_proc = subprocess.run(
+        [
+            ssh_bin,
+            "-n",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=15",
+            ssh_target,
+            f"python3 -c {json.dumps(discover_py)}",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=25,
+        check=False,
+    )
+    if disc_proc.returncode != 0:
+        print(f"Error connecting to VPS {ssh_target!r}: {(disc_proc.stderr or disc_proc.stdout).strip()}", file=sys.stderr)
+        return 1
+
+    disc_lines = [ln.strip() for ln in (disc_proc.stdout or "").splitlines() if ln.strip()]
+    vps_info = json.loads(disc_lines[-1])
+    existing_cf = str(vps_info.get("caddyfile") or "")
+    bound_ports = {int(x) for x in (vps_info.get("bound_ports") or [])}
+    existing_domain, caddy_routes = parse_caddy_routes(existing_cf)
+
+    domain = (args.domain or existing_domain or "").strip()
+    if not domain:
+        pub_ip = str(vps_info.get("public_ip") or "").strip()
+        if not pub_ip:
+            print("Error: Could not auto-detect VPS public IP; pass `--domain mcp.example.com` explicitly.", file=sys.stderr)
+            return 2
+        domain = f"{pub_ip}.sslip.io"
+
+    try:
+        chosen_port, reused = allocate_vps_remote_port(
+            caddy_routes,
+            bound_ports,
+            node_slug,
+            requested_port=args.remote_port,
+            route_mode=args.route_mode,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error allocating VPS port: {exc}", file=sys.stderr)
+        return 2
+
+    new_cf = upsert_caddy_node_route(
+        existing_cf,
+        domain,
+        node_slug,
+        chosen_port,
+        route_mode=args.route_mode,
+    )
+    need_sshd_harden = (not args.no_harden_sshd) and (
+        vps_info.get("client_alive_interval") in (None, 0)
+    )
+
+    apply_payload = json.dumps(
+        {
+            "caddyfile_changed": new_cf != existing_cf,
+            "new_caddyfile": new_cf,
+            "harden_sshd": need_sshd_harden,
+        }
+    )
+    apply_py = (
+        "import json,os,pathlib,shutil,subprocess,sys,tempfile\n"
+        "req=json.loads(sys.stdin.read())\n"
+        "res={'caddy_reloaded':False,'sshd_hardened':False}\n"
+        "if req['caddyfile_changed']:\n"
+        "  fd,tmp=tempfile.mkstemp(prefix='Caddyfile.harness.',suffix='.tmp',dir='/tmp')\n"
+        "  with os.fdopen(fd,'w',encoding='utf-8') as f: f.write(req['new_caddyfile'])\n"
+        "  os.chmod(tmp, 0o644)\n"
+        "  try:\n"
+        "    if shutil.which('caddy'):\n"
+        "      v=subprocess.run(['sudo','-n','caddy','validate','--config',tmp,'--adapter','caddyfile'],capture_output=True,text=True)\n"
+        "      if v.returncode!=0:\n"
+        "        print(json.dumps({'ok':False,'error':'caddy validate failed: '+(v.stderr or v.stdout)[-400:]})); sys.exit(0)\n"
+        "    subprocess.run(['sudo','-n','cp','-a','/etc/caddy/Caddyfile','/etc/caddy/Caddyfile.harness.bak'],capture_output=True)\n"
+        "    cp=subprocess.run(['sudo','-n','cp',tmp,'/etc/caddy/Caddyfile'],capture_output=True,text=True)\n"
+        "    if cp.returncode!=0:\n"
+        "      print(json.dumps({'ok':False,'error':'sudo cp /etc/caddy/Caddyfile failed: '+(cp.stderr or '')})); sys.exit(0)\n"
+        "    rl=subprocess.run(['sudo','-n','systemctl','reload','caddy'],capture_output=True,text=True)\n"
+        "    if rl.returncode!=0:\n"
+        "      rl=subprocess.run(['sudo','-n','systemctl','restart','caddy'],capture_output=True,text=True)\n"
+        "    res['caddy_reloaded']=(rl.returncode==0)\n"
+        "  finally:\n"
+        "    pathlib.Path(tmp).unlink(missing_ok=True)\n"
+        "if req['harden_sshd']:\n"
+        "  dropin='/etc/ssh/sshd_config.d/90-local-harness-keepalive.conf'\n"
+        "  fd2,tmp2=tempfile.mkstemp(prefix='sshd_harness.',dir='/tmp')\n"
+        "  with os.fdopen(fd2,'w',encoding='utf-8') as f:\n"
+        "    f.write('# Auto-managed by Local Coding Harness MCP to prevent zombie -R port locks\\nClientAliveInterval 30\\nClientAliveCountMax 3\\n')\n"
+        "  try:\n"
+        "    if subprocess.run(['sudo','-n','test','-d','/etc/ssh/sshd_config.d']).returncode==0:\n"
+        "      subprocess.run(['sudo','-n','cp',tmp2,dropin],check=False)\n"
+        "      t_chk=subprocess.run(['sudo','-n','sshd','-t'],capture_output=True,text=True)\n"
+        "      if t_chk.returncode==0:\n"
+        "        for svc in ('ssh','sshd'):\n"
+        "          if subprocess.run(['sudo','-n','systemctl','reload',svc],capture_output=True).returncode==0:\n"
+        "            res['sshd_hardened']=True; break\n"
+        "      else:\n"
+        "        subprocess.run(['sudo','-n','rm','-f',dropin],check=False)\n"
+        "  finally:\n"
+        "    pathlib.Path(tmp2).unlink(missing_ok=True)\n"
+        "print(json.dumps({'ok':True,**res}))\n"
+    )
+    app_proc = subprocess.run(
+        [
+            ssh_bin,
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=15",
+            ssh_target,
+            f"python3 -c {json.dumps(apply_py)}",
+        ],
+        input=apply_payload,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=25,
+        check=False,
+    )
+    if app_proc.returncode != 0:
+        print(f"Error applying VPS config: {(app_proc.stderr or app_proc.stdout).strip()}", file=sys.stderr)
+        return 1
+    app_res = json.loads([ln.strip() for ln in (app_proc.stdout or "").splitlines() if ln.strip()][-1])
+    if not app_res.get("ok"):
+        print(f"Error validating/applying VPS Caddyfile: {app_res.get('error')}", file=sys.stderr)
+        return 1
+
+    public_base = f"https://{domain}" if args.route_mode == "root" else f"https://{domain}/{node_slug}"
+    relay_obj = {
+        "ssh_target": ssh_target,
+        "bind_host": "127.0.0.1",
+        "remote_port": chosen_port,
+        "public_base_url": public_base,
+        "publish_url": True,
+    }
+    tunnel_obj = {"provider": "vps-ssh", **relay_obj}
+    relay_path.parent.mkdir(parents=True, exist_ok=True)
+    relay_path.write_text(json.dumps(relay_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _chmod_private(relay_path)
+    tunnel_path.write_text(json.dumps(tunnel_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _chmod_private(tunnel_path)
+    if secret:
+        url_path.write_text(f"{public_base}/{secret}/mcp\n", encoding="utf-8")
+        _chmod_private(url_path)
+
+    restarted_msg = None if args.no_restart else _restart_local_relay_service_if_installed()
+    shown_url = f"{public_base}/{secret}/mcp" if (args.reveal and secret) else f"{public_base}/<secret>/mcp"
+    if args.reveal:
+        print(SECRET_CREDENTIAL_WARNING, file=sys.stderr)
+    print("=== VPS Multi-Node Provisioning Complete ===")
+    print(f"  Node Slug     : {node_slug}")
+    print(f"  VPS Target    : {ssh_target}")
+    print(f"  Loopback Port : 127.0.0.1:{chosen_port} ({'reused existing route' if reused else 'newly allocated collision-free'})")
+    print(f"  Caddy Route   : {'updated & reloaded' if app_res.get('caddy_reloaded') else 'already up to date'}")
+    print(f"  SSHD Keepalive: {'hardened (ClientAliveInterval=30s)' if app_res.get('sshd_hardened') else 'already configured / unchanged'}")
+    if restarted_msg:
+        print(f"  Local Relay   : {restarted_msg}")
+    print(f"  Connector URL : {shown_url}")
+    return 0
+
+
+def cmd_fleet(args: argparse.Namespace) -> int:
+    """Inspect all registered machines and live tunnel health across a shared VPS."""
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
+    relay_path = Path(args.relay_file).resolve()
+    ssh_target = str(args.ssh_target or "").strip()
+    if not ssh_target:
+        active = resolve_active_tunnel_config(tunnel_path, relay_path) or {}
+        ssh_target = str(active.get("ssh_target") or "").strip()
+    if not ssh_target:
+        print("Error: No VPS `ssh_target` configured in tunnel.json/relay.json (pass `--ssh-target <vps>`).", file=sys.stderr)
+        return 2
+    ssh_bin = find_ssh_binary()
+    if not ssh_bin:
+        print("Error: OpenSSH client (`ssh`) not found on PATH.", file=sys.stderr)
+        return 2
+
+    fleet_py = (
+        "import json,re,subprocess,urllib.request\n"
+        "cf=''\n"
+        "for cmd in (['sudo','-n','cat','/etc/caddy/Caddyfile'],['cat','/etc/caddy/Caddyfile']):\n"
+        "  p=subprocess.run(cmd,capture_output=True,text=True)\n"
+        "  if p.returncode==0: cf=p.stdout; break\n"
+        "ss=subprocess.run(['ss','-tln'],capture_output=True,text=True)\n"
+        "bound={int(m) for m in re.findall(r':(18[78]\\d\\d)\\b', ss.stdout or '')}\n"
+        "ports=sorted(bound | {int(m) for m in re.findall(r'127\\.0\\.0\\.1:(18[78]\\d\\d)\\b', cf)})\n"
+        "health={}\n"
+        "for p in ports:\n"
+        "  try:\n"
+        "    with urllib.request.urlopen(f'http://127.0.0.1:{p}/healthz', timeout=2.0) as r:\n"
+        "      health[str(p)]=json.loads(r.read().decode('utf-8','replace'))\n"
+        "  except Exception:\n"
+        "    health[str(p)]=None\n"
+        "print(json.dumps({'caddyfile':cf,'bound':sorted(bound),'health':health}))\n"
+    )
+    proc = subprocess.run(
+        [
+            ssh_bin,
+            "-n",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=15",
+            ssh_target,
+            f"python3 -c {json.dumps(fleet_py)}",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=25,
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(f"Error querying VPS fleet on {ssh_target!r}: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
+        return 1
+
+    data = json.loads([ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()][-1])
+    domain, routes = parse_caddy_routes(str(data.get("caddyfile") or ""))
+    bound_set = {int(x) for x in (data.get("bound") or [])}
+    health_map: dict[str, Any] = data.get("health") or {}
+    route_by_port = {int(r["port"]): str(r["route"]) for r in routes}
+    all_ports = sorted(set(route_by_port.keys()) | bound_set)
+
+    print(f"=== VPS Multi-Node Relay Fleet (domain={domain or 'n/a'} | total_nodes={len(all_ports)}) ===")
+    print(f"{'PORT':<7} {'ROUTE':<24} {'STATE':<13} {'NODE_NAME':<22} {'PLATFORM':<10} {'VERSION'}")
+    for p in all_ports:
+        route_str = route_by_port.get(p, "(unrouted)")
+        h = health_map.get(str(p))
+        if isinstance(h, dict) and h.get("status") == "ok":
+            st = "ONLINE"
+            n_name = str(h.get("node_name") or "-")
+            plat = str(h.get("platform") or "-")
+            ver = str(h.get("version") or "-")
+        elif p in bound_set:
+            st = "ZOMBIE_PORT"
+            n_name, plat, ver = "(dead sshd socket)", "-", "-"
+        else:
+            st = "TUNNEL_DOWN"
+            n_name, plat, ver = "(offline)", "-", "-"
+        print(f"{p:<7} {route_str:<24} {st:<13} {n_name:<22} {plat:<10} {ver}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--env-file", default=str(DEFAULT_ENV_FILE), help=argparse.SUPPRESS)
@@ -1668,6 +2266,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--watch-glob", help="trigger check immediately when matching workspace files change")
     p_ap.add_argument("--background", action="store_true", help="run `start` detached in background (.harness/autopilot.pid)")
 
+    p_vps = sub.add_parser(
+        "provision-vps",
+        parents=[common],
+        help="one-command multi-machine VPS setup: auto-allocate free port, update/validate Caddyfile, harden sshd keepalive, and wire tunnel",
+    )
+    p_vps.add_argument("--ssh-target", help="VPS SSH alias or user@host (defaults to existing relay.json/tunnel.json target)")
+    p_vps.add_argument("--domain", help="public HTTPS domain on VPS (auto-detected from Caddyfile or <vps-ip>.sslip.io if omitted)")
+    p_vps.add_argument("--remote-port", type=int, default=None, help="explicit VPS loopback port (auto-allocates collision-free 18765+ if omitted)")
+    p_vps.add_argument("--node-slug", help="URL path prefix /<node-slug> (defaults to sanitized HARNESS_NODE_NAME)")
+    p_vps.add_argument("--route-mode", choices=("path", "root"), default="path", help="Caddy routing style: 'path' (/<node-slug>/*, default) or 'root' (/)")
+    p_vps.add_argument("--no-harden-sshd", action="store_true", help="skip installing /etc/ssh/sshd_config.d keepalive drop-in on VPS")
+    p_vps.add_argument("--no-restart", action="store_true", help="do not restart local relay service after updating config")
+    p_vps.add_argument("--reveal", action="store_true", help="reveal full plaintext HARNESS_URL_SECRET in printed connector URL")
+
+    p_flt = sub.add_parser(
+        "fleet",
+        parents=[common],
+        help="inspect all machines, Caddy routes, tunnel states, and versions across your shared VPS",
+    )
+    p_flt.add_argument("--ssh-target", help="VPS SSH alias or user@host (defaults to configured tunnel/relay target)")
+
     p_doc = sub.add_parser("doctor", parents=[common], help="run end-to-end local, SSH, and public security checks")
     p_doc.add_argument("--local-only", action="store_true", help="skip remote SSH and public HTTPS checks")
 
@@ -1694,6 +2313,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_configure(args)
     if cmd == "autopilot":
         return cmd_autopilot(args)
+    if cmd == "provision-vps":
+        return cmd_provision_vps(args)
+    if cmd == "fleet":
+        return cmd_fleet(args)
     if cmd == "doctor":
         return cmd_doctor(args)
     parser.error(f"Unknown subcommand: {cmd}")
