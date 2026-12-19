@@ -2293,6 +2293,13 @@ diff --git a/src/service.py b/src/service.py
         )
         self.assertNotIn('& "alpha"', ps_cmp_argv[-1])
 
+        # 4. Cross-OS SSH base64 Python one-liner wrapper contains zero raw newlines or `$`
+        b64_cmd = harness_ctl._remote_py_b64_cmd("import json\nprint(json.dumps({'ok': True}))\n")
+        self.assertNotIn("\n", b64_cmd)
+        self.assertNotIn("\\n", b64_cmd)
+        self.assertNotIn("$", b64_cmd)
+        self.assertTrue(b64_cmd.startswith('python3 -c "import base64;exec('))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

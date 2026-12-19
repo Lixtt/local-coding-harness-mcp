@@ -16,6 +16,7 @@ to `remote-access/current-url.txt` (mode `0600`).
 from __future__ import annotations
 
 import atexit
+import base64
 import json
 import os
 import re
@@ -492,7 +493,13 @@ def heal_or_diagnose_vps_remote_port(
     ]
     if cfg.get("ssh_port"):
         ssh_cmd.extend(["-p", str(int(cfg["ssh_port"]))])
-    ssh_cmd.extend([target, f"python3 -c {json.dumps(remote_py)}"])
+    b64_py = base64.b64encode(remote_py.encode("utf-8")).decode("ascii")
+    ssh_cmd.extend(
+        [
+            target,
+            f"python3 -c \"import base64;exec(base64.b64decode('{b64_py}').decode('utf-8'))\"",
+        ]
+    )
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     try:

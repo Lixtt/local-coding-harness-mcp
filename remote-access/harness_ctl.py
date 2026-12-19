@@ -16,6 +16,7 @@ Works identically on Windows, Linux, macOS, and WSL2:
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import platform
@@ -38,6 +39,16 @@ DEFAULT_ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_RELAY_FILE = RUN_DIR / "relay.json"
 DEFAULT_TUNNEL_FILE = RUN_DIR / "tunnel.json"
 DEFAULT_URL_FILE = RUN_DIR / "current-url.txt"
+
+
+def _remote_py_b64_cmd(src: str) -> str:
+    """Wrap multi-line Python source into a single-line pure-base64 `python3 -c` command.
+
+    Prevents cross-OS quoting bugs (e.g., Windows `ssh.exe` -> remote POSIX `sh` interpreting
+    literal `\\n` or `$` inside double-quoted `json.dumps(...)` strings).
+    """
+    b64 = base64.b64encode(src.encode("utf-8")).decode("ascii")
+    return f"python3 -c \"import base64;exec(base64.b64decode('{b64}').decode('utf-8'))\""
 DEFAULT_LOG_DIR = RUN_DIR / "logs"
 
 MODES = ("architect", "code_writer", "full")
@@ -1429,7 +1440,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                         "-o",
                         "ConnectTimeout=15",
                         ssh_target,
-                        f"python3 -c {json.dumps(probe_py)}",
+                        _remote_py_b64_cmd(probe_py),
                     ],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -1916,7 +1927,7 @@ def cmd_provision_vps(args: argparse.Namespace) -> int:
             "-o",
             "ConnectTimeout=15",
             ssh_target,
-            f"python3 -c {json.dumps(discover_py)}",
+            _remote_py_b64_cmd(discover_py),
         ],
         capture_output=True,
         text=True,
@@ -2025,7 +2036,7 @@ def cmd_provision_vps(args: argparse.Namespace) -> int:
             "-o",
             "ConnectTimeout=15",
             ssh_target,
-            f"python3 -c {json.dumps(apply_py)}",
+            _remote_py_b64_cmd(apply_py),
         ],
         input=apply_payload,
         capture_output=True,
@@ -2122,7 +2133,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             "-o",
             "ConnectTimeout=15",
             ssh_target,
-            f"python3 -c {json.dumps(fleet_py)}",
+            _remote_py_b64_cmd(fleet_py),
         ],
         capture_output=True,
         text=True,
