@@ -1,4 +1,4 @@
-"""Local Coding Harness MCP (v0.7.3) — Modular Local & Remote-SSH coding agent IDE harness package."""
+"""Local Coding Harness MCP (v0.8.0) — Modular Local & Remote-SSH coding agent IDE harness package."""
 
 from __future__ import annotations
 
@@ -37,12 +37,21 @@ from .exceptions import (
 )
 from .formatting import format_tool_result
 from .mcp_server import (
+    MCP_SERVER_DESCRIPTION,
     MCP_SERVER_INSTRUCTIONS,
     build_mcp_server,
     create_http_asgi_app,
     main,
     parse_args,
     resolve_default_workspace,
+)
+from .mission import (
+    MISSION_PROGRESS_FILENAME,
+    MISSION_STATE_FILENAME,
+    MissionAndTimerMixin,
+    load_mission_file,
+    render_mission_progress_md,
+    save_mission_bundle,
 )
 from .notebook import (
     IMAGE_MIME_BY_EXT,
@@ -180,7 +189,14 @@ __all__ = [
     "copy_uvicorn_log_config_with_redaction",
     "format_tool_result",
     "CodingHarnessEngine",
+    "MCP_SERVER_DESCRIPTION",
     "MCP_SERVER_INSTRUCTIONS",
+    "MISSION_STATE_FILENAME",
+    "MISSION_PROGRESS_FILENAME",
+    "MissionAndTimerMixin",
+    "load_mission_file",
+    "render_mission_progress_md",
+    "save_mission_bundle",
     "build_mcp_server",
     "create_http_asgi_app",
     "parse_args",

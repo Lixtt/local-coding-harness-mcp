@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import select
 import shutil
 import signal
@@ -155,6 +156,7 @@ class TerminalAndTaskMixin:
             rel_cwd=rel_cwd,
             env=env,
         )
+        bg_task.session_id = sess.session_id
 
         reader = threading.Thread(
             target=self._task_output_reader,
@@ -241,7 +243,7 @@ class TerminalAndTaskMixin:
             "backend": bg_task.backend,
             "cwd": rel_cwd,
             "output_so_far": initial_output,
-            "hint": "Use manage_task(action='status'|'send_input'|'kill', task_id=...) to interact.",
+            "hint": "Use manage_task(action='wait'|'status'|'send_input'|'kill', task_id=...) to monitor or interact.",
         }
 
     def _spawn_backend_task(
@@ -525,11 +527,14 @@ class TerminalAndTaskMixin:
 
     def manage_task(
         self,
-        action: Literal["list", "status", "send_input", "kill", "prune"],
+        action: Literal["list", "status", "wait", "send_input", "kill", "prune"],
         task_id: str | None = None,
         input_text: str | None = None,
         control_key: Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None = None,
         strip_ansi: bool = True,
+        timeout_ms: int = 10_000,
+        until_regex: str | None = None,
+        session_id: str = "default",
     ) -> dict[str, Any]:
         with self._tasks_lock:
             if action == "prune":
@@ -568,6 +573,121 @@ class TerminalAndTaskMixin:
                     )
                 return {"tasks": items}
 
+            if action == "wait":
+                compiled_re: re.Pattern[str] | None = None
+                if until_regex is not None and until_regex.strip():
+                    try:
+                        compiled_re = re.compile(until_regex)
+                    except re.error as exc:
+                        raise HarnessError(f"Invalid `until_regex` pattern {until_regex!r}: {exc}") from exc
+
+                if task_id and task_id.strip():
+                    wanted_ids = [x.strip() for x in task_id.split(",") if x.strip()]
+                    missing_ids = [x for x in wanted_ids if x not in self._tasks]
+                    if missing_ids:
+                        raise HarnessError(
+                            f"Unknown task_id(s): {missing_ids}. Call manage_task(action='list')."
+                        )
+                    watched_tasks = [self._tasks[x] for x in wanted_ids]
+                else:
+                    self._gc_completed_tasks_locked()
+                    watched_tasks = [t for t in self._tasks.values() if t.poll() is None]
+                    if not watched_tasks:
+                        return {
+                            "action": "wait",
+                            "wake_reason": "no_running_tasks",
+                            "still_running": False,
+                            "waited_ms": 0,
+                            "tasks": [],
+                            "output": "",
+                        }
+
+        if action == "wait":
+            # Hard-cap wait window at 12,000 ms so it NEVER triggers ~20s MCP client timeouts (`MCPError code=4`)!
+            bounded_ms = max(100, min(int(timeout_ms), 12_000))
+            t_start = time.monotonic()
+            deadline = t_start + (bounded_ms / 1000.0)
+            acc_by_id: dict[str, list[str]] = {t.task_id: [] for t in watched_tasks}
+            wake_reason = "timeout_chunk_elapsed"
+            matched_tid: str | None = None
+            matched_text: str | None = None
+
+            while True:
+                for t in watched_tasks:
+                    chunk = t.read_new_output(strip_ansi=strip_ansi)
+                    if chunk:
+                        acc_by_id[t.task_id].append(chunk)
+                    if compiled_re is not None:
+                        joined_so_far = "".join(acc_by_id[t.task_id])
+                        probe_text = joined_so_far if joined_so_far else t.read_all_output(
+                            max_chars=8000, strip_ansi=strip_ansi
+                        )
+                        m = compiled_re.search(probe_text)
+                        if m:
+                            wake_reason = "regex_matched"
+                            matched_tid = t.task_id
+                            matched_text = m.group(0)[:200]
+                            break
+                    rc = t.poll()
+                    if rc is not None:
+                        final_tail = t.read_new_output(strip_ansi=strip_ansi)
+                        if final_tail:
+                            acc_by_id[t.task_id].append(final_tail)
+                        t.exit_notified = True
+                        self._cleanup_task_handles(t)
+                        wake_reason = "task_exited"
+                        matched_tid = t.task_id
+                        break
+
+                if wake_reason != "timeout_chunk_elapsed" or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.035)
+
+            waited_ms = int((time.monotonic() - t_start) * 1000)
+            still_running = any(t.poll() is None for t in watched_tasks)
+            task_summaries: list[dict[str, Any]] = []
+            combined_chunks: list[str] = []
+            for t in watched_tasks:
+                rc = t.poll()
+                out_piece = "".join(acc_by_id[t.task_id])
+                if len(watched_tasks) > 1 and out_piece:
+                    combined_chunks.append(f"=== {t.task_id} ===\n{out_piece}")
+                elif out_piece:
+                    combined_chunks.append(out_piece)
+                task_summaries.append(
+                    {
+                        "task_id": t.task_id,
+                        "status": "running" if rc is None else "completed",
+                        "exit_code": rc,
+                        "uptime_sec": round((t.ended_at or time.time()) - t.started_at, 1),
+                    }
+                )
+
+            primary = watched_tasks[0]
+            combined_out = "\n".join(combined_chunks)
+            if len(combined_out) > 16_000:
+                combined_out = "... [wait chunk head omitted] ...\n" + combined_out[-16_000:]
+
+            res_wait: dict[str, Any] = {
+                "action": "wait",
+                "task_id": primary.task_id if len(watched_tasks) == 1 else ",".join(t.task_id for t in watched_tasks),
+                "wake_reason": wake_reason,
+                "still_running": still_running,
+                "exit_code": primary.exit_code if len(watched_tasks) == 1 else None,
+                "matched_task_id": matched_tid,
+                "matched_text": matched_text,
+                "waited_ms": waited_ms,
+                "tasks": task_summaries,
+                "output": combined_out,
+            }
+            if still_running and wake_reason == "timeout_chunk_elapsed":
+                res_wait["hint"] = (
+                    f"Task still running after {waited_ms}ms safe wait chunk; "
+                    "call manage_task(action='wait', ...) again to continue waiting or proceed with parallel edits."
+                )
+            return res_wait
+
+        with self._tasks_lock:
             self._gc_completed_tasks_locked(exclude_task_id=task_id)
             if not task_id or task_id not in self._tasks:
                 raise HarnessError(
@@ -702,6 +822,7 @@ class TerminalAndTaskMixin:
             rel_cwd=rel_cwd,
             env=env,
         )
+        bg_task.session_id = sess.session_id
         reader = threading.Thread(
             target=self._task_output_reader,
             args=(bg_task,),

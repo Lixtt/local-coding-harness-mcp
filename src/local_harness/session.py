@@ -91,6 +91,10 @@ class WorkspaceSession:
     persistent_env: dict[str, str] = field(default_factory=dict)
     checkpoints: list[EditCheckpoint] = field(default_factory=list)
     checkpoint_seq: int = 0
+    calls_since_progress: int = 0
+    last_known_checkpoint_seq: int = 0
+    cached_mission: dict[str, Any] | None = None
+    cached_mission_mtime_ns: int = -1
     created_at: float = field(default_factory=time.time)
     last_accessed: float = field(default_factory=time.time)
 

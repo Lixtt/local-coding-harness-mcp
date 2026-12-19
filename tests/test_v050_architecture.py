@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.7.3")
+        self.assertEqual(HARNESS_VERSION, "0.8.0")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.7.3")
+        self.assertEqual(info_a["version"], "0.8.0")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -337,10 +337,11 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         blocks = mcp_out.content if hasattr(mcp_out, "content") else mcp_out
         self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
 
-        # 4. Strictly 14 orthogonal core IDE MCP tools with zero legacy alias bloat
+        # 4. Strictly 15 orthogonal core IDE MCP tools with zero legacy alias bloat
         listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
-        self.assertEqual(len(listed_names), 14)
+        self.assertEqual(len(listed_names), 15)
         self.assertIn("code_diagnostics", listed_names)
+        self.assertIn("mission_control", listed_names)
         self.assertNotIn("switch_mode", listed_names)
         self.assertNotIn("delete_path", listed_names)
         self.assertNotIn("task_tracker", listed_names)
@@ -1469,7 +1470,7 @@ diff --git a/src/service.py b/src/service.py
                 timeout=10,
             )
             self.assertEqual(help_proc.returncode, 0)
-            self.assertIn("0.7.3", help_proc.stdout)
+            self.assertIn("0.8.0", help_proc.stdout)
 
         cc_mac = io.StringIO()
         with redirect_stdout(cc_mac):
@@ -1920,6 +1921,215 @@ diff --git a/src/service.py b/src/service.py
         o_res = self.engine.code_outline(symbol="WorkerPool")
         self.assertLess(time.monotonic() - t0, 1.0)
         self.assertGreaterEqual(o_res["count"], 1)
+
+    def test_23_v080_mission_control_verify_gates_bounded_wait_ambient_hud_and_server_description(self) -> None:
+        from harness_server import MCP_SERVER_DESCRIPTION
+
+        mcp = build_mcp_server(self.engine, output_format="compact")
+        self.assertIn("Remote-SSH", MCP_SERVER_DESCRIPTION)
+        self.assertIn("mission", MCP_SERVER_DESCRIPTION.lower())
+
+        # 0. Idle workspace emits ZERO `[MISSION HUD]` token overhead
+        idle_call = asyncio.run(mcp.call_tool("find_files", {"pattern": "*.py"}))
+        idle_txt = (idle_call.content if hasattr(idle_call, "content") else idle_call)[0].text
+        self.assertNotIn("[MISSION HUD:", idle_txt)
+
+        # 1. Initialize a 2-milestone mission with executable `verify_cmd` & `expect_files`
+        py_exe = sys.executable
+        init_res = self.engine.mission_control(
+            action="init",
+            goal="Ship verified v0.8.0 pipeline",
+            milestones=[
+                {
+                    "id": "m1",
+                    "title": "Generate verified report artifact",
+                    "verify_cmd": f'"{py_exe}" -c "import pathlib,sys; p=pathlib.Path(\'artifacts/report.txt\'); sys.exit(0 if p.is_file() and \'PASS_OK\' in p.read_text() else 2)"',
+                    "expect_files": ["artifacts/report.txt"],
+                },
+                {
+                    "id": "m2",
+                    "title": "Create final release stamp",
+                    "expect_files": ["artifacts/release.stamp"],
+                },
+            ],
+            max_stall_calls=4,
+            timebox_minutes=30,
+        )
+        self.assertTrue(init_res["ok"])
+        self.assertEqual(init_res["total_milestones"], 2)
+        self.assertEqual(init_res["active_milestone"]["id"], "m1")
+        self.assertTrue((self.ws_a / ".harness" / "mission.json").is_file())
+        self.assertTrue((self.ws_a / ".harness" / "PROGRESS.md").is_file())
+
+        # 2. Hard Definition-of-Done Gate MUST reject premature completion!
+        blocked = self.engine.mission_control(
+            action="update",
+            milestone_id="m1",
+            milestone_status="completed",
+        )
+        self.assertTrue(blocked["verification_gate_blocked"])
+        self.assertFalse(blocked["verification"]["passed"])
+        self.assertEqual(blocked["active_milestone"]["id"], "m1")
+
+        # 3. Record a dead-end & register an immediate countdown timer; verify `harness_init` recovers full state
+        self.engine.mission_control(
+            action="add_dead_end",
+            milestone_id="m1",
+            note="Naive batch size 512 caused CUDA OOM",
+        )
+        self.engine.mission_control(
+            action="timer_set",
+            timer_id="tm_check",
+            label="Inspect loss curve now",
+            delay_sec=1.0,
+        )
+        reinit_call = asyncio.run(mcp.call_tool("harness_init", {}))
+        reinit_txt = (reinit_call.content if hasattr(reinit_call, "content") else reinit_call)[0].text
+        self.assertIn("=== Active Mission:", reinit_txt)
+        self.assertIn("Naive batch size 512 caused CUDA OOM", reinit_txt)
+
+        # 4. Stall Detector + Timer Due injection on piggybacked `[MISSION HUD]`
+        time.sleep(1.1)
+        last_hud_txt = ""
+        for _ in range(4):
+            c_out = asyncio.run(mcp.call_tool("find_files", {"pattern": "*.py"}))
+            last_hud_txt = (c_out.content if hasattr(c_out, "content") else c_out)[0].text
+            if "TIMER DUE [tm_check]" in last_hud_txt:
+                timer_seen = True
+        self.assertTrue(locals().get("timer_seen", False))
+        self.assertIn("[MISSION HUD:", last_hud_txt)
+        self.assertIn("STALL ALERT(", last_hud_txt)
+
+        # 5. `manage_task(action="wait")` with `until_regex` wakes up immediately (<2.5s) even when `timeout_ms=99000`
+        bg = self.engine.execute_bash(
+            command=f'"{py_exe}" -c "import time,sys; time.sleep(0.35); print(\'SERVER_READY_9001\', flush=True); time.sleep(0.45); print(\'ALL_DONE\', flush=True)"',
+            wait_ms_before_async=100,
+        )
+        self.assertEqual(bg["status"], "running")
+        tid = bg["task_id"]
+        t0 = time.monotonic()
+        w1 = self.engine.manage_task(
+            action="wait",
+            task_id=tid,
+            timeout_ms=99_000,
+            until_regex="SERVER_READY_9001",
+        )
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual(w1["wake_reason"], "regex_matched")
+        self.assertEqual(w1["matched_text"], "SERVER_READY_9001")
+
+        w2 = self.engine.manage_task(action="wait", task_id=tid, timeout_ms=5_000)
+        self.assertEqual(w2["wake_reason"], "task_exited")
+        self.assertFalse(w2["still_running"])
+        self.assertEqual(w2["exit_code"], 0)
+
+        # 6. Satisfy `m1` contract -> `m1` completes AND `m2` auto-promotes to `in_progress`!
+        self.engine.write_file("artifacts/report.txt", "status=PASS_OK\n", overwrite=True)
+        m1_done = self.engine.mission_control(
+            action="update",
+            milestone_id="m1",
+            milestone_status="completed",
+            note="Report generated and verified",
+        )
+        self.assertFalse(m1_done["verification_gate_blocked"])
+        self.assertEqual(m1_done["completed_milestones"], 1)
+        self.assertEqual(m1_done["active_milestone"]["id"], "m2")
+
+        self.engine.write_file("artifacts/release.stamp", "v0.8.0\n", overwrite=True)
+        m2_done = self.engine.mission_control(
+            action="update",
+            milestone_id="m2",
+            milestone_status="completed",
+        )
+        self.assertEqual(m2_done["status"], "completed")
+        self.assertEqual(m2_done["completed_milestones"], 2)
+
+        # 7. `clear` archives to `missions_history.jsonl` and restores 0-token idle mode
+        clr = self.engine.mission_control(action="clear")
+        self.assertTrue(clr["cleared"])
+        self.assertTrue((self.ws_a / ".harness" / "missions_history.jsonl").is_file())
+        post_clear = asyncio.run(mcp.call_tool("find_files", {"pattern": "*.py"}))
+        post_txt = (post_clear.content if hasattr(post_clear, "content") else post_clear)[0].text
+        self.assertNotIn("[MISSION HUD:", post_txt)
+
+    def test_24_v080_autopilot_zero_token_promotion_custom_agent_handoff_and_stall_circuit_breaker(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        ra_dir = str(Path(__file__).resolve().parent.parent / "remote-access")
+        if ra_dir not in sys.path:
+            sys.path.insert(0, ra_dir)
+        import autopilot_runner  # type: ignore[import-not-found]
+        import harness_ctl  # type: ignore[import-not-found]
+
+        ap_ws = Path(self.tmp.name) / "ws_autopilot"
+        ap_ws.mkdir(parents=True, exist_ok=True)
+        eng_ap = CodingHarnessEngine(workspace_root=ap_ws, default_mode="code_writer")
+        (ap_ws / "step1.ok").write_text("ready\n", encoding="utf-8")
+
+        eng_ap.mission_control(
+            action="init",
+            goal="Unattended 2-stage pipeline",
+            milestones=[
+                {"id": "m1", "title": "Pre-satisfied dataset check", "expect_files": ["step1.ok"]},
+                {"id": "m2", "title": "Produce trained model weights", "expect_files": ["weights.bin"]},
+            ],
+        )
+
+        # 1. `verify-only` promotes `m1` deterministically with ZERO LLM calls!
+        c1 = autopilot_runner.run_autopilot_cycle(
+            autopilot_runner.AutopilotConfig(workspace=ap_ws, agent="verify-only", once=True)
+        )
+        self.assertFalse(c1["llm_invoked"])
+        self.assertIn("m1", c1["promoted_milestones"])
+        self.assertEqual(c1["status"], "active")
+
+        # 2. Stall Circuit Breaker trips after `stall_limit=2` no-op agent cycles (instead of burning `max_cycles=6`)!
+        noop_cmd = f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'no progress\')"'
+        loop_stalled = autopilot_runner.run_autopilot_loop(
+            autopilot_runner.AutopilotConfig(
+                workspace=ap_ws,
+                agent_cmd=noop_cmd,
+                interval_sec=0.05,
+                max_cycles=6,
+                stall_limit=2,
+            )
+        )
+        self.assertEqual(loop_stalled["llm_cycles"], 2)
+        self.assertIn("circuit_breaker_stalled", loop_stalled["exit_reason"])
+
+        # 3. Real progress `--agent-cmd` creates `weights.bin` -> post-cycle verification marks mission `completed`!
+        solve_cmd = f'"{sys.executable}" -c "import pathlib,sys; prompt=sys.stdin.read(); assert \'m2\' in prompt; pathlib.Path(\'weights.bin\').write_bytes(b\'OK\')"'
+        c_solve = autopilot_runner.run_autopilot_cycle(
+            autopilot_runner.AutopilotConfig(workspace=ap_ws, agent_cmd=solve_cmd, once=True)
+        )
+        self.assertTrue(c_solve["llm_invoked"])
+        self.assertEqual(c_solve["status"], "completed")
+        self.assertIn("m2", c_solve["promoted_milestones"])
+
+        # 4. `harness_ctl.py autopilot status` & `install-local-launcher --install-skill --skills-dir`
+        st_buf = io.StringIO()
+        with redirect_stdout(st_buf):
+            rc_st = harness_ctl.main(["autopilot", "status", "--workspace", str(ap_ws)])
+        self.assertEqual(rc_st, 0)
+        self.assertIn("[COMPLETED] (2/2 milestones)", st_buf.getvalue())
+
+        sk_dir = ap_ws / "custom_skills"
+        ln_dir = ap_ws / "custom_bin"
+        ln_buf = io.StringIO()
+        with redirect_stdout(ln_buf):
+            rc_ln = harness_ctl.main(
+                [
+                    "install-local-launcher",
+                    "--output-dir",
+                    str(ln_dir),
+                    "--install-skill",
+                    "--skills-dir",
+                    str(sk_dir),
+                ]
+            )
+        self.assertEqual(rc_ln, 0)
+        self.assertTrue((sk_dir / "local-coding-harness" / "SKILL.md").is_file())
 
 
 if __name__ == "__main__":

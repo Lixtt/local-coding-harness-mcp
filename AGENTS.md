@@ -1,4 +1,4 @@
-# AGENTS.md — Local Coding Harness MCP (v0.7.3)
+# AGENTS.md — Local Coding Harness MCP (v0.8.0)
 
 ## Architecture Overview
 - `src/local_harness/`: Modular core package:
@@ -10,10 +10,11 @@
   - `notebook.py`: Pure-stdlib Jupyter `.ipynb` clean cell renderer/editor & PNG/JPEG/WebP/GIF header dimension parser for multimodal `ImageContent` vision.
   - `documents.py`: Hardened stat-first rich document parser for `.pdf` (`pypdf` lazy file stream + CLI/stdlib fallbacks) and OpenXML `.pptx` / `.docx` / `.xlsx` (on-disk ZIP Central Directory streaming, 6s wall-clock parse budget to prevent 20s MCP client timeouts, ZIP-bomb/`<!ENTITY` guards & LRU cache).
   - `skills.py` & `session.py`: `WorkspaceSession` isolation (`session_id`), persistent `cwd`/`env`, `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` context discovery, multi-ecosystem local Agent Skill (`SKILL.md`) discovery, and read-only skill root resolution.
+  - `mission.py`: Compaction-proof long-horizon Mission Contract (`.harness/mission.json` + `.harness/PROGRESS.md`), executable Definition-of-Done gates (`verify_cmd` + `expect_files`), `dead_ends` ledger, stall detector, watchdog timers, and zero-roundtrip `[MISSION HUD]` injection (`mission_control`).
   - `formatting.py`: Token-lean unescaped `compact` LLM output formatter (`HARNESS_OUTPUT_FORMAT=compact|json`).
-  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 14 orthogonal IDE MCP tools, and `HARNESS_ANNOTATION_PROFILE=standard|trusted` annotation profile control.
+  - `security.py` & `mcp_server.py`: Pure-ASGI auth, Uvicorn secret redaction, 15 orthogonal IDE MCP tools, rich `serverInfo.description` metadata for zero-`@` auto-discovery, and `HARNESS_ANNOTATION_PROFILE=standard|trusted` annotation profile control.
 - `src/harness_server.py`: CLI entrypoint & public package façade.
-- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, unified zero-VPS & VPS `tunnel_runner.py` (`cloudflare-quick`, `ngrok`, `cloudflare-named`, `tailscale-funnel`, `vps-ssh` with outbound proxy + `NO_PROXY` loopback protection), `harness_ctl.py` (`set-workspace`, `client-config`, `install-local-launcher`, `use-tunnel`, 6-step `doctor`), `skills/local-coding-harness/SKILL.md`, and Windows/WSL2/macOS daemon scripts.
+- `remote-access/`: Stdlib-only `bootstrap.py`, `server_runner.py`, `autopilot_runner.py` (zero-token OS sentinel & unattended CLI continuation runner with 4 circuit breakers), unified zero-VPS & VPS `tunnel_runner.py`, `harness_ctl.py` (`autopilot`, `set-workspace`, `client-config`, `install-local-launcher`, `use-tunnel`, 6-step `doctor`), `skills/local-coding-harness/SKILL.md`, and Windows/WSL2/macOS daemon scripts.
 
 ## Engineering & Security Rules
 - **Zero Secret Leakage**: Never print or commit `.env`, `HARNESS_URL_SECRET`, `HARNESS_AUTH_TOKEN`, `CLOUDFLARE_TUNNEL_TOKEN`, `NGROK_AUTHTOKEN`, `remote-access/tunnel.json`, `remote-access/relay.json`, `remote-access/ngrok.yml`, `remote-access/current-url.txt`, or `remote-access/keys/`.

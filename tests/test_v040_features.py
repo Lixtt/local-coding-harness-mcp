@@ -307,6 +307,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
             "fs_manage",
             "execute_bash",
             "manage_task",
+            "mission_control",
             "dispatch_local_agent",
         }
         self.assertEqual(set(by_name.keys()), expected_read_only | expected_mutating)

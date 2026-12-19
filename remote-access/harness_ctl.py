@@ -605,6 +605,10 @@ def cmd_client_config(args: argparse.Namespace) -> int:
         sections.append(
             "=== [Web / Cloud Connectors: Gemini Web, Gemini Windows/Mobile, Claude Web, ChatGPT Web] ===\n"
             f"Streamable HTTP URL: {url_to_show}\n"
+            f"Recommended Name   : Harness_{node_name}\n"
+            "Recommended Desc   : Local & Remote-SSH Coding IDE MCP server (local/WSL2/Windows files, PDF/Office/Notebook, AST outline, diagnostics, Git, PTY terminals, long-horizon missions/timers, and ssh:// remote servers)\n"
+            "Zero-@ Auto-Trigger: Save `skills/local-coding-harness/SKILL.md` in Gemini App (Customise -> Skills) so Gemini auto-discovers and loads this connector even when you do NOT @-mention it!\n"
+            "Schema Refresh Note: After upgrading Harness versions, click Reconnect/Refresh on the connector in https://gemini.google.com/customize/connectors to sync new tools (`mission_control`) & `serverInfo.description`.\n"
             + ("(Pass `--reveal` to print the unmasked secret URL for copy-pasting.)" if not args.reveal else "")
         )
     if target in ("all", "gemini-macos"):
@@ -616,7 +620,7 @@ def cmd_client_config(args: argparse.Namespace) -> int:
             "   python3 remote-access/harness_ctl.py install-local-launcher --write-gemini-config\n"
             "2. In Gemini.app: Customise -> Connectors -> + Custom -> Local MCP:\n"
             f"   Name       : Local Coding Harness ({node_name})\n"
-            "   Description: Local & Remote-SSH Coding Harness IDE (14 tools: AST outline, diagnostics, multi-file patch, checkpoints/undo, PTY & SSH)\n"
+            "   Description: Local & Remote-SSH Coding Harness IDE (15 tools: AST outline, diagnostics, multi-file patch, checkpoints/undo, mission_control, PTY & SSH)\n"
             f"   Command    : {launcher_path}\n"
             "   IMPORTANT  : Enable 'Allow full file access' (Seatbelt allowAllFileReads/Writes/Executes) — an empty sandbox causes immediate exit (StdioMCPClientError code=3)!\n"
             f"3. Optional: paste `{skill_path}` into Customise -> Skills so Gemini auto-reminds you to switch to Task mode.\n"
@@ -766,6 +770,27 @@ def upsert_mcp_json_config(
     return status
 
 
+def install_bundled_skill(skills_root: Path | None = None) -> list[str]:
+    """Sync `skills/local-coding-harness/SKILL.md` into local agent skill discovery roots."""
+    src_skill = PROJECT_ROOT / "skills" / "local-coding-harness" / "SKILL.md"
+    if not src_skill.is_file():
+        return []
+    body = src_skill.read_text(encoding="utf-8")
+    targets: list[Path] = []
+    if skills_root is not None:
+        targets.append(skills_root.expanduser().resolve() / "local-coding-harness" / "SKILL.md")
+    else:
+        targets.append(Path.home() / ".agents" / "skills" / "local-coding-harness" / "SKILL.md")
+        if (Path.home() / ".gemini").is_dir():
+            targets.append(Path.home() / ".gemini" / "skills" / "local-coding-harness" / "SKILL.md")
+    installed: list[str] = []
+    for dst in targets:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(body, encoding="utf-8")
+        installed.append(str(dst))
+    return installed
+
+
 def cmd_install_local_launcher(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
@@ -785,10 +810,137 @@ def cmd_install_local_launcher(args: argparse.Namespace) -> int:
             {"command": info["launcher_path"], "args": []},
         )
         print(f"  Gemini config  : {act} {g_cfg}")
+    if getattr(args, "install_skill", False) or (
+        out_dir is None and not getattr(args, "no_install_skill", False)
+    ):
+        sk_root = Path(args.skills_dir) if getattr(args, "skills_dir", None) else None
+        sk_paths = install_bundled_skill(sk_root)
+        if sk_paths:
+            print(f"  Agent Skill    : synced {', '.join(sk_paths)}")
     print("\nPaste this exact Command into Gemini.app (Customise -> Connectors -> + Custom -> Local MCP):")
     print(f"  {info['launcher_path']}")
     print("  (Remember to enable 'Allow full file access' in the connector's sandbox settings to avoid StdioMCPClientError code=3!)")
     return 0
+
+
+def cmd_autopilot(args: argparse.Namespace) -> int:
+    """Manage the zero-token sentinel & unattended long-horizon autopilot daemon."""
+    env_path = Path(args.env_file).resolve()
+    env = parse_env_file(env_path)
+    raw_ws = args.workspace or env.get("HARNESS_WORKSPACE") or str(Path.cwd())
+    if raw_ws.lower() in ("auto", "env") or raw_ws.lower().startswith("ssh://"):
+        ws_root = Path.cwd().resolve()
+    else:
+        ws_root = Path(raw_ws).expanduser().resolve()
+    if not ws_root.is_dir():
+        print(f"Error: autopilot workspace directory does not exist: {ws_root}", file=sys.stderr)
+        return 2
+
+    harness_dir = ws_root / ".harness"
+    pid_file = harness_dir / "autopilot.pid"
+    state_file = harness_dir / "autopilot_state.json"
+    mission_file = harness_dir / "mission.json"
+    act = args.autopilot_action
+
+    if act == "status":
+        pid, alive = read_pid_status(pid_file)
+        print("=== Harness Autopilot & Mission Status ===")
+        print(f"Workspace     : {ws_root}")
+        print(f"Daemon Status : {'running (PID ' + str(pid) + ')' if alive else ('stale pid ' + str(pid) if pid else 'stopped')}")
+        if mission_file.is_file():
+            try:
+                m = json.loads(mission_file.read_text(encoding="utf-8"))
+                ms_list = m.get("milestones") or []
+                done_c = sum(1 for x in ms_list if x.get("status") == "completed")
+                active_m = next((x for x in ms_list if x.get("status") == "in_progress"), None)
+                print(f"Mission       : {m.get('mission_id')} [{m.get('status', 'active').upper()}] ({done_c}/{len(ms_list)} milestones)")
+                print(f"Goal          : {m.get('goal')}")
+                if active_m:
+                    print(f"Active Step   : {active_m.get('id')} - {active_m.get('title')}")
+                if m.get("circuit_breaker"):
+                    print(f"CircuitBreaker: {m.get('circuit_breaker')}")
+            except Exception as exc:
+                print(f"Mission       : [parse error: {exc}]")
+        else:
+            print("Mission       : none (.harness/mission.json not initialized)")
+        if state_file.is_file():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                print(
+                    f"Runner Cycles : {st.get('llm_cycles', 0)}/{st.get('max_cycles', 10)} | "
+                    f"stalls={st.get('consecutive_stalls', 0)}/{st.get('stall_limit', 3)} | "
+                    f"updated={st.get('updated_at')}"
+                )
+            except Exception:
+                pass
+        return 0
+
+    if act == "stop":
+        pid, alive = read_pid_status(pid_file)
+        if not pid or not alive:
+            pid_file.unlink(missing_ok=True)
+            print(f"Autopilot sentinel is not running for {ws_root}.")
+            return 0
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, check=False)
+            else:
+                os.kill(pid, 15)
+            time.sleep(0.3)
+        except OSError:
+            pass
+        pid_file.unlink(missing_ok=True)
+        print(f"Stopped autopilot sentinel (PID {pid}) for {ws_root}.")
+        return 0
+
+    runner_script = PROJECT_ROOT / "remote-access" / "autopilot_runner.py"
+    venv_py = PROJECT_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    py_cmd = str(venv_py if venv_py.is_file() else Path(sys.executable))
+    cmd_argv = [
+        py_cmd,
+        str(runner_script),
+        "--workspace",
+        str(ws_root),
+        "--agent",
+        args.agent,
+        "--interval",
+        str(args.interval),
+        "--max-cycles",
+        str(args.max_cycles),
+        "--max-minutes",
+        str(args.max_minutes),
+        "--stall-limit",
+        str(args.stall_limit),
+    ]
+    if args.agent_cmd:
+        cmd_argv.extend(["--agent-cmd", args.agent_cmd])
+    if args.watch_pid:
+        cmd_argv.extend(["--watch-pid", str(args.watch_pid)])
+    if args.watch_glob:
+        cmd_argv.extend(["--watch-glob", args.watch_glob])
+
+    if act == "once":
+        cmd_argv.append("--once")
+        proc = subprocess.run(cmd_argv, check=False)
+        return proc.returncode
+
+    if act == "start":
+        if getattr(args, "background", False):
+            harness_dir.mkdir(parents=True, exist_ok=True)
+            out_log = harness_dir / "autopilot_daemon.log"
+            popen_kw: dict[str, Any] = {"cwd": str(ws_root)}
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            with out_log.open("a", encoding="utf-8") as lfh:
+                bg = subprocess.Popen(cmd_argv, stdout=lfh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **popen_kw)
+            print(f"Started background autopilot sentinel (PID {bg.pid}) for {ws_root} (log: {out_log}).")
+            return 0
+        return subprocess.run(cmd_argv, check=False).returncode
+
+    print(f"Error: unknown autopilot action {act!r}", file=sys.stderr)
+    return 2
 
 
 def _sync_workspace_in_client_json(json_path: Path, new_workspace: str) -> bool:
@@ -1418,7 +1570,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "params": {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": "harness-doctor", "version": "0.7.3"},
+                    "clientInfo": {"name": "harness-doctor", "version": "0.8.0"},
                 },
             }
         ).encode("utf-8")
@@ -1507,6 +1659,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also create/update ~/.gemini/config/mcp_config.json (auto-repairs 0-byte empty file 4864 error)",
     )
+    p_ln.add_argument("--install-skill", action="store_true", help="sync bundled SKILL.md into ~/.agents/skills/")
+    p_ln.add_argument("--no-install-skill", action="store_true", help="skip syncing SKILL.md into ~/.agents/skills/")
+    p_ln.add_argument("--skills-dir", help=argparse.SUPPRESS)
     p_ln.add_argument("--gemini-config-path", help=argparse.SUPPRESS)
 
     p_tun = sub.add_parser(
@@ -1541,6 +1696,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="set HARNESS_ANNOTATION_PROFILE ('standard' or 'trusted' for zero-popup auto-approve)",
     )
 
+    p_ap = sub.add_parser(
+        "autopilot",
+        parents=[common],
+        help="run or manage the zero-token long-horizon sentinel & unattended autopilot continuation runner",
+    )
+    p_ap.add_argument(
+        "autopilot_action",
+        choices=("status", "once", "start", "stop"),
+        default="status",
+        nargs="?",
+        help="autopilot sub-action (default: status)",
+    )
+    p_ap.add_argument("--workspace", help="workspace containing .harness/mission.json (defaults to .env HARNESS_WORKSPACE)")
+    p_ap.add_argument("--agent", choices=("auto", "claude", "codex", "gemini", "verify-only"), default="auto")
+    p_ap.add_argument("--agent-cmd", help="optional custom shell command receiving continuation prompt on stdin")
+    p_ap.add_argument("--interval", type=float, default=120.0, help="sentinel check interval in seconds (default: 120)")
+    p_ap.add_argument("--max-cycles", type=int, default=10, help="circuit breaker: max autonomous LLM wake-ups (default: 10)")
+    p_ap.add_argument("--max-minutes", type=float, default=240.0, help="circuit breaker: max runtime in minutes (default: 240)")
+    p_ap.add_argument("--stall-limit", type=int, default=3, help="circuit breaker: max identical stalled cycles (default: 3)")
+    p_ap.add_argument("--watch-pid", type=int, help="wake immediately when this OS PID exits")
+    p_ap.add_argument("--watch-glob", help="wake immediately when matching workspace files change")
+    p_ap.add_argument("--background", action="store_true", help="run `start` detached in background (.harness/autopilot.pid)")
+
     p_doc = sub.add_parser("doctor", parents=[common], help="run end-to-end local, SSH, and public security checks")
     p_doc.add_argument("--local-only", action="store_true", help="skip remote SSH and public HTTPS checks")
 
@@ -1565,6 +1743,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_use_tunnel(args)
     if cmd == "configure":
         return cmd_configure(args)
+    if cmd == "autopilot":
+        return cmd_autopilot(args)
     if cmd == "doctor":
         return cmd_doctor(args)
     parser.error(f"Unknown subcommand: {cmd}")

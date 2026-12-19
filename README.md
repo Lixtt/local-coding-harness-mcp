@@ -1,6 +1,6 @@
-# Local Coding Harness MCP (v0.7.3)
+# Local Coding Harness MCP (v0.8.0)
 
-> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, and Claude Code** in **14 orthogonal IDE tools**: agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` progressive local Agent Skill discovery & user CLI toolchain enrichment (`lark-cli`, `gh`, `nvm`, `uv`), symbol definition + call-site reference jump (`code_outline(symbol=..., include_references=True)`), hardened `.pdf` / `.pptx` / `.docx` / `.xlsx` & `.ipynb` + multimodal `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Works **locally with zero tunnel**, **remotely with zero VPS** (**Cloudflare Tunnel**, **ngrok**, **Tailscale Funnel**), or via **self-hosted VPS SSH + Caddy**. Licensed under [MIT](LICENSE).
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, Claude Code, and Anthropic Long-Running Agent Harnesses** in **15 orthogonal IDE tools**: persistent long-horizon Mission Contracts with executable Definition-of-Done gates (`mission_control`), MCP-safe bounded task waits (`manage_task(action="wait")`, `<=12s`) + zero-roundtrip `[MISSION HUD]` watchdog timers + zero-token `autopilot_runner.py` background sentinel, agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` local Agent Skill discovery, symbol definition + call-site reference jump, sub-3s `SIGKILL`-sandboxed `.pdf`/`.pptx`/`.docx`/`.xlsx` & `.ipynb` + `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Licensed under [MIT](LICENSE).
 
 跨平台（**Windows / WSL2 / Linux / macOS**）本地编码 Agent 的通用 MCP 服务基座。融合 **Antigravity / OpenAI Codex / Claude Code** 的核心工程设计，既支持**纯本机零公网直连**，也内置**免买 VPS 的多种免费公网 HTTPS 隧道守护**（Cloudflare Tunnel、ngrok 免费固定域名、Tailscale Funnel）与自有 VPS 反向隧道方案，让任何云端或本地客户端（**Gemini、Claude、ChatGPT、Cursor、Codex** 等）开箱即用。
 
@@ -18,9 +18,14 @@
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 
-## v0.7.3 核心架构与特性（本机 + Remote-SSH 全栈 Harness IDE）
+## v0.8.0 核心架构与特性（本机 + Remote-SSH + 长周期自驱全栈 Harness IDE）
 
-- **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **14 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
+- **三层长周期持续推进引擎（`mission_control` + `manage_task(wait)` + 顺带式 `[MISSION HUD]` + 零 Token `autopilot` 哨兵）**：
+  - **抗压缩失忆目标契约与硬验收门禁（`.harness/mission.json` & `.harness/PROGRESS.md`）**：里程碑可绑定可执行 `verify_cmd` 与 `expect_files`，AI 标记 `completed` 时自动跑验收——未跑通自动拦截打回，彻底根治“半途虚假报完工”；内置 `dead_ends` 死胡同账本与连续无进展打转告警（`STALL ALERT`），上下文压缩或换客户端接手也能零失忆续跑；
+  - **防 20s 超时的有界智能挂起（`manage_task(action="wait")`，硬上限 `12s`）与顺带式 `[MISSION HUD]` 定时器**：支持按 `until_regex`（如 `"Uvicorn running|Epoch 10/10|ERROR"`）分段安全等待后台构建/训练；支持注册倒计时、周期巡检与后台任务退出触发器（`watch_task_id`），到期或任务结束时零额外轮次自动附着在任意工具返回末尾；
+  - **零 Token 无人值守拍醒守护（`harness_ctl.py autopilot` / `autopilot_runner.py`）**：后台纯标准库监听 PID 退出、产物文件变更与定时器（等待期 **0 LLM Token**），触发后先跑 `verify_cmd` 零成本自动推进里程碑，仅需决策时才唤醒本机 `claude` / `codex` / `gemini` CLI，并内置 `--max-cycles` / `--max-minutes` / `--stall-limit` / 写沙箱四重硬熔断。
+- **免 `@` 自动识别与全平台技能桥接（`serverInfo.description` + `skills/local-coding-harness/SKILL.md`）**：在 MCP `initialize` 握手中注入高信噪比语义 `description`，配合配套 `SKILL.md`（可一键保存至 Gemini App `Skills` 或同步至 `~/.agents/skills/`），即使对话中不手打 `@Harness_...` 也能在首轮自动识别并加载本机与 Remote-SSH 工具。
+- **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **15 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、长周期 `mission_control`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
 - **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与会话快照一键回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml` 语法并即时告警，同时自动生成内存快照点（`cp_0001`...，含单文件误删保护），随时通过 `fs_manage(action="undo")` 在本机或远程 SSH 主机上一键撤销重做；`code_diagnostics` 自动聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet` 诊断。
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
 - **项目上下文 + 本机 Agent Skills 与用户 CLI 工具链自动感知**：`harness_init` 第一轮自动探测工作区 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、构建栈标记，以及本机已安装的 **Agent Skills**（工作区与用户目录下的 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills`、`.cursor/skills`）；在保持工作区写入沙箱隔离的前提下，允许跨工作区只读查阅技能 `SKILL.md` / `references/*`，并自动把 `nvm`、`pnpm`、`bun`、`cargo`、`go`、`conda`、`~/.local/bin` 等用户 CLI 目录注入后台守护进程 `PATH`。
@@ -32,8 +37,8 @@
 - **四级自适应匹配编辑（`edit_file`）与双语法多文件原子事务（`apply_patch`）**：
   - `edit_file` 顺序执行 `exact`（精确）→ `rstrip`（行尾空白容错）→ `indent_shift`（缩进自动对齐）→ `line_num_stripped`（自动剥离误复制的 `12 | ` 行号前缀），未命中时直接附带最相近处 5 行带行号代码窗口，免额外 `view_file` 重试；
   - `apply_patch` 同时原生支持 **Codex V4A 补丁语法**（`*** Begin Patch` ... `*** End Patch`）、**标准 Git Unified Diff**（`--- a/...` / `+++ b/...` / `@@ -l,c +l,c @@`）与结构化 `operations` 列表，两阶段全量预校验 + 失败快照自动回滚，绝不留半成品脏工作树。
-- **正交精简 14 核心 IDE 工具集 + 免转义紧凑输出**：剔除冗余工具与历史兼容包袱，收敛为 14 个高正交核心 IDE 原语并内置 MCP `instructions` 操作手册；默认 `compact` 输出省 ~30% Token 并避免 JSON 双重转义失真。
-- **注解权限档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 将全部 14 个核心工具标记为 `readOnlyHint=true`（供开启“自动运行只读工具”的本地 IDE 客户端免弹窗调用；Gemini / Claude 网页端等按 MCP 规范将远程注解视为非可信提示的客户端，需在刷新连接器后在客户端连接器设置中开启“始终允许 / Always allow”）；服务端始终严格执行 `architect`/`code_writer` 沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
+- **正交精简 15 核心 IDE 工具集 + 免转义紧凑输出**：收敛为 15 个高正交核心 IDE 原语（8 只读 + 7 写入/状态控制）并内置 MCP `instructions` 与 `serverInfo.description`；默认 `compact` 输出省 ~30% Token 并避免 JSON 双重转义失真。
+- **注解权限档位（`HARNESS_ANNOTATION_PROFILE=standard|trusted`）与 `.gitignore` 智能过滤**：支持通过 `harness_ctl.py configure --annotation-profile trusted` 将全部 15 个核心工具标记为 `readOnlyHint=true`（供开启“自动运行只读工具”的本地 IDE 客户端免弹窗调用；Gemini / Claude 网页端等按 MCP 规范将远程注解视为非可信提示的客户端，需在刷新连接器后在客户端连接器设置中开启“始终允许 / Always allow”）；服务端始终严格执行 `architect`/`code_writer` 沙箱、先读后改 SHA-256 锁与高危命令熔断；`find_files` 默认遵守 `.gitignore` 并过滤运行态噪音。
 - **尾优先（20/80）终端截断与完整日志自动溢写**：`execute_bash` 遇到超长测试/编译输出时优先保留底部 80% 关键报错栈，并将完整未截断输出自动落盘至 `.harness/tmp/cmd_<id>.log`（环形保留最近 24 份），随时可用 `view_file` / `grep_search` 回溯任意细节。
 - **无状态 Streamable HTTP、日志全脱敏与 Windows ↔ WSL2 双模协作**：默认 `stateless_http=True` 防多 Worker 并发/重启 `404` 断连；Uvicorn 访问日志内置密钥过滤与 POSIX `0600` 权限保护；支持 `remote-access\switch-to-wsl.ps1` 一键移交至 WSL2 `systemd --user` 并自动发现 Windows `pwsh.exe` / `cmd.exe`。
 
@@ -230,7 +235,7 @@ python3 remote-access/harness_ctl.py doctor
    - **触发机制**：`Gemini.app` 仅在 **`Task` 模式**（`⌘.`）或对话中显式 **`@` 提及该 MCP 服务器**时才会调用本地工具；普通 `Chat` 问答不触发调用并不代表配置损坏。
 3. **大体积 PDF / PPTX / 日志耗时量级与 ~20 秒客户端硬超时（`MCPError code=4`）保护**：
    - 桌面/网页 MCP 客户端通常设有约 **20 秒单次调用硬超时**（超时会报 `Timed out calling` / `MCPError code=4` 并重启 server 进程）。
-   - **升级后务必重启驻留的 `stdio` 进程**：`Gemini.app` / `WorkBuddy` 会长连接复用旧的 `harness_server.py` 子进程，覆盖代码后请执行 `pkill -f "harness_server.py.*stdio"`（或重启客户端）并调用 `harness_init` 确认版本号为 `v0.7.3`。
+   - **升级后务必重启驻留的 `stdio` 进程并刷新云端连接器缓存**：`Gemini.app` / `WorkBuddy` 会长连接复用旧的 `harness_server.py` 子进程，覆盖代码后请执行 `pkill -f "harness_server.py.*stdio"`（或重启客户端）并调用 `harness_init` 确认版本号为 `v0.8.0`；Gemini Web 用户可在 `https://gemini.google.com/customize/connectors` 重新连接/刷新连接器以同步新增的 `mission_control` 工具与 `serverInfo.description`。
    - `v0.7.3` 已升级为 **`os.stat()` 前置阈值 + 独立子进程 `2.8s` `SIGKILL` 硬超时沙箱 + `#page`/`#slide`/`#sheet` 定向分页**：
      - **`.pdf`**：优先调用原生 C++ `pdftotext`（毫秒级）；无 `pdftotext` 时，`>10MB` PDF 未传 `#page=` 直接 `<1ms` 秒返元数据与分页指引，传 `view_file("big.pdf#page=1-5")` 则在 `2.8s` 硬超时子进程内定向提取目标页（即使遇到单页数百万矢量路径的卡死流也会在 `2.8s` 被内核 `SIGKILL` 抢占并优雅返回）。
      - **`.pptx` / `.docx` / `.xlsx`**：走 ZIP Central Directory 寻址 + 按需行窗口早停 + 零几何子树遍历（超重矢量页自动切 C 正则快径，XLSX/DOCX 走 `iterparse` 流式即停），支持 `deck.pptx#slide=15-25` / `data.xlsx#sheet=Summary` 定向秒读。
@@ -318,11 +323,12 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.7.3 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`（实时语法守卫与多语言静态诊断）、`skills.py`（`@skill:<name>` 渐进式技能发现）、`documents.py`（防 20s 超时的磁盘流式 PDF/Office 安全解析）、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | v0.8.0 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`mission.py`（长周期目标契约、`verify_cmd` 硬验收门禁与 `[MISSION HUD]` 定时器）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`、`skills.py`、`documents.py`、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录与 `--workspace env` 统一追踪 `.env`） |
 | `skills/local-coding-harness/` | 官方配套 `SKILL.md`（可粘贴至 Gemini App `Customise → Skills` 或软链至 `~/.agents/skills/`） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--proxy`、`--node-name` 与多机 `--remote-port`） |
-| `remote-access/harness_ctl.py` | 跨平台运维、工作区一键同步、客户端配置生成、macOS Local MCP 启动器安装与六步体检 CLI（`status` / `show-url` / `set-workspace` / `client-config` / `install-local-launcher` / `use-tunnel` / `configure` / `doctor`） |
+| `remote-access/harness_ctl.py` | 跨平台运维、长周期 `autopilot` 控制、工作区一键同步、客户端配置生成、macOS Local MCP 启动器安装与六步体检 CLI（`status` / `autopilot` / `show-url` / `set-workspace` / `client-config` / `install-local-launcher` / `use-tunnel` / `configure` / `doctor`） |
+| `remote-access/autopilot_runner.py` | 零 Token 进程/文件/定时器哨兵与无人值守续跑守护器（内置 0-Token 前置 `verify_cmd` 自动过关与四重硬熔断） |
 | `remote-access/server_runner.py` | 本地 HTTP MCP 守护器（5 MB 日志轮转、`server.pid`、`.env` 配置全透传） |
 | `remote-access/tunnel_runner.py` | 统一免 VPS 与自有 VPS 隧道守护器（`cloudflare-quick` / `ngrok` / `cloudflare-named` / `tailscale-funnel` / `vps-ssh`） |
 | `remote-access/ngrok_runner.py` | ngrok 备用隧道守护器（5 MB 日志轮转、`ngrok.pid`） |

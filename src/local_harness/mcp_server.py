@@ -1,4 +1,4 @@
-"""FastMCP 14-tool orthogonal IDE + Remote-SSH server definition, operational playbook, ASGI app, and CLI."""
+"""FastMCP 15-tool orthogonal IDE + Long-Horizon Mission + Remote-SSH server definition, ASGI app, and CLI."""
 
 from __future__ import annotations
 
@@ -28,14 +28,21 @@ from .security import (
     install_uvicorn_secret_redaction,
 )
 
+MCP_SERVER_DESCRIPTION = (
+    "Local & Remote-SSH Coding Agent IDE MCP server: inspect and edit local, WSL2, or Windows workspace files, "
+    "PDF/Office/Jupyter/image files, AST code outlines, static diagnostics, Git history, PTY terminals, "
+    "long-horizon missions with executable acceptance gates and watchdog timers, and ssh:// remote hosts."
+)
+
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.7.3) — Local & Remote-SSH IDE Operational Playbook:
+Local Coding Harness MCP (v0.8.0) — Local & Remote-SSH IDE Operational Playbook:
 1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
 2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` natively parses `.pdf` (`#page=N-M`) / `.pptx` (`#slide=N-M`) / `.docx` (`#para=N-M`) / `.xlsx` (`#sheet=N|Name`) inside a sub-3s OS-killed timeout sandbox, renders `.ipynb` cells, and inspects images multimodally (`ImageContent`).
 3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
 4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
-5. LOCAL & SSH TERMINALS: Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'` for one-off remote SSH commands) and `manage_task` to supervise interactive or background PTY jobs.
-6. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local skill (e.g. `@skill:lark-doc`, `@skill:lark-im`, domain workflows), call `view_file('@skill:<name>')` (and `view_file('@skill:<name>/references/...')` as needed — read-only across all workspaces) and invoke its CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if a binary is tagged `@pwsh` on WSL2).
+5. LOCAL & SSH TERMINALS + SAFE BOUNDED WAIT: Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'`) and `manage_task(action='wait', timeout_ms=10000, until_regex=...)` to wait on builds, servers, or training runs in safe <=12s chunks without triggering 20s MCP client timeouts.
+6. LONG-HORIZON MISSIONS, VERIFICATION GATES & TIMERS: For multi-step or long-running tasks, call `mission_control(action='init', goal=..., milestones=[{'id': 'm1', 'title': '...', 'verify_cmd': '...'}], timebox_minutes=...)` to persist compaction-proof milestones in `.harness/mission.json`, enforce executable Definition-of-Done gates, record `add_dead_end` lessons, and register `timer_set` / `watch_task_id` watchdogs surfaced automatically via `[MISSION HUD]`.
+7. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local skill (e.g. `@skill:lark-doc`, `@skill:lark-im`, domain workflows), call `view_file('@skill:<name>')` (and `view_file('@skill:<name>/references/...')` as needed — read-only across all workspaces) and invoke its CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if a binary is tagged `@pwsh` on WSL2).
 """
 
 
@@ -90,6 +97,10 @@ def build_mcp_server(
             init_kwargs["instructions"] = MCP_SERVER_INSTRUCTIONS
         if "version" in sig.parameters:
             init_kwargs["version"] = HARNESS_VERSION
+        if "description" in sig.parameters:
+            init_kwargs["description"] = MCP_SERVER_DESCRIPTION
+        if "website_url" in sig.parameters:
+            init_kwargs["website_url"] = "https://github.com/Lixtt/local-coding-harness-mcp"
     except (TypeError, ValueError):
         pass
 
@@ -188,6 +199,11 @@ def build_mcp_server(
     def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
         try:
             res = fn(**kwargs)
+            if tool_name not in ("harness_init", "mission_control") and isinstance(res, dict):
+                sid = str(kwargs.get("session_id") or "default")
+                hud = engine.collect_ambient_hud(session_id=sid, tool_name=tool_name)
+                if hud:
+                    res = {**res, "_ambient_hud": hud}
             return format_tool_result(tool_name, res, output_format=resolved_format)
         except Exception as exc:
             return _format_tool_exception(exc, kwargs)
@@ -238,6 +254,9 @@ def build_mcp_server(
                 stat_only=stat_only,
                 session_id=session_id,
             )
+            hud = engine.collect_ambient_hud(session_id=session_id, tool_name="view_file")
+            if hud and isinstance(res, dict):
+                res = {**res, "_ambient_hud": hud}
             if res.get("is_image") and res.get("image_base64"):
                 b64_data = res["image_base64"]
                 summary_res = {k: v for k, v in res.items() if k != "image_base64"}
@@ -516,13 +535,16 @@ def build_mcp_server(
 
     @mcp.tool(annotations=TASK_CONTROL_ANNOTATIONS)
     def manage_task(
-        action: Literal["list", "status", "send_input", "kill", "prune"],
+        action: Literal["list", "status", "wait", "send_input", "kill", "prune"],
         task_id: str | None = None,
         input_text: str | None = None,
         control_key: Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None = None,
         strip_ansi: bool = True,
+        timeout_ms: int = 10000,
+        until_regex: str | None = None,
+        session_id: str = "default",
     ) -> str:
-        """Manage background terminal tasks: `list`, `status`, `send_input` (stdin/Ctrl-C), `kill` (entire process tree), or `prune` (clean completed tasks)."""
+        """Supervise background terminal tasks via `list`, `status`, MCP-safe bounded `wait` (<=12s with optional `until_regex`), `send_input` (stdin/Ctrl-C), `kill` (process tree), or `prune`."""
         return _run_safe(
             "manage_task",
             engine.manage_task,
@@ -531,6 +553,59 @@ def build_mcp_server(
             input_text=input_text,
             control_key=control_key,
             strip_ansi=strip_ansi,
+            timeout_ms=timeout_ms,
+            until_regex=until_regex,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
+    def mission_control(
+        action: Literal[
+            "init",
+            "status",
+            "update",
+            "verify",
+            "add_dead_end",
+            "timer_set",
+            "timer_cancel",
+            "clear",
+        ] = "status",
+        goal: str | None = None,
+        milestones: list[Any] | None = None,
+        milestone_id: str | None = None,
+        milestone_status: Literal["pending", "in_progress", "blocked", "completed", "skipped"] | None = None,
+        verify_cmd: str | None = None,
+        expect_files: list[str] | None = None,
+        note: str | None = None,
+        timebox_minutes: float | None = None,
+        max_stall_calls: int | None = None,
+        timer_id: str | None = None,
+        label: str | None = None,
+        delay_sec: float | None = None,
+        interval_sec: float | None = None,
+        watch_task_id: str | None = None,
+        session_id: str = "default",
+    ) -> str:
+        """Manage persistent long-horizon coding missions, executable acceptance gates (`verify_cmd`), dead-end ledgers, and watchdog timers across sessions. Persists state in `.harness/mission.json` and surfaces due timers, background task completions, and stall alerts automatically via `[MISSION HUD]`."""
+        return _run_safe(
+            "mission_control",
+            engine.mission_control,
+            action=action,
+            goal=goal,
+            milestones=milestones,
+            milestone_id=milestone_id,
+            milestone_status=milestone_status,
+            verify_cmd=verify_cmd,
+            expect_files=expect_files,
+            note=note,
+            timebox_minutes=timebox_minutes,
+            max_stall_calls=max_stall_calls,
+            timer_id=timer_id,
+            label=label,
+            delay_sec=delay_sec,
+            interval_sec=interval_sec,
+            watch_task_id=watch_task_id,
+            session_id=session_id,
         )
 
     if engine.enable_cli_dispatch:

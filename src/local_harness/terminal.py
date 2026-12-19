@@ -49,6 +49,8 @@ class BackgroundTask:
     ended_at: float | None = None
     exit_code: int | None = None
     max_buffer_bytes: int = 1_048_576  # 1 MiB ring buffer
+    session_id: str = "default"
+    exit_notified: bool = False
     _chunks: bytearray = field(default_factory=bytearray)
     _read_cursor: int = 0
     _truncated_head_bytes: int = 0

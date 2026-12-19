@@ -22,6 +22,12 @@ def format_tool_result(
     if output_format == "json":
         return json.dumps(res, ensure_ascii=False, indent=2)
 
+    hud = res.get("_ambient_hud")
+    body = _format_tool_result_core(tool_name, res)
+    return f"{body}\n{hud}" if hud else body
+
+
+def _format_tool_result_core(tool_name: str, res: dict[str, Any]) -> str:
     if tool_name == "harness_init":
         return _fmt_harness_init(res)
     if tool_name == "view_file":
@@ -54,6 +60,8 @@ def format_tool_result(
         return _fmt_execute_bash(res)
     if tool_name == "manage_task":
         return _fmt_manage_task(res)
+    if tool_name == "mission_control":
+        return _fmt_mission_control(res)
     if tool_name == "git_inspect":
         hdr = (
             f"[GIT {res.get('subcommand')} | exit_code={res.get('exit_code')} | "
@@ -95,6 +103,22 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         lines.append(
             f"ssh_hosts : {', '.join(ssh_hosts)} (connect via harness_init(workspace='ssh://<host>/<path>') or execute_bash(..., ssh_target='<host>'))"
         )
+
+    msn = res.get("active_mission")
+    if isinstance(msn, dict) and msn.get("mission_id"):
+        done_m = msn.get("completed_milestones", 0)
+        tot_m = msn.get("total_milestones", 0)
+        lines.append(
+            f"\n=== Active Mission: {msn.get('mission_id')} ({msn.get('status', 'active').upper()} | {done_m}/{tot_m} milestones) ==="
+        )
+        lines.append(f"goal      : {msn.get('goal')}")
+        for m in msn.get("milestones") or []:
+            v_tag = f" [verify: {m['verify_cmd']}]" if m.get("verify_cmd") else ""
+            lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{v_tag}")
+        for tm in msn.get("active_timers") or []:
+            lines.append(f"  * timer {tm.get('id')}: {tm.get('label')}")
+        for de in msn.get("dead_ends") or []:
+            lines.append(f"  ! dead_end ({de.get('milestone_id') or '*'}): {de.get('note')}")
 
     for doc in pctx.get("instruction_files") or []:
         trunc_tag = " (truncated)" if doc.get("truncated") else ""
@@ -412,6 +436,22 @@ def _fmt_execute_bash(res: dict[str, Any]) -> str:
 
 
 def _fmt_manage_task(res: dict[str, Any]) -> str:
+    if res.get("action") == "wait" or "wake_reason" in res:
+        hdr = (
+            f"[TASK WAIT: {res.get('task_id') or 'all'} | wake={res.get('wake_reason')} | "
+            f"still_running={str(res.get('still_running', False)).lower()} | "
+            f"waited={res.get('waited_ms', 0)}ms"
+            + (f" | exit_code={res.get('exit_code')}" if res.get("exit_code") is not None else "")
+            + (f" | matched={res.get('matched_text')!r}" if res.get("matched_text") else "")
+            + "]"
+        )
+        parts_w = [hdr]
+        out_w = (res.get("output") or "").rstrip("\n")
+        if out_w:
+            parts_w.append(out_w)
+        if res.get("hint"):
+            parts_w.append(f"[HINT] {res['hint']}")
+        return "\n".join(parts_w)
     if "new_output" in res and "recent_output" in res:
         hdr = (
             f"[TASK {res.get('task_id')} | status={res.get('status')} | "
@@ -448,6 +488,44 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
         )
         return f"{hdr}\n{out}" if out else hdr
     return json.dumps(res, ensure_ascii=False)
+
+
+def _fmt_mission_control(res: dict[str, Any]) -> str:
+    act = res.get("action", "status")
+    if act == "status" and not res.get("has_mission"):
+        return f"[MISSION: none | {res.get('note')}]"
+    if act == "clear":
+        return (
+            f"[MISSION CLEARED: archived={res.get('archived_mission_id')}]"
+            if res.get("cleared")
+            else f"[MISSION CLEAR: {res.get('note')}]"
+        )
+    blocked = bool(res.get("verification_gate_blocked"))
+    tag = "MISSION VERIFY BLOCKED" if blocked else f"MISSION {act.upper()}"
+    hdr = (
+        f"[{tag}: {res.get('mission_id')} | status={res.get('status')} | "
+        f"progress={res.get('completed_milestones', 0)}/{res.get('total_milestones', 0)}]"
+    )
+    lines = [hdr]
+    if res.get("goal"):
+        lines.append(f"Goal: {res['goal']}")
+    v_rep = res.get("verification")
+    if isinstance(v_rep, dict):
+        v_state = "PASSED" if v_rep.get("passed") else f"FAILED ({v_rep.get('failure_reason')})"
+        lines.append(f"Verification [{v_rep.get('milestone_id')}]: {v_state}")
+        if v_rep.get("output_tail"):
+            lines.append(v_rep["output_tail"])
+    for m in res.get("milestones") or []:
+        v_info = f" (verify={m['verify_cmd']!r})" if m.get("verify_cmd") else ""
+        n_info = f" — {m['note']}" if m.get("note") else ""
+        lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{v_info}{n_info}")
+    for tm in res.get("active_timers") or []:
+        w_info = f" on_exit={tm['watch_task_id']}" if tm.get("watch_task_id") else ""
+        iv_info = f" every={int(tm['interval_sec'])}s" if tm.get("interval_sec") else ""
+        lines.append(f"  * timer {tm.get('id')}:{w_info}{iv_info} {tm.get('label')}")
+    for de in res.get("dead_ends") or []:
+        lines.append(f"  ! dead_end [{de.get('milestone_id') or '*'}]: {de.get('note')}")
+    return "\n".join(lines)
 
 
 def _fmt_fs_manage(res: dict[str, Any]) -> str:

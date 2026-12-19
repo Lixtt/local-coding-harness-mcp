@@ -23,6 +23,7 @@ from .engine_files import FileOperationsMixin
 from .engine_remote import RemoteIdeAndCheckpointMixin
 from .engine_search_git import SearchAndGitMixin
 from .engine_terminal import TerminalAndTaskMixin
+from .mission import MissionAndTimerMixin
 from .exceptions import (
     HARNESS_VERSION,
     IGNORED_METADATA_FILES,
@@ -56,6 +57,7 @@ class CodingHarnessEngine(
     SearchAndGitMixin,
     TerminalAndTaskMixin,
     RemoteIdeAndCheckpointMixin,
+    MissionAndTimerMixin,
 ):
     """
     Stateful Local + Remote-SSH (`ssh://`) coding agent IDE harness across Windows, WSL2, Linux,
@@ -813,6 +815,7 @@ class CodingHarnessEngine(
                 },
                 "workspace_tree_preview": probe.get("workspace_tree_preview") or [],
                 "workspace_tree_truncated": bool(probe.get("workspace_tree_truncated", False)),
+                "active_mission": self.get_mission_brief(session_id=sess.session_id),
             }
             self._audit(
                 "harness_init",
@@ -915,6 +918,7 @@ class CodingHarnessEngine(
             "project_context": project_ctx,
             "workspace_tree_preview": tree_entries,
             "workspace_tree_truncated": truncated,
+            "active_mission": self.get_mission_brief(session_id=sess.session_id),
         }
         self._audit("harness_init", {"mode": cur_mode, "env": runtime_env}, session_id=sess.session_id)
         return result
@@ -984,6 +988,9 @@ class CodingHarnessEngine(
                 sess.remote_workspace_root = real_rws
                 sess.remote_cwd = real_rws
                 sess.remote_probe_cache = probe
+                sess.cached_mission = None
+                sess.cached_mission_mtime_ns = -1
+                sess.calls_since_progress = 0
                 sess.case_insensitive_fs = False
                 if mode is not None:
                     sess.mode = mode
@@ -1043,6 +1050,9 @@ class CodingHarnessEngine(
             sess.remote_cwd = None
             sess.remote_allowed_write_subpaths = []
             sess.remote_probe_cache = {}
+            sess.cached_mission = None
+            sess.cached_mission_mtime_ns = -1
+            sess.calls_since_progress = 0
             sess.workspace_root = resolved
             sess.current_cwd = resolved
             sess.case_insensitive_fs = detect_case_insensitive_fs(resolved)
