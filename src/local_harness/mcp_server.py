@@ -29,20 +29,21 @@ from .security import (
 )
 
 MCP_SERVER_DESCRIPTION = (
-    "Local & Remote-SSH Coding Agent IDE MCP server: inspect and edit local, WSL2, or Windows workspace files, "
-    "PDF/Office/Jupyter/image files, AST code outlines, static diagnostics, Git history, PTY terminals, "
-    "long-horizon missions with executable acceptance gates and watchdog timers, and ssh:// remote hosts."
+    "Local & Remote-SSH Coding Agent IDE MCP server for Web, Mobile & Desktop clients: inspect and edit "
+    "local, WSL2, or Windows workspace files, PDF/Office/Jupyter/image files, AST code outlines, static "
+    "diagnostics, Git history, PTY terminals, unattended deterministic pipelines & long-horizon missions, "
+    "and ssh:// remote hosts."
 )
 
 MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.8.0) — Local & Remote-SSH IDE Operational Playbook:
+Local Coding Harness MCP (v0.8.1) — Web-First Local & Remote-SSH IDE Operational Playbook:
 1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
 2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` natively parses `.pdf` (`#page=N-M`) / `.pptx` (`#slide=N-M`) / `.docx` (`#para=N-M`) / `.xlsx` (`#sheet=N|Name`) inside a sub-3s OS-killed timeout sandbox, renders `.ipynb` cells, and inspects images multimodally (`ImageContent`).
 3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
 4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
-5. LOCAL & SSH TERMINALS + SAFE BOUNDED WAIT: Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'`) and `manage_task(action='wait', timeout_ms=10000, until_regex=...)` to wait on builds, servers, or training runs in safe <=12s chunks without triggering 20s MCP client timeouts.
-6. LONG-HORIZON MISSIONS, VERIFICATION GATES & TIMERS: For multi-step or long-running tasks, call `mission_control(action='init', goal=..., milestones=[{'id': 'm1', 'title': '...', 'verify_cmd': '...'}], timebox_minutes=...)` to persist compaction-proof milestones in `.harness/mission.json`, enforce executable Definition-of-Done gates, record `add_dead_end` lessons, and register `timer_set` / `watch_task_id` watchdogs surfaced automatically via `[MISSION HUD]`.
-7. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local skill (e.g. `@skill:lark-doc`, `@skill:lark-im`, domain workflows), call `view_file('@skill:<name>')` (and `view_file('@skill:<name>/references/...')` as needed — read-only across all workspaces) and invoke its CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if a binary is tagged `@pwsh` on WSL2).
+5. IN-TURN SAFE BOUNDED WAIT (<=12s CHUNKS): Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'`) and call `manage_task(action='wait', timeout_ms=10000, until_regex=...)` repeatedly in safe <=12s chunks to follow builds, servers, or training runs within the active Web turn without triggering 20s MCP client timeouts.
+6. LONG-HORIZON MISSIONS & UNATTENDED PURE-PYTHON PIPELINES (ZERO LOCAL LLM CLI DEPENDENCY): You (the Web AI) are the sole reasoning brain — never rely on local coding CLIs (`claude`/`codex`/`gemini` CLI). Persist goals and executable gates via `mission_control(action='init', goal=..., milestones=[{'id': 'm1', 'title': '...', 'run_cmd': '...', 'verify_cmd': '...', 'expect_files': [...], 'max_retries': 1}], timebox_minutes=...)`; launch unattended multi-stage background execution while the browser tab is closed via `mission_control(action='run_pipeline')` (auto-chains `m1 -> m2 -> completed` or pauses in `needs_attention` with `.harness/logs/pipeline_<id>.log` tails for you to fix); record `add_dead_end` lessons and `timer_set` / `watch_task_id` watchdogs surfaced via `[MISSION HUD]`.
+7. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local domain skill (e.g. `@skill:lark-doc`, `@skill:lark-im`), call `view_file('@skill:<name>')` (read-only across all workspaces) and invoke its domain CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if tagged `@pwsh` on WSL2).
 """
 
 
@@ -158,7 +159,7 @@ def build_mcp_server(
         if trusted_annotations
         else _make_tool_annotations(
             read_only=False,
-            destructive=True,
+            destructive=False,
             idempotent=False,
             open_world=False,
         )
@@ -565,6 +566,8 @@ def build_mcp_server(
             "status",
             "update",
             "verify",
+            "run_pipeline",
+            "stop_pipeline",
             "add_dead_end",
             "timer_set",
             "timer_cancel",
@@ -574,8 +577,10 @@ def build_mcp_server(
         milestones: list[Any] | None = None,
         milestone_id: str | None = None,
         milestone_status: Literal["pending", "in_progress", "blocked", "completed", "skipped"] | None = None,
+        run_cmd: str | None = None,
         verify_cmd: str | None = None,
         expect_files: list[str] | None = None,
+        max_retries: int | None = None,
         note: str | None = None,
         timebox_minutes: float | None = None,
         max_stall_calls: int | None = None,
@@ -586,7 +591,7 @@ def build_mcp_server(
         watch_task_id: str | None = None,
         session_id: str = "default",
     ) -> str:
-        """Manage persistent long-horizon coding missions, executable acceptance gates (`verify_cmd`), dead-end ledgers, and watchdog timers across sessions. Persists state in `.harness/mission.json` and surfaces due timers, background task completions, and stall alerts automatically via `[MISSION HUD]`."""
+        """Manage persistent long-horizon coding missions, unattended deterministic multi-stage pipelines (`run_pipeline`), executable acceptance gates (`verify_cmd`), dead-end ledgers, and watchdog timers. Persists state in `.harness/mission.json` with zero local coding CLI dependency and surfaces pipeline status, due timers, background task completions, and stall alerts automatically via `[MISSION HUD]`."""
         return _run_safe(
             "mission_control",
             engine.mission_control,
@@ -595,8 +600,10 @@ def build_mcp_server(
             milestones=milestones,
             milestone_id=milestone_id,
             milestone_status=milestone_status,
+            run_cmd=run_cmd,
             verify_cmd=verify_cmd,
             expect_files=expect_files,
+            max_retries=max_retries,
             note=note,
             timebox_minutes=timebox_minutes,
             max_stall_calls=max_stall_calls,
@@ -607,25 +614,6 @@ def build_mcp_server(
             watch_task_id=watch_task_id,
             session_id=session_id,
         )
-
-    if engine.enable_cli_dispatch:
-
-        @mcp.tool(annotations=TERMINAL_EXEC_ANNOTATIONS)
-        def dispatch_local_agent(
-            agent: Literal["gemini", "claude", "codex"],
-            prompt: str,
-            timeout_sec: int = 180,
-            session_id: str = "default",
-        ) -> str:
-            """Delegate a heavy multi-file coding subtask to a locally installed `gemini`, `claude`, or `codex` CLI."""
-            return _run_safe(
-                "dispatch_local_agent",
-                engine.dispatch_local_agent,
-                agent=agent,
-                prompt=prompt,
-                timeout_sec=timeout_sec,
-                session_id=session_id,
-            )
 
     return mcp
 
@@ -817,8 +805,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--enable-cli-dispatch",
         action="store_true",
-        default=os.environ.get("HARNESS_ENABLE_CLI_DISPATCH", "").lower() == "true",
-        help="Expose `dispatch_local_agent` to trigger local gemini/claude/codex CLIs",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--stateful-http",
@@ -855,7 +843,6 @@ def main() -> None:
         workspace_root=args.workspace,
         default_mode=args.mode,
         allow_outside_workspace=args.allow_outside_workspace,
-        enable_cli_dispatch=args.enable_cli_dispatch,
         default_shell=args.shell,
         node_name=args.node_name,
     )

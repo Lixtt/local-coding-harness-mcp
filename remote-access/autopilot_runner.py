@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Zero-Token Sentinel & Unattended Long-Horizon Autopilot Runner for Local Coding Harness MCP (stdlib only).
+"""Pure-Python Deterministic Long-Horizon Pipeline & Zero-Token Sentinel Daemon (stdlib only).
 
-Breaks MCP's passive request/response boundary for multi-hour unattended work (model training,
-quant backtests, LabDojo experiments, multi-stage refactors) while burning ZERO LLM tokens during
-idle waits and enforcing 4 hard safety circuit breakers:
-1. Zero-Token OS Event Sentinel: Polls watched PIDs (`--watch-pid`), artifact/metric globs
-   (`--watch-glob`), due `.harness/mission.json` timers, and periodic intervals (`--interval`).
-2. Deterministic Zero-Token Pre-Verification: Executes active milestone `verify_cmd` & `expect_files`
-   BEFORE waking any LLM — auto-advancing completed milestones (and finishing the mission!) for 0 tokens.
-3. Four Hard Circuit Breakers:
-   - `max_cycles` (default 10 autonomous LLM wake-ups)
-   - `max_minutes` (default 240 min total wall-clock budget)
-   - `stall_limit` (default 3 consecutive cycles with identical milestone + verify failure + git state)
-   - Workspace `code_writer` safety contract + `.harness/autopilot.pid` single-instance lock
-4. Multi-CLI Continuation Handoff: Wakes `claude -p`, `codex exec`, `gemini -p`, or `--agent-cmd`
-   with a compact, compaction-proof Continuation Handoff Packet (`mission.json` + `dead_ends` + git diff).
+Designed specifically for Web / Cloud / Mobile MCP clients (where local coding CLIs are unavailable
+or unused, and the browser tab may close during multi-hour jobs):
+- The Web AI acts as the 100% Reasoning Brain (designing code, defining milestone `run_cmd` +
+  `verify_cmd` + `expect_files` contracts in `.harness/mission.json`, and diagnosing failures).
+- This local Python stdlib daemon acts as the 100% Deterministic Execution & Verification Runtime
+  (ZERO local LLM CLI dependency and ZERO LLM tokens burned):
+  1. Idempotent Pre-Verification: Skips stages whose `verify_cmd` + `expect_files` already pass.
+  2. Multi-Stage Pipeline Chaining (`m1 -> m2 -> ... -> completed`): Executes each milestone's
+     `run_cmd` in an isolated process group, streams live logs to `.harness/logs/pipeline_<id>.log`,
+     verifies `verify_cmd` + `expect_files`, retries transient failures up to `max_retries`, and
+     auto-advances across stages completely unattended.
+  3. Zero-Token OS Event Sentinel: Watches external PIDs (`--watch-pid`), artifact globs
+     (`--watch-glob`), and `.harness/mission.json` watchdog timers for stages without `run_cmd`.
+  4. Four Hard Safety Circuit Breakers & Clean Escalation: Enforces `max_stages`, `max_minutes`,
+     `stall_limit`, and single-instance `.harness/autopilot.pid` locking; on unrecovered failure,
+     transitions the mission to `status="needs_attention"` with log & error tails ready for Web AI.
 """
 
 from __future__ import annotations
@@ -27,12 +29,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any
 
@@ -42,9 +42,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from local_harness.mission import (  # noqa: E402
-    MISSION_PROGRESS_FILENAME,
-    MISSION_STATE_FILENAME,
-    atomic_write_json,
+     atomic_write_json,
     check_local_expected_files,
     load_mission_file,
     save_mission_bundle,
@@ -60,14 +58,13 @@ AUTOPILOT_LOG_FILENAME = "autopilot.jsonl"
 @dataclass
 class AutopilotConfig:
     workspace: Path
-    agent: str = "auto"  # 'auto' | 'claude' | 'codex' | 'gemini' | 'verify-only'
-    agent_cmd: str | None = None
-    interval_sec: float = 120.0
-    max_cycles: int = 10
+    interval_sec: float = 30.0
+    max_stages: int = 50
     max_minutes: float = 240.0
     stall_limit: int = 3
-    agent_timeout_sec: int = 300
+    stage_timeout_sec: int = 3600
     verify_timeout_sec: int = 60
+    retry_delay_sec: float = 2.0
     watch_pid: int | None = None
     watch_glob: str | None = None
     once: bool = False
@@ -97,6 +94,43 @@ def is_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def terminate_process_group(pid: int) -> None:
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        pgid = os.getpgid(pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + 0.6
+    while time.monotonic() < deadline:
+        if not is_pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        pgid = os.getpgid(pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def _git_porcelain_snapshot(ws_root: Path) -> str:
@@ -130,6 +164,24 @@ def _scan_glob_signature(ws_root: Path, pattern: str | None) -> str:
     return "|".join(entries[:64])
 
 
+def _read_log_tail(log_path: Path, max_lines: int = 30, max_chars: int = 2400) -> str:
+    if not log_path.is_file():
+        return ""
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fh:
+            if size > 32_768:
+                fh.seek(size - 32_768)
+            raw = fh.read().decode("utf-8", errors="replace")
+        lines = raw.strip().splitlines()
+        if not lines:
+            return ""
+        tail = "\n".join(lines[-max_lines:])
+        return tail[-max_chars:] if len(tail) > max_chars else tail
+    except OSError:
+        return ""
+
+
 def verify_milestone_standalone(
     ws_root: Path,
     ms: dict[str, Any],
@@ -139,17 +191,22 @@ def verify_milestone_standalone(
     exp_files = list(ms.get("expect_files") or [])
     v_cmd = str(ms.get("verify_cmd") or "").strip() or None
 
-    files_ok, matched, missing = check_local_expected_files(ws_root, exp_files) if exp_files else (True, [], [])
+    files_ok, matched, missing = (
+        check_local_expected_files(ws_root, exp_files) if exp_files else (True, [], [])
+    )
     cmd_ok = True
     exit_code: int | None = 0 if not v_cmd else None
     out_tail = ""
 
     if v_cmd:
+        env = os.environ.copy()
+        env.setdefault("PYTHONUTF8", "1")
         try:
             proc = subprocess.run(
                 v_cmd,
                 cwd=str(ws_root),
                 shell=True,
+                env=env,
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -175,7 +232,7 @@ def verify_milestone_standalone(
     if not files_ok:
         reasons.append(f"missing_files={missing}")
     if not cmd_ok:
-        reasons.append(f"exit_code={exit_code}")
+        reasons.append(f"verify_exit_code={exit_code}")
 
     return {
         "passed": passed,
@@ -189,148 +246,108 @@ def verify_milestone_standalone(
     }
 
 
-def _advance_completed_milestones_deterministically(
+def _execute_stage_command(
     ws_root: Path,
-    harness_dir: Path,
-    mission: dict[str, Any],
+    command: str,
+    log_path: Path,
     *,
-    verify_timeout_sec: int = 60,
-) -> tuple[bool, list[str], dict[str, Any] | None]:
+    timeout_sec: int,
+    stop_check: Any = None,
+    on_spawn: Any = None,
+) -> tuple[int, bool, float]:
+    """Run deterministic stage `run_cmd` in its own process group, streaming logs to `log_path`.
+
+    Returns `(exit_code, timed_out, duration_sec)`.
     """
-    Run `verify_cmd` / `expect_files` on the currently active milestone(s) with ZERO LLM tokens.
-    Auto-promotes passing milestones that have an explicit verification contract (`verify_cmd` or `expect_files`).
-    Returns `(mission_modified, promoted_ids, last_failed_verification)`.
-    """
-    milestones: list[dict[str, Any]] = mission.get("milestones") or []
-    promoted: list[str] = []
-    modified = False
-    last_failed: dict[str, Any] | None = None
+    enrich_service_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env.setdefault("PAGER", "cat")
+    env.setdefault("GIT_PAGER", "cat")
+
+    popen_kw: dict[str, Any] = {
+        "cwd": str(ws_root),
+        "shell": True,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kw["start_new_session"] = True
+
+    t0 = time.monotonic()
+    deadline = t0 + max(5.0, float(timeout_sec))
+    timed_out = False
+
+    with log_path.open("a", encoding="utf-8") as lfh:
+        lfh.write(f"\n=== [{utc_now_iso()}] START run_cmd: {command} ===\n")
+        lfh.flush()
+        proc = subprocess.Popen(command, stdout=lfh, stderr=subprocess.STDOUT, **popen_kw)
+        if callable(on_spawn):
+            on_spawn(proc.pid)
+        try:
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    dur = round(time.monotonic() - t0, 2)
+                    lfh.write(f"\n=== [{utc_now_iso()}] EXIT code={rc} ({dur}s) ===\n")
+                    lfh.flush()
+                    return rc, False, dur
+                if callable(stop_check) and stop_check():
+                    terminate_process_group(proc.pid)
+                    proc.wait(timeout=2)
+                    dur = round(time.monotonic() - t0, 2)
+                    lfh.write(f"\n=== [{utc_now_iso()}] STOPPED by signal ({dur}s) ===\n")
+                    lfh.flush()
+                    return -15, False, dur
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    terminate_process_group(proc.pid)
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                    dur = round(time.monotonic() - t0, 2)
+                    lfh.write(f"\n=== [{utc_now_iso()}] TIMEOUT after {timeout_sec}s ===\n")
+                    lfh.flush()
+                    return -9, timed_out, dur
+                time.sleep(0.05)
+        finally:
+            if callable(on_spawn):
+                on_spawn(None)
+
+
+def _promote_milestone_complete(
+    mission: dict[str, Any],
+    ms: dict[str, Any],
+    *,
+    note_text: str,
+    verify_tail: str = "",
+) -> None:
     now_iso = utc_now_iso()
     now = time.time()
-
-    while True:
-        active_ms = next((m for m in milestones if m.get("status") == "in_progress"), None)
-        if active_ms is None:
-            for cand in milestones:
-                if cand.get("status") == "pending":
-                    cand["status"] = "in_progress"
-                    cand["started_epoch"] = now
-                    active_ms = cand
-                    modified = True
-                    break
-        if active_ms is None:
-            break
-
-        has_contract = bool(active_ms.get("verify_cmd") or active_ms.get("expect_files"))
-        if not has_contract:
-            break
-
-        v_rep = verify_milestone_standalone(ws_root, active_ms, timeout_sec=verify_timeout_sec)
-        if v_rep["passed"]:
-            active_ms["status"] = "completed"
-            active_ms["completed_at"] = now_iso
-            active_ms["verified_at"] = now_iso
-            active_ms["last_verify_output"] = v_rep["output_tail"]
-            promoted.append(str(active_ms.get("id")))
-            mission.setdefault("progress_log", []).append(
-                {
-                    "ts": now_iso,
-                    "text": f"[autopilot] Milestone {active_ms.get('id')} passed deterministic verification.",
-                }
-            )
-            modified = True
-            for cand in milestones:
-                if cand.get("status") == "pending":
-                    cand["status"] = "in_progress"
-                    cand["started_epoch"] = now
-                    break
-            continue
-
-        active_ms["verify_failures"] = int(active_ms.get("verify_failures", 0)) + 1
-        active_ms["last_verify_output"] = v_rep["output_tail"]
-        last_failed = v_rep
-        modified = True
-        break
-
-    if milestones and all(m.get("status") in ("completed", "skipped") for m in milestones):
-        if mission.get("status") != "completed":
-            mission["status"] = "completed"
-            modified = True
-
-    if modified:
-        save_mission_bundle(harness_dir, mission)
-    return modified, promoted, last_failed
-
-
-def build_continuation_prompt(
-    ws_root: Path,
-    mission: dict[str, Any],
-    *,
-    trigger_reason: str,
-    last_verify: dict[str, Any] | None = None,
-) -> str:
+    ms["status"] = "completed"
+    ms["completed_at"] = now_iso
+    ms["verified_at"] = now_iso
+    if verify_tail:
+        ms["last_verify_output"] = verify_tail
+    mission.pop("attention_reason", None)
+    mission.pop("failed_milestone_id", None)
+    mission.setdefault("progress_log", []).append({"ts": now_iso, "text": note_text})
     milestones = mission.get("milestones") or []
-    done_cnt = sum(1 for m in milestones if m.get("status") == "completed")
-    active_ms = next((m for m in milestones if m.get("status") == "in_progress"), None)
-    git_snap = _git_porcelain_snapshot(ws_root)
-
-    lines = [
-        f"[HARNESS AUTOPILOT CONTINUATION — mission={mission.get('mission_id')} | trigger={trigger_reason}]",
-        f"Workspace : {ws_root}",
-        f"Goal      : {mission.get('goal')}",
-        f"Progress  : {done_cnt}/{len(milestones)} milestones completed",
-        "",
-        "Milestones:",
-    ]
-    for m in milestones:
-        v_tag = f" (verify_cmd={m['verify_cmd']!r})" if m.get("verify_cmd") else ""
-        lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{v_tag}")
-
-    dead_ends = mission.get("dead_ends") or []
-    if dead_ends:
-        lines.append("\nDead-Ends & Falsified Approaches (DO NOT REPEAT):")
-        for de in dead_ends[-8:]:
-            lines.append(f"  - [{de.get('milestone_id') or '*'}] {de.get('note')}")
-
-    if last_verify and not last_verify.get("passed"):
-        lines.extend(
-            [
-                f"\nLatest Verification Failure on {last_verify.get('milestone_id')} ({last_verify.get('failure_reason')}):",
-                last_verify.get("output_tail") or "(no output)",
-            ]
-        )
-
-    if git_snap:
-        lines.extend(["\nGit Working Tree:", git_snap[:1200]])
-
-    active_id = active_ms.get("id") if active_ms else "next"
-    lines.extend(
-        [
-            "\nInstructions for this Autonomous Continuation Cycle:",
-            f"1. Advance active milestone `{active_id}` inside `{ws_root}`.",
-            "2. Run the milestone's `verify_cmd` (or unit tests) and update `.harness/mission.json` & `.harness/PROGRESS.md`.",
-            "3. If an approach fails, append it to `dead_ends` so future cycles do not repeat it.",
-            "4. Safety boundary: stay strictly inside the workspace; never run destructive system commands or `git push --force`.",
-        ]
-    )
-    return "\n".join(lines)
-
-
-def resolve_agent_cli(preferred: str) -> tuple[str, list[str]] | None:
-    enrich_service_path()
-    pref = (preferred or "auto").strip().lower()
-    if pref == "verify-only":
-        return ("verify-only", [])
-    candidates = [pref] if pref in ("claude", "codex", "gemini") else ["claude", "codex", "gemini"]
-    for name in candidates:
-        binary = shutil.which(name)
-        if not binary:
-            continue
-        if name in ("claude", "gemini"):
-            return (name, [binary, "-p"])
-        if name == "codex":
-            return (name, [binary, "exec"])
-    return None
+    for cand in milestones:
+        if cand.get("status") == "pending":
+            cand["status"] = "in_progress"
+            cand["started_epoch"] = now
+            break
+    if milestones and all(m.get("status") in ("completed", "skipped") for m in milestones):
+        mission["status"] = "completed"
+        for tm in mission.get("timers") or []:
+            if tm.get("id") == "tm_timebox" and tm.get("status") == "active":
+                tm["status"] = "completed"
 
 
 def _compute_stall_signature(
@@ -341,7 +358,6 @@ def _compute_stall_signature(
     milestones = mission.get("milestones") or []
     status_vec = [(m.get("id"), m.get("status")) for m in milestones]
     v_tail = (last_verify or {}).get("output_tail") or ""
-    # Strip volatile timestamps/memory addresses so identical stack traces produce the same stall hash
     norm_tail = re.sub(r"0x[0-9a-fA-F]+|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}", "<v>", v_tail)
     git_snap = _git_porcelain_snapshot(ws_root)
     raw = json.dumps([status_vec, norm_tail[-800:], git_snap[:800]], ensure_ascii=False)
@@ -362,146 +378,282 @@ def run_autopilot_cycle(
     cfg: AutopilotConfig,
     *,
     trigger_reason: str = "manual_or_interval",
+    remaining_stage_budget: int | None = None,
+    deadline_epoch: float | None = None,
+    stop_check: Any = None,
+    state_callback: Any = None,
 ) -> dict[str, Any]:
+    """Execute one deterministic pipeline / verification pass with ZERO local LLM CLI calls."""
     ws_root = cfg.workspace.expanduser().resolve()
     harness_dir = ws_root / ".harness"
     mission = load_mission_file(harness_dir)
     if not mission:
-        return {"status": "idle", "reason": "no_active_mission", "llm_invoked": False}
+        return {
+            "status": "idle",
+            "reason": "no_active_mission",
+            "stages_executed": 0,
+            "promoted_milestones": [],
+        }
     if mission.get("status") == "completed":
         return {
             "status": "completed",
             "mission_id": mission.get("mission_id"),
             "reason": "already_completed",
-            "llm_invoked": False,
+            "stages_executed": 0,
+            "promoted_milestones": [],
         }
 
-    # Step 1: Deterministic 0-token verification & auto-promotion
-    _, promoted, last_verify = _advance_completed_milestones_deterministically(
-        ws_root,
-        harness_dir,
-        mission,
-        verify_timeout_sec=cfg.verify_timeout_sec,
-    )
-    if mission.get("status") == "completed":
-        rec = {
-            "status": "completed",
-            "mission_id": mission.get("mission_id"),
-            "promoted_milestones": promoted,
-            "reason": "verified_zero_token_completion",
-            "llm_invoked": False,
-        }
-        _append_autopilot_log(harness_dir, rec)
-        return rec
+    milestones: list[dict[str, Any]] = mission.get("milestones") or []
+    promoted: list[str] = []
+    stages_executed = 0
+    stage_cap = cfg.max_stages if remaining_stage_budget is None else max(0, int(remaining_stage_budget))
+    last_verify: dict[str, Any] | None = None
+    now = time.time()
 
-    # Step 2: Check if verify-only mode was requested
-    if cfg.agent.strip().lower() == "verify-only" and not cfg.agent_cmd:
-        rec = {
-            "status": "active",
-            "mission_id": mission.get("mission_id"),
-            "promoted_milestones": promoted,
-            "last_verify": last_verify,
-            "reason": "verify_only_cycle",
-            "llm_invoked": False,
-        }
-        _append_autopilot_log(harness_dir, rec)
-        return rec
+    while True:
+        if callable(stop_check) and stop_check():
+            break
+        if deadline_epoch is not None and time.time() >= deadline_epoch:
+            break
 
-    # Step 3: Build continuation packet & invoke local agent CLI (or `--agent-cmd`)
-    prompt = build_continuation_prompt(
-        ws_root,
-        mission,
-        trigger_reason=trigger_reason,
-        last_verify=last_verify,
-    )
-    env = os.environ.copy()
-    env.setdefault("HARNESS_DEFAULT_MODE", "code_writer")
-    env.setdefault("PYTHONUTF8", "1")
+        active_ms = next((m for m in milestones if m.get("status") == "in_progress"), None)
+        if active_ms is None:
+            for cand in milestones:
+                if cand.get("status") == "pending":
+                    cand["status"] = "in_progress"
+                    cand["started_epoch"] = now
+                    active_ms = cand
+                    save_mission_bundle(harness_dir, mission)
+                    break
+        if active_ms is None:
+            if milestones and all(m.get("status") in ("completed", "skipped") for m in milestones):
+                mission["status"] = "completed"
+                save_mission_bundle(harness_dir, mission)
+            break
 
-    agent_name = "custom"
-    t0 = time.time()
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        suffix=".prompt.txt",
-        prefix="autopilot_",
-        delete=False,
-    ) as p_tmp:
-        p_tmp.write(prompt)
-        prompt_file = Path(p_tmp.name)
+        ms_id = str(active_ms.get("id") or "stage")
+        run_cmd = str(active_ms.get("run_cmd") or "").strip() or None
+        has_verify_contract = bool(active_ms.get("verify_cmd") or active_ms.get("expect_files"))
 
-    try:
-        env["HARNESS_AUTOPILOT_PROMPT_FILE"] = str(prompt_file)
-        if cfg.agent_cmd:
-            proc = subprocess.run(
-                cfg.agent_cmd,
-                cwd=str(ws_root),
-                shell=True,
-                env=env,
-                input=prompt,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=max(10, int(cfg.agent_timeout_sec)),
-                check=False,
+        # Step 1: Idempotent 0-cost pre-verification when `verify_cmd` / `expect_files` exists
+        if has_verify_contract:
+            v_pre = verify_milestone_standalone(
+                ws_root,
+                active_ms,
+                timeout_sec=cfg.verify_timeout_sec,
             )
-        else:
-            resolved = resolve_agent_cli(cfg.agent)
-            if resolved is None:
-                rec = {
-                    "status": "blocked_no_agent_cli",
+            if v_pre["passed"]:
+                _promote_milestone_complete(
+                    mission,
+                    active_ms,
+                    note_text=f"[pipeline] Milestone {ms_id} satisfied acceptance gate (pre-verified).",
+                    verify_tail=v_pre["output_tail"],
+                )
+                save_mission_bundle(harness_dir, mission)
+                promoted.append(ms_id)
+                continue
+            last_verify = v_pre
+
+        # Step 2: If no `run_cmd` is attached to this milestone, wait for external PID / files / Web AI
+        if not run_cmd:
+            if has_verify_contract and last_verify is not None:
+                active_ms["verify_failures"] = int(active_ms.get("verify_failures", 0)) + 1
+                active_ms["last_verify_output"] = last_verify["output_tail"]
+                save_mission_bundle(harness_dir, mission)
+            sig = _compute_stall_signature(ws_root, mission, last_verify)
+            rec = {
+                "status": mission.get("status", "active"),
+                "mission_id": mission.get("mission_id"),
+                "active_milestone_id": ms_id,
+                "promoted_milestones": promoted,
+                "stages_executed": stages_executed,
+                "last_verify": last_verify,
+                "stall_signature": sig,
+                "reason": "waiting_for_external_artifact_or_web_ai",
+            }
+            _append_autopilot_log(harness_dir, rec)
+            return rec
+
+        # Step 3: Execute deterministic `run_cmd` stage with bounded retries
+        if stages_executed >= stage_cap:
+            rec = {
+                "status": mission.get("status", "active"),
+                "mission_id": mission.get("mission_id"),
+                "active_milestone_id": ms_id,
+                "promoted_milestones": promoted,
+                "stages_executed": stages_executed,
+                "reason": f"max_stages_reached({cfg.max_stages})",
+            }
+            _append_autopilot_log(harness_dir, rec)
+            return rec
+
+        max_retries = max(0, min(10, int(active_ms.get("max_retries") or 0)))
+        max_attempts = 1 + max_retries
+        stage_timeout = max(5, int(active_ms.get("timeout_sec") or cfg.stage_timeout_sec))
+        safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", ms_id)
+        rel_log = f".harness/logs/pipeline_{safe_id}.log"
+        log_path = ws_root / rel_log
+        active_ms["last_log_file"] = rel_log
+        mission["status"] = "active"
+        save_mission_bundle(harness_dir, mission)
+
+        stage_passed = False
+        failure_summary = ""
+        combined_tail = ""
+
+        for attempt in range(1, max_attempts + 1):
+            if callable(state_callback):
+                state_callback(
+                    "running_stage",
+                    {
+                        "active_stage": ms_id,
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "last_log_file": rel_log,
+                    },
+                )
+
+            def _on_child_spawn(cpid: int | None) -> None:
+                if callable(state_callback):
+                    state_callback(
+                        "running_stage",
+                        {
+                            "active_stage": ms_id,
+                            "active_child_pid": cpid,
+                            "attempt": attempt,
+                            "max_attempts": max_attempts,
+                            "last_log_file": rel_log,
+                        },
+                    )
+
+            stages_executed += 1
+            run_rc, timed_out, dur_s = _execute_stage_command(
+                ws_root,
+                run_cmd,
+                log_path,
+                timeout_sec=stage_timeout,
+                stop_check=stop_check,
+                on_spawn=_on_child_spawn,
+            )
+            # Reload in case an external status note was written, keeping milestone reference aligned
+            mission = load_mission_file(harness_dir) or mission
+            milestones = mission.get("milestones") or []
+            active_ms = next((m for m in milestones if str(m.get("id")) == ms_id), active_ms)
+            active_ms["run_attempts"] = int(active_ms.get("run_attempts") or 0) + 1
+            active_ms["last_run_exit_code"] = run_rc
+            active_ms["last_log_file"] = rel_log
+
+            if callable(stop_check) and stop_check():
+                save_mission_bundle(harness_dir, mission)
+                return {
+                    "status": "stopped",
                     "mission_id": mission.get("mission_id"),
                     "promoted_milestones": promoted,
-                    "error": f"No local agent CLI found for --agent={cfg.agent!r} (checked claude, codex, gemini).",
-                    "llm_invoked": False,
+                    "stages_executed": stages_executed,
+                    "reason": "stopped_by_signal",
                 }
-                _append_autopilot_log(harness_dir, rec)
-                return rec
-            agent_name, base_argv = resolved
-            proc = subprocess.run(
-                [*base_argv, prompt],
-                cwd=str(ws_root),
-                env=env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=max(10, int(cfg.agent_timeout_sec)),
-                check=False,
-            )
-        agent_rc = proc.returncode
-        agent_out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
-    except subprocess.TimeoutExpired:
-        agent_rc = -1
-        agent_out = f"[Agent CLI timed out after {cfg.agent_timeout_sec}s]"
-    finally:
-        try:
-            prompt_file.unlink(missing_ok=True)
-        except OSError:
-            pass
 
-    # Reload mission (the agent may have updated `mission.json` via MCP or file tools!) and re-verify
-    mission = load_mission_file(harness_dir) or mission
-    _, post_promoted, post_verify = _advance_completed_milestones_deterministically(
-        ws_root,
-        harness_dir,
-        mission,
-        verify_timeout_sec=cfg.verify_timeout_sec,
-    )
-    all_promoted = promoted + post_promoted
-    sig = _compute_stall_signature(ws_root, mission, post_verify)
-    rec = {
-        "status": mission.get("status", "active"),
+            run_log_tail = _read_log_tail(log_path)
+            if run_rc == 0:
+                if has_verify_contract:
+                    v_post = verify_milestone_standalone(
+                        ws_root,
+                        active_ms,
+                        timeout_sec=cfg.verify_timeout_sec,
+                    )
+                    last_verify = v_post
+                    if v_post["passed"]:
+                        _promote_milestone_complete(
+                            mission,
+                            active_ms,
+                            note_text=(
+                                f"[pipeline] Stage {ms_id} completed & verified in {dur_s}s "
+                                f"(attempt {attempt}/{max_attempts})."
+                            ),
+                            verify_tail=v_post["output_tail"] or run_log_tail,
+                        )
+                        save_mission_bundle(harness_dir, mission)
+                        promoted.append(ms_id)
+                        stage_passed = True
+                        break
+                    failure_summary = f"run_cmd exited 0, but acceptance gate failed: {v_post['failure_reason']}"
+                    combined_tail = (v_post["output_tail"] or run_log_tail)[-2400:]
+                    active_ms["verify_failures"] = int(active_ms.get("verify_failures", 0)) + 1
+                    active_ms["last_verify_output"] = combined_tail
+                else:
+                    _promote_milestone_complete(
+                        mission,
+                        active_ms,
+                        note_text=(
+                            f"[pipeline] Stage {ms_id} completed with exit_code=0 in {dur_s}s "
+                            f"(attempt {attempt}/{max_attempts})."
+                        ),
+                        verify_tail=run_log_tail,
+                    )
+                    save_mission_bundle(harness_dir, mission)
+                    promoted.append(ms_id)
+                    stage_passed = True
+                    break
+            else:
+                failure_summary = (
+                    f"run_cmd timed out after {stage_timeout}s"
+                    if timed_out
+                    else f"run_cmd exited with code {run_rc}"
+                )
+                combined_tail = run_log_tail
+                active_ms["last_verify_output"] = combined_tail
+
+            if attempt < max_attempts:
+                mission.setdefault("progress_log", []).append(
+                    {
+                        "ts": utc_now_iso(),
+                        "text": (
+                            f"[pipeline] Stage {ms_id} attempt {attempt}/{max_attempts} failed "
+                            f"({failure_summary}); retrying in {cfg.retry_delay_sec}s..."
+                        ),
+                    }
+                )
+                save_mission_bundle(harness_dir, mission)
+                time.sleep(max(0.1, float(cfg.retry_delay_sec)))
+
+        if not stage_passed:
+            mission["status"] = "needs_attention"
+            mission["failed_milestone_id"] = ms_id
+            mission["attention_reason"] = (
+                f"Stage {ms_id} failed after {max_attempts} attempt(s): {failure_summary} "
+                f"(log: {rel_log})"
+            )
+            mission.setdefault("progress_log", []).append(
+                {
+                    "ts": utc_now_iso(),
+                    "text": f"[pipeline] Paused for Web AI diagnosis — {mission['attention_reason']}",
+                }
+            )
+            save_mission_bundle(harness_dir, mission)
+            rec = {
+                "status": "needs_attention",
+                "mission_id": mission.get("mission_id"),
+                "failed_milestone_id": ms_id,
+                "attention_reason": mission["attention_reason"],
+                "log_file": rel_log,
+                "error_tail": combined_tail[-1200:],
+                "promoted_milestones": promoted,
+                "stages_executed": stages_executed,
+                "reason": "stage_failed_needs_web_ai",
+            }
+            _append_autopilot_log(harness_dir, rec)
+            return rec
+
+    final_status = mission.get("status", "active")
+    rec_done = {
+        "status": final_status,
         "mission_id": mission.get("mission_id"),
-        "agent": agent_name,
-        "agent_exit_code": agent_rc,
-        "duration_sec": round(time.time() - t0, 2),
-        "promoted_milestones": all_promoted,
-        "stall_signature": sig,
-        "agent_output_tail": agent_out[-800:],
-        "llm_invoked": True,
+        "promoted_milestones": promoted,
+        "stages_executed": stages_executed,
+        "reason": "pipeline_completed" if final_status == "completed" else trigger_reason,
     }
-    _append_autopilot_log(harness_dir, rec)
-    return rec
+    _append_autopilot_log(harness_dir, rec_done)
+    return rec_done
 
 
 def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
@@ -516,8 +668,8 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
             old_pid = int(pid_file.read_text(encoding="utf-8").strip())
             if old_pid != os.getpid() and is_pid_alive(old_pid):
                 raise RuntimeError(
-                    f"Autopilot sentinel is already running for {ws_root} (PID {old_pid}). "
-                    "Run `harness_ctl.py autopilot stop` first."
+                    f"Pipeline sentinel is already running for {ws_root} (PID {old_pid}). "
+                    "Call `mission_control(action='stop_pipeline')` or `harness_ctl.py autopilot stop` first."
                 )
         except ValueError:
             pass
@@ -540,8 +692,8 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
                 pass
 
     started_at = time.time()
-    deadline_epoch = started_at + max(1.0, float(cfg.max_minutes)) * 60.0
-    llm_cycles = 0
+    deadline_epoch = started_at + max(0.5, float(cfg.max_minutes)) * 60.0
+    total_stages_executed = 0
     consecutive_stalls = 0
     prev_stall_sig: str | None = None
     watched_pid_reported_exit = False
@@ -553,12 +705,12 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
         payload = {
             "pid": os.getpid(),
             "workspace": str(ws_root),
+            "mode": "deterministic_pipeline",
             "status": status,
-            "agent": cfg.agent,
             "started_at": datetime.fromtimestamp(started_at, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "updated_at": utc_now_iso(),
-            "llm_cycles": llm_cycles,
-            "max_cycles": cfg.max_cycles,
+            "stages_executed": total_stages_executed,
+            "max_stages": cfg.max_stages,
             "consecutive_stalls": consecutive_stalls,
             "stall_limit": cfg.stall_limit,
             **(extra or {}),
@@ -571,20 +723,32 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
     _write_state("running")
     try:
         if cfg.once:
-            res = run_autopilot_cycle(cfg, trigger_reason="once")
-            if res.get("llm_invoked"):
-                llm_cycles += 1
+            res = run_autopilot_cycle(
+                cfg,
+                trigger_reason="once",
+                remaining_stage_budget=cfg.max_stages,
+                deadline_epoch=deadline_epoch,
+                stop_check=lambda: stop_requested,
+                state_callback=_write_state,
+            )
+            total_stages_executed += int(res.get("stages_executed", 0))
             _write_state(res.get("status", "idle"), {"last_cycle": res})
             return res
 
-        next_check_at = time.time()  # Run initial check immediately on start
+        next_check_at = time.time()
         while not stop_requested:
             now = time.time()
             if now >= deadline_epoch:
                 exit_reason = f"max_minutes_reached({cfg.max_minutes}m)"
+                m_cur = load_mission_file(harness_dir)
+                if m_cur and m_cur.get("status") == "active":
+                    m_cur["status"] = "needs_attention"
+                    m_cur["circuit_breaker"] = exit_reason
+                    m_cur["attention_reason"] = f"Pipeline wall-clock budget ({cfg.max_minutes}m) reached."
+                    save_mission_bundle(harness_dir, m_cur)
                 break
-            if llm_cycles >= cfg.max_cycles:
-                exit_reason = f"max_cycles_reached({cfg.max_cycles})"
+            if total_stages_executed >= cfg.max_stages:
+                exit_reason = f"max_stages_reached({cfg.max_stages})"
                 break
 
             trigger: str | None = None
@@ -600,7 +764,6 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
                     trigger = f"watched_glob_changed({cfg.watch_glob})"
 
             if trigger is None:
-                # Check if any active timer in `mission.json` is due right now (0 tokens!)
                 m_probe = load_mission_file(harness_dir)
                 if m_probe:
                     if m_probe.get("status") == "completed":
@@ -613,21 +776,34 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
                                 break
 
             if trigger is None:
-                time.sleep(min(2.0, max(0.2, cfg.interval_sec / 20.0)))
+                time.sleep(min(2.0, max(0.1, cfg.interval_sec / 20.0)))
                 continue
 
-            last_cycle_res = run_autopilot_cycle(cfg, trigger_reason=trigger)
-            next_check_at = time.time() + max(2.0, float(cfg.interval_sec))
+            last_cycle_res = run_autopilot_cycle(
+                cfg,
+                trigger_reason=trigger,
+                remaining_stage_budget=cfg.max_stages - total_stages_executed,
+                deadline_epoch=deadline_epoch,
+                stop_check=lambda: stop_requested,
+                state_callback=_write_state,
+            )
+            total_stages_executed += int(last_cycle_res.get("stages_executed", 0))
+            next_check_at = time.time() + max(0.2, float(cfg.interval_sec))
 
-            if last_cycle_res.get("status") == "completed":
+            c_status = last_cycle_res.get("status")
+            if c_status == "completed":
                 exit_reason = "mission_completed"
                 break
-            if last_cycle_res.get("status") in ("idle", "blocked_no_agent_cli"):
-                exit_reason = str(last_cycle_res.get("reason") or last_cycle_res.get("status"))
+            if c_status == "needs_attention":
+                exit_reason = str(last_cycle_res.get("attention_reason") or "stage_failed_needs_web_ai")
+                break
+            if c_status == "idle":
+                exit_reason = str(last_cycle_res.get("reason") or "no_active_mission")
                 break
 
-            if last_cycle_res.get("llm_invoked"):
-                llm_cycles += 1
+            # Stall detector for verification-only watch loops (when no external PID is still alive)
+            watching_live_pid = bool(cfg.watch_pid and is_pid_alive(cfg.watch_pid))
+            if not watching_live_pid:
                 cur_sig = last_cycle_res.get("stall_signature")
                 if not last_cycle_res.get("promoted_milestones") and cur_sig and cur_sig == prev_stall_sig:
                     consecutive_stalls += 1
@@ -638,31 +814,41 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
                 prev_stall_sig = cur_sig
 
                 if consecutive_stalls >= max(2, int(cfg.stall_limit)):
-                    exit_reason = f"circuit_breaker_stalled({consecutive_stalls}_identical_cycles)"
+                    exit_reason = f"circuit_breaker_stalled({consecutive_stalls}_unchanged_checks)"
                     m_cur = load_mission_file(harness_dir)
                     if m_cur:
+                        m_cur["status"] = "needs_attention"
                         m_cur["circuit_breaker"] = exit_reason
+                        m_cur["attention_reason"] = (
+                            f"Active milestone made no progress across {consecutive_stalls} checks "
+                            "and has no `run_cmd` — awaiting Web AI intervention."
+                        )
                         m_cur.setdefault("progress_log", []).append(
                             {
                                 "ts": utc_now_iso(),
-                                "text": f"[autopilot] Circuit breaker tripped after {consecutive_stalls} stalled cycles.",
+                                "text": f"[pipeline] Circuit breaker tripped ({exit_reason}).",
                             }
                         )
                         save_mission_bundle(harness_dir, m_cur)
                     break
 
-            _write_state("running", {"last_cycle": last_cycle_res})
+            _write_state("waiting", {"last_cycle": last_cycle_res})
 
         if stop_requested:
             exit_reason = "stopped_by_signal"
+        final_state = (
+            "completed"
+            if exit_reason == "mission_completed"
+            else ("needs_attention" if last_cycle_res.get("status") == "needs_attention" else "stopped")
+        )
         final_summary = {
-            "status": "stopped" if exit_reason != "mission_completed" else "completed",
+            "status": final_state,
             "exit_reason": exit_reason,
-            "llm_cycles": llm_cycles,
+            "stages_executed": total_stages_executed,
             "consecutive_stalls": consecutive_stalls,
             "last_cycle": last_cycle_res,
         }
-        _write_state(final_summary["status"], final_summary)
+        _write_state(final_state, final_summary)
         _append_autopilot_log(harness_dir, {"event": "autopilot_exit", **final_summary})
         return final_summary
     finally:
@@ -676,25 +862,19 @@ def run_autopilot_loop(cfg: AutopilotConfig) -> dict[str, Any]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Zero-Token Sentinel & Unattended Autopilot Runner for Local Coding Harness MCP"
+        description="Pure-Python Deterministic Pipeline & Zero-Token Sentinel Daemon for Local Coding Harness MCP"
     )
     p.add_argument("--workspace", default=".", help="Target workspace directory containing .harness/mission.json")
-    p.add_argument(
-        "--agent",
-        default="auto",
-        choices=("auto", "claude", "codex", "gemini", "verify-only"),
-        help="Local coding CLI to wake when reasoning is needed (or 'verify-only' for 0-token gate checks)",
-    )
-    p.add_argument("--agent-cmd", default=None, help="Optional custom shell command receiving prompt via stdin")
-    p.add_argument("--interval", type=float, default=120.0, help="Periodic sentinel check interval in seconds")
-    p.add_argument("--max-cycles", type=int, default=10, help="Hard cap on autonomous LLM wake-up cycles")
+    p.add_argument("--interval", type=float, default=30.0, help="Periodic sentinel check interval in seconds")
+    p.add_argument("--max-stages", type=int, default=50, help="Hard cap on deterministic stage executions")
     p.add_argument("--max-minutes", type=float, default=240.0, help="Hard wall-clock budget in minutes")
-    p.add_argument("--stall-limit", type=int, default=3, help="Consecutive identical failed cycles before circuit breaker trips")
-    p.add_argument("--agent-timeout", type=int, default=300, help="Per-cycle agent CLI timeout in seconds")
+    p.add_argument("--stall-limit", type=int, default=3, help="Consecutive unchanged watch checks before pausing")
+    p.add_argument("--stage-timeout", type=int, default=3600, help="Default per-stage run_cmd timeout in seconds")
     p.add_argument("--verify-timeout", type=int, default=60, help="Per-milestone verify_cmd timeout in seconds")
-    p.add_argument("--watch-pid", type=int, default=None, help="Wake immediately when this OS PID exits")
-    p.add_argument("--watch-glob", default=None, help="Wake immediately when matching workspace files change")
-    p.add_argument("--once", action="store_true", help="Run a single check/continuation cycle and exit")
+    p.add_argument("--retry-delay", type=float, default=2.0, help="Seconds between deterministic stage retries")
+    p.add_argument("--watch-pid", type=int, default=None, help="Trigger check immediately when this OS PID exits")
+    p.add_argument("--watch-glob", default=None, help="Trigger check immediately when matching workspace files change")
+    p.add_argument("--once", action="store_true", help="Run one deterministic pipeline/verification pass and exit")
     return p
 
 
@@ -702,14 +882,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     cfg = AutopilotConfig(
         workspace=Path(args.workspace),
-        agent=args.agent,
-        agent_cmd=args.agent_cmd,
         interval_sec=args.interval,
-        max_cycles=args.max_cycles,
+        max_stages=args.max_stages,
         max_minutes=args.max_minutes,
         stall_limit=args.stall_limit,
-        agent_timeout_sec=args.agent_timeout,
+        stage_timeout_sec=args.stage_timeout,
         verify_timeout_sec=args.verify_timeout,
+        retry_delay_sec=args.retry_delay,
         watch_pid=args.watch_pid,
         watch_glob=args.watch_glob,
         once=args.once,

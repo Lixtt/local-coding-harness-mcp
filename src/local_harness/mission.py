@@ -1,16 +1,20 @@
-"""Long-horizon Mission Contract, Executable Acceptance Gates (`verify_cmd`), Stall Detector & Watchdog Timers.
+"""Long-horizon Mission Contract, Unattended Deterministic Pipelines, Acceptance Gates & Watchdog Timers.
 
 Implements a persistent, compaction-proof goal & milestone state machine stored in `<harness_dir>/mission.json`
-plus a human-readable `<harness_dir>/PROGRESS.md` ledger (shared across interactive MCP clients and the
-zero-token `remote-access/autopilot_runner.py` background sentinel daemon):
+plus a human-readable `<harness_dir>/PROGRESS.md` ledger (shared across interactive Web/Desktop MCP clients and
+the zero-token, pure-Python `remote-access/autopilot_runner.py` deterministic pipeline supervisor):
 1. Hard Definition-of-Done Gates: A milestone with `verify_cmd` or `expect_files` CANNOT transition to
    `completed` unless `verify_cmd` exits with code 0 and every `expect_files` glob matches on disk.
-2. Dead-Ends Ledger (`dead_ends`): Records falsified hypotheses so post-compaction or restarted agents
+2. Unattended Deterministic Multi-Stage Pipelines (`run_pipeline` / `stop_pipeline`): Launches a local
+   pure-Python stdlib supervisor (zero local LLM CLI dependency!) that executes each milestone's `run_cmd`,
+   verifies `verify_cmd` + `expect_files`, retries transient failures up to `max_retries`, auto-chains
+   `m1 -> m2 -> ... -> completed` while the Web tab is closed, and pauses in `status="needs_attention"`
+   with log tails if a stage requires Web AI code changes.
+3. Dead-Ends Ledger (`dead_ends`): Records falsified hypotheses so post-compaction or resumed sessions
    never burn cycles repeating known failures.
-3. Non-Blocking Watchdog Timers & Task-Exit Triggers: Countdown (`delay_sec`), recurring (`interval_sec`),
-   mission timeboxes (`timebox_minutes`), and background `watch_task_id` completion triggers.
-4. Zero-Roundtrip Ambient `[MISSION HUD]` Footer: Piggybacks a single high-signal status/alert line onto
-   tool responses only when a mission, due timer, stall alert, or background task exit event is active.
+4. Non-Blocking Watchdog Timers, Task-Exit Triggers & Zero-Roundtrip `[MISSION HUD]`: Piggybacks a single
+   high-signal status/alert line onto tool responses only when a mission, pipeline alert, due timer,
+   stall alert, or background task exit event is active.
 """
 
 from __future__ import annotations
@@ -19,17 +23,22 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Literal
 import uuid
 
-from .exceptions import HarnessError
+from .exceptions import CATASTROPHIC_PATTERNS, HarnessError
 from .session import WorkspaceSession
 
 MISSION_STATE_FILENAME = "mission.json"
 MISSION_PROGRESS_FILENAME = "PROGRESS.md"
 MISSION_HISTORY_FILENAME = "missions_history.jsonl"
+AUTOPILOT_PID_FILENAME = "autopilot.pid"
+AUTOPILOT_STATE_FILENAME = "autopilot_state.json"
 DEFAULT_MAX_STALL_CALLS = 12
 MAX_VERIFY_SYNC_MS = 12_000
 
@@ -38,6 +47,8 @@ MissionAction = Literal[
     "status",
     "update",
     "verify",
+    "run_pipeline",
+    "stop_pipeline",
     "add_dead_end",
     "timer_set",
     "timer_cancel",
@@ -57,6 +68,79 @@ def _fmt_elapsed_short(seconds: float) -> str:
     if sec < 3600:
         return f"{sec // 60}m{sec % 60:02d}s"
     return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def _is_local_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            return str(pid) in proc.stdout
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_local_process_group(pid: int) -> None:
+    if pid <= 0:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+        return
+    try:
+        pgid = os.getpgid(pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        if not _is_local_pid_alive(pid):
+            return
+        time.sleep(0.04)
+    try:
+        pgid = os.getpgid(pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _validate_command_safety(cmd: str | None, field_name: str) -> None:
+    if not cmd:
+        return
+    for pat in CATASTROPHIC_PATTERNS:
+        if pat.search(cmd):
+            raise HarnessError(
+                f"Blocked potentially catastrophic command in `{field_name}` matching safety filter: {pat.pattern}"
+            )
 
 
 def atomic_write_text(target: Path, content: str) -> None:
@@ -116,6 +200,8 @@ def render_mission_progress_md(mission: dict[str, Any]) -> str:
         rem = float(mission["deadline_epoch"]) - time.time()
         rem_str = f"{_fmt_elapsed_short(rem)} remaining" if rem > 0 else f"OVERDUE by {_fmt_elapsed_short(-rem)}"
         lines.append(f"- **Timebox**: {rem_str}")
+    if mission.get("attention_reason"):
+        lines.append(f"- **Needs Web AI Attention**: {mission['attention_reason']}")
     if mission.get("circuit_breaker"):
         lines.append(f"- **Circuit Breaker**: `{mission['circuit_breaker']}`")
 
@@ -131,14 +217,20 @@ def render_mission_progress_md(mission: dict[str, Any]) -> str:
         st = str(ms.get("status") or "pending")
         chk = badge_map.get(st, "[ ]")
         v_parts: list[str] = []
+        if ms.get("run_cmd"):
+            v_parts.append(f"run=`{ms['run_cmd']}`")
         if ms.get("verify_cmd"):
             v_parts.append(f"verify=`{ms['verify_cmd']}`")
         if ms.get("expect_files"):
             v_parts.append(f"expect={ms['expect_files']}")
+        if ms.get("max_retries"):
+            v_parts.append(f"max_retries={ms['max_retries']}")
         if ms.get("verified_at"):
             v_parts.append(f"verified={ms['verified_at']}")
         elif ms.get("verify_failures", 0) > 0:
             v_parts.append(f"verify_failures={ms['verify_failures']}")
+        if ms.get("last_log_file"):
+            v_parts.append(f"log=`{ms['last_log_file']}`")
         v_suffix = f" ({'; '.join(v_parts)})" if v_parts else ""
         lines.append(f"- {chk} **`{ms.get('id')}`**: {ms.get('title')}{v_suffix}")
         if ms.get("note"):
@@ -197,13 +289,19 @@ def normalize_milestones_input(raw_milestones: list[Any] | None) -> list[dict[st
                     "id": f"m{idx}",
                     "title": title,
                     "status": "pending",
+                    "run_cmd": None,
                     "verify_cmd": None,
                     "expect_files": [],
+                    "max_retries": 0,
+                    "timeout_sec": None,
                     "note": None,
                     "started_epoch": None,
                     "completed_at": None,
                     "verified_at": None,
                     "verify_failures": 0,
+                    "run_attempts": 0,
+                    "last_run_exit_code": None,
+                    "last_log_file": None,
                     "last_verify_output": None,
                 }
             )
@@ -220,19 +318,31 @@ def normalize_milestones_input(raw_milestones: list[Any] | None) -> list[dict[st
                 exp_list = [raw_exp.strip()] if raw_exp.strip() else []
             else:
                 exp_list = [str(x).strip() for x in raw_exp if str(x).strip()]
+            r_cmd = str(item.get("run_cmd") or "").strip() or None
             v_cmd = str(item.get("verify_cmd") or "").strip() or None
+            _validate_command_safety(r_cmd, f"milestones[{raw_id}].run_cmd")
+            _validate_command_safety(v_cmd, f"milestones[{raw_id}].verify_cmd")
+            max_ret = max(0, min(10, int(item.get("max_retries") or 0)))
+            raw_to = item.get("timeout_sec")
+            to_sec = max(5, min(86_400, int(raw_to))) if raw_to is not None else None
             normalized.append(
                 {
                     "id": raw_id,
                     "title": title,
                     "status": st,
+                    "run_cmd": r_cmd,
                     "verify_cmd": v_cmd,
                     "expect_files": exp_list,
+                    "max_retries": max_ret,
+                    "timeout_sec": to_sec,
                     "note": str(item["note"]).strip() if item.get("note") else None,
                     "started_epoch": now if st == "in_progress" else None,
                     "completed_at": now_iso if st == "completed" else None,
                     "verified_at": None,
                     "verify_failures": 0,
+                    "run_attempts": 0,
+                    "last_run_exit_code": None,
+                    "last_log_file": None,
                     "last_verify_output": None,
                 }
             )
@@ -277,7 +387,7 @@ def check_local_expected_files(
 
 
 class MissionAndTimerMixin:
-    """Persistent Mission Contract, Definition-of-Done Verification Gate, Stall Detector & Watchdog HUD."""
+    """Persistent Mission Contract, Unattended Pipeline Runner, Verification Gate & Watchdog HUD."""
 
     def _load_session_mission(self, sess: WorkspaceSession) -> dict[str, Any] | None:
         m_file = sess.harness_dir / MISSION_STATE_FILENAME
@@ -302,6 +412,85 @@ class MissionAndTimerMixin:
             sess.cached_mission_mtime_ns = st.st_mtime_ns
         except OSError:
             sess.cached_mission = mission
+
+    def _read_pipeline_status(self, sess: WorkspaceSession) -> dict[str, Any] | None:
+        if sess.is_remote:
+            return None
+        pid_file = sess.harness_dir / AUTOPILOT_PID_FILENAME
+        state_file = sess.harness_dir / AUTOPILOT_STATE_FILENAME
+        pid = 0
+        alive = False
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                alive = _is_local_pid_alive(pid)
+            except (OSError, ValueError):
+                pid = 0
+                alive = False
+        st_data: dict[str, Any] = {}
+        if state_file.is_file():
+            try:
+                loaded = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    st_data = loaded
+            except (OSError, ValueError):
+                st_data = {}
+        if not alive and not st_data:
+            return None
+        return {
+            "running": alive,
+            "pid": pid if alive else st_data.get("pid"),
+            "status": "running" if alive else st_data.get("status", "stopped"),
+            "active_stage": st_data.get("active_stage"),
+            "attempt": st_data.get("attempt"),
+            "max_attempts": st_data.get("max_attempts"),
+            "stages_executed": st_data.get("stages_executed", 0),
+            "last_log_file": st_data.get("last_log_file"),
+            "exit_reason": None if alive else st_data.get("exit_reason"),
+            "updated_at": st_data.get("updated_at"),
+        }
+
+    def _stop_session_pipeline(self, sess: WorkspaceSession) -> dict[str, Any]:
+        pid_file = sess.harness_dir / AUTOPILOT_PID_FILENAME
+        state_file = sess.harness_dir / AUTOPILOT_STATE_FILENAME
+        killed_pids: list[int] = []
+
+        if state_file.is_file():
+            try:
+                st_data = json.loads(state_file.read_text(encoding="utf-8"))
+                child_pid = int(st_data.get("active_child_pid") or 0)
+                if child_pid > 0 and _is_local_pid_alive(child_pid):
+                    _kill_local_process_group(child_pid)
+                    killed_pids.append(child_pid)
+            except (OSError, ValueError, TypeError):
+                pass
+
+        if pid_file.is_file():
+            try:
+                daemon_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                if daemon_pid > 0 and _is_local_pid_alive(daemon_pid):
+                    _kill_local_process_group(daemon_pid)
+                    killed_pids.append(daemon_pid)
+            except (OSError, ValueError):
+                pass
+            try:
+                pid_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        if state_file.is_file():
+            try:
+                st_data = json.loads(state_file.read_text(encoding="utf-8"))
+                if isinstance(st_data, dict):
+                    st_data["status"] = "stopped"
+                    st_data["active_child_pid"] = None
+                    st_data["exit_reason"] = "stopped_via_mission_control"
+                    st_data["updated_at"] = utc_now_iso()
+                    atomic_write_json(state_file, st_data)
+            except (OSError, ValueError):
+                pass
+
+        return {"stopped": len(killed_pids) > 0, "terminated_pids": killed_pids}
 
     def _find_milestone(
         self,
@@ -385,7 +574,8 @@ class MissionAndTimerMixin:
                     cmd_exit_code = None
                     cmd_output = (
                         f"[verify_cmd exceeded 15s synchronous gate timeout and was terminated: {v_cmd!r}. "
-                        "Keep verify_cmd fast (<15s) and run long jobs via execute_bash + manage_task(action='wait').]\n"
+                        "Keep verify_cmd fast (<15s) and run long jobs via execute_bash + manage_task(action='wait') "
+                        "or milestone `run_cmd` + mission_control(action='run_pipeline').]\n"
                         + (wait_res.get("output") or exec_res.get("output_so_far") or "")
                     )
                 else:
@@ -430,7 +620,8 @@ class MissionAndTimerMixin:
         done_cnt = sum(1 for m in milestones if m.get("status") == "completed")
         active_ms = next((m for m in milestones if m.get("status") == "in_progress"), None)
         active_timers = [t for t in (mission.get("timers") or []) if t.get("status") == "active"]
-        return {
+        pipeline_st = self._read_pipeline_status(sess)
+        brief: dict[str, Any] = {
             "mission_id": mission.get("mission_id"),
             "goal": mission.get("goal"),
             "status": mission.get("status", "active"),
@@ -444,6 +635,12 @@ class MissionAndTimerMixin:
             "max_stall_calls": int(mission.get("max_stall_calls") or DEFAULT_MAX_STALL_CALLS),
             "progress_file": str(sess.harness_dir / MISSION_PROGRESS_FILENAME),
         }
+        if mission.get("attention_reason"):
+            brief["attention_reason"] = mission["attention_reason"]
+            brief["failed_milestone_id"] = mission.get("failed_milestone_id")
+        if pipeline_st is not None:
+            brief["pipeline"] = pipeline_st
+        return brief
 
     def mission_control(
         self,
@@ -452,8 +649,10 @@ class MissionAndTimerMixin:
         milestones: list[Any] | None = None,
         milestone_id: str | None = None,
         milestone_status: MilestoneStatus | None = None,
+        run_cmd: str | None = None,
         verify_cmd: str | None = None,
         expect_files: list[str] | None = None,
+        max_retries: int | None = None,
         note: str | None = None,
         timebox_minutes: float | None = None,
         max_stall_calls: int | None = None,
@@ -486,8 +685,10 @@ class MissionAndTimerMixin:
                             "id": "m1",
                             "title": clean_goal,
                             "status": "in_progress",
+                            "run_cmd": run_cmd,
                             "verify_cmd": verify_cmd,
                             "expect_files": expect_files or [],
+                            "max_retries": max_retries or 0,
                         }
                     ]
                 )
@@ -551,6 +752,8 @@ class MissionAndTimerMixin:
             return {"action": "status", "has_mission": True, **brief}
 
         if action == "clear":
+            if not sess.is_remote:
+                self._stop_session_pipeline(sess)
             if not mission:
                 return {"action": "clear", "cleared": False, "note": "No active mission to clear."}
             hist_path = sess.harness_dir / MISSION_HISTORY_FILENAME
@@ -561,7 +764,7 @@ class MissionAndTimerMixin:
                     hfh.write(json.dumps(archived, ensure_ascii=False) + "\n")
             except OSError:
                 pass
-            for fname in (MISSION_STATE_FILENAME, MISSION_PROGRESS_FILENAME):
+            for fname in (MISSION_STATE_FILENAME, MISSION_PROGRESS_FILENAME, AUTOPILOT_STATE_FILENAME):
                 try:
                     (sess.harness_dir / fname).unlink(missing_ok=True)
                 except OSError:
@@ -574,7 +777,6 @@ class MissionAndTimerMixin:
 
         if not mission:
             if action == "timer_set":
-                # Allow standalone watchdog timers even before a formal multi-milestone mission is created!
                 mission = {
                     "mission_id": f"msn_{uuid.uuid4().hex[:8]}",
                     "goal": (goal or label or "Active Watchdog Session").strip(),
@@ -597,6 +799,98 @@ class MissionAndTimerMixin:
                 )
 
         milestones_list: list[dict[str, Any]] = mission.setdefault("milestones", [])
+
+        if action == "stop_pipeline":
+            if sess.is_remote:
+                raise HarnessError("`stop_pipeline` applies to local workspace pipeline daemons.")
+            stop_info = self._stop_session_pipeline(sess)
+            sess.cached_mission_mtime_ns = -1
+            self._audit("mission_stop_pipeline", stop_info, session_id=sess.session_id)
+            brief = self.get_mission_brief(session_id=sess.session_id) or {}
+            return {"action": "stop_pipeline", **stop_info, **brief}
+
+        if action == "run_pipeline":
+            if sess.is_remote:
+                raise HarnessError(
+                    "`run_pipeline` runs as a local background supervisor. For Remote-SSH pipelines, "
+                    "initialize the mission in a local workspace session and invoke `ssh <host> '...'` "
+                    "inside each milestone's `run_cmd` and `verify_cmd`."
+                )
+            existing_pipe = self._read_pipeline_status(sess)
+            if existing_pipe and existing_pipe.get("running"):
+                brief = self.get_mission_brief(session_id=sess.session_id) or {}
+                return {
+                    "action": "run_pipeline",
+                    "pipeline_started": False,
+                    "already_running": True,
+                    "pipeline_pid": existing_pipe.get("pid"),
+                    **brief,
+                }
+            for ms_item in milestones_list:
+                _validate_command_safety(ms_item.get("run_cmd"), f"milestones[{ms_item.get('id')}].run_cmd")
+                _validate_command_safety(ms_item.get("verify_cmd"), f"milestones[{ms_item.get('id')}].verify_cmd")
+
+            if mission.get("status") in ("needs_attention", "stopped"):
+                mission["status"] = "active"
+                mission.pop("attention_reason", None)
+                mission.pop("failed_milestone_id", None)
+                mission.pop("circuit_breaker", None)
+                self._save_session_mission(sess, mission)
+
+            runner_script = Path(__file__).resolve().parent.parent.parent / "remote-access" / "autopilot_runner.py"
+            if not runner_script.is_file():
+                raise HarnessError(f"Pipeline supervisor script not found at {runner_script}")
+
+            budget_min = float(timebox_minutes) if (timebox_minutes and float(timebox_minutes) > 0) else 240.0
+            iv_sec = float(interval_sec) if (interval_sec and float(interval_sec) > 0) else 15.0
+            cmd_argv = [
+                sys.executable,
+                str(runner_script),
+                "--workspace",
+                str(sess.workspace_root),
+                "--max-minutes",
+                str(budget_min),
+                "--interval",
+                str(iv_sec),
+            ]
+            if watch_task_id and watch_task_id.strip():
+                with self._tasks_lock:
+                    t_obj = self._tasks.get(watch_task_id.strip())
+                    if t_obj is not None and t_obj.pid:
+                        cmd_argv.extend(["--watch-pid", str(t_obj.pid)])
+
+            logs_dir = sess.harness_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            daemon_log = logs_dir / "autopilot_daemon.log"
+            popen_kw: dict[str, Any] = {"cwd": str(sess.workspace_root)}
+            if os.name == "nt":
+                popen_kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            else:
+                popen_kw["start_new_session"] = True
+            with daemon_log.open("a", encoding="utf-8") as lfh:
+                bg_proc = subprocess.Popen(
+                    cmd_argv,
+                    stdout=lfh,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    **popen_kw,
+                )
+            time.sleep(0.15)
+            sess.cached_mission_mtime_ns = -1
+            sess.calls_since_progress = 0
+            self._audit(
+                "mission_run_pipeline",
+                {"mission_id": mission.get("mission_id"), "pipeline_pid": bg_proc.pid},
+                session_id=sess.session_id,
+            )
+            brief = self.get_mission_brief(session_id=sess.session_id) or {}
+            return {
+                "action": "run_pipeline",
+                "pipeline_started": True,
+                "pipeline_pid": bg_proc.pid,
+                "daemon_log": ".harness/logs/autopilot_daemon.log",
+                **brief,
+            }
 
         if action == "add_dead_end":
             clean_note = (note or label or "").strip()
@@ -680,20 +974,27 @@ class MissionAndTimerMixin:
             if goal and goal.strip():
                 mission["goal"] = goal.strip()
             if milestones is not None:
-                # Append or replace milestone definitions while preserving existing statuses by ID when matched
                 existing_by_id = {str(m["id"]): m for m in milestones_list}
                 rebuilt = normalize_milestones_input(milestones)
                 for m in rebuilt:
                     prev = existing_by_id.get(str(m["id"]))
-                    if prev and milestone_status is None and m["status"] == "pending":
-                        m["status"] = prev.get("status", "pending")
-                        m["verified_at"] = prev.get("verified_at")
-                        m["completed_at"] = prev.get("completed_at")
+                    if prev:
+                        if milestone_status is None and m["status"] == "pending":
+                            m["status"] = prev.get("status", "pending")
+                            m["verified_at"] = prev.get("verified_at")
+                            m["completed_at"] = prev.get("completed_at")
+                        if m.get("last_log_file") is None:
+                            m["last_log_file"] = prev.get("last_log_file")
                 mission["milestones"] = rebuilt
                 milestones_list = rebuilt
 
             target_ms = self._find_milestone(milestones_list, milestone_id) if (
-                milestone_id or milestone_status or verify_cmd is not None or expect_files is not None
+                milestone_id
+                or milestone_status
+                or run_cmd is not None
+                or verify_cmd is not None
+                or expect_files is not None
+                or max_retries is not None
             ) else None
             if milestone_id and target_ms is None:
                 avail_ids = [str(m.get("id")) for m in milestones_list]
@@ -701,10 +1002,18 @@ class MissionAndTimerMixin:
 
             v_report: dict[str, Any] | None = None
             if target_ms is not None:
+                if run_cmd is not None:
+                    clean_rcmd = run_cmd.strip() or None
+                    _validate_command_safety(clean_rcmd, "run_cmd")
+                    target_ms["run_cmd"] = clean_rcmd
                 if verify_cmd is not None:
-                    target_ms["verify_cmd"] = verify_cmd.strip() or None
+                    clean_vcmd = verify_cmd.strip() or None
+                    _validate_command_safety(clean_vcmd, "verify_cmd")
+                    target_ms["verify_cmd"] = clean_vcmd
                 if expect_files is not None:
                     target_ms["expect_files"] = [str(x).strip() for x in expect_files if str(x).strip()]
+                if max_retries is not None:
+                    target_ms["max_retries"] = max(0, min(10, int(max_retries)))
                 if note and note.strip():
                     target_ms["note"] = note.strip()
 
@@ -740,7 +1049,8 @@ class MissionAndTimerMixin:
                         target_ms["started_epoch"] = now
                     elif milestone_status == "completed":
                         target_ms["completed_at"] = now_iso
-                        # Auto-advance next pending milestone to `in_progress`
+                        mission.pop("attention_reason", None)
+                        mission.pop("failed_milestone_id", None)
                         if not any(m.get("status") == "in_progress" for m in milestones_list):
                             for cand in milestones_list:
                                 if cand.get("status") == "pending":
@@ -756,11 +1066,15 @@ class MissionAndTimerMixin:
                 m.get("status") in ("completed", "skipped") for m in milestones_list
             ):
                 mission["status"] = "completed"
+                mission.pop("attention_reason", None)
+                mission.pop("failed_milestone_id", None)
                 for tm in mission.get("timers") or []:
                     if tm.get("id") == "tm_timebox" and tm.get("status") == "active":
                         tm["status"] = "completed"
             elif any(m.get("status") in ("pending", "in_progress", "blocked") for m in milestones_list):
-                mission["status"] = "active"
+                if mission.get("status") != "needs_attention" or milestone_status is not None or run_cmd is not None:
+                    mission["status"] = "active"
+                    mission.pop("attention_reason", None)
 
             self._save_session_mission(sess, mission)
             self._audit(
@@ -788,13 +1102,12 @@ class MissionAndTimerMixin:
     ) -> str | None:
         """
         Compute a zero-extra-roundtrip 1-line `[MISSION HUD: ...]` banner when an active mission,
-        due watchdog timer, stall condition, or newly completed background task exists.
+        pipeline supervisor event, due watchdog timer, stall condition, or newly completed background task exists.
         Returns `None` (<0.05ms) when idle so normal single-turn queries incur 0 token overhead.
         """
         sess = self._get_session(session_id)
         now = time.time()
 
-        # 1. Poll session background tasks for unnotified exits
         exited_events: list[tuple[str, int, float]] = []
         running_task_count = 0
         with self._tasks_lock:
@@ -817,7 +1130,6 @@ class MissionAndTimerMixin:
         mission_dirty = False
 
         if mission is not None:
-            # Reset stall counter whenever an edit/write/patch created a new checkpoint
             if sess.checkpoint_seq > sess.last_known_checkpoint_seq:
                 sess.calls_since_progress = 0
                 sess.last_known_checkpoint_seq = sess.checkpoint_seq
@@ -828,7 +1140,6 @@ class MissionAndTimerMixin:
             ):
                 sess.calls_since_progress += 1
 
-            # Check watchdog timers (time-based AND task-exit triggers)
             exited_ids = {tid for tid, _, _ in exited_events}
             due_alerts: list[str] = []
             for tm in mission.get("timers") or []:
@@ -863,7 +1174,11 @@ class MissionAndTimerMixin:
                 except OSError:
                     pass
 
-            if mission.get("status") == "active":
+            m_status = mission.get("status")
+            if m_status == "needs_attention":
+                reason = str(mission.get("attention_reason") or "Stage failed — inspect logs & fix")
+                hud_parts.append(f"NEEDS ATTENTION: {reason}")
+            elif m_status == "active":
                 milestones = mission.get("milestones") or []
                 if milestones:
                     done_cnt = sum(1 for m in milestones if m.get("status") == "completed")
@@ -879,6 +1194,10 @@ class MissionAndTimerMixin:
                         if len(title_short) > 42:
                             title_short = title_short[:39] + "..."
                         hud_parts.append(f"active={active_ms.get('id')} {title_short!r}{el}")
+                pipe_st = self._read_pipeline_status(sess)
+                if pipe_st and pipe_st.get("running"):
+                    st_lbl = pipe_st.get("active_stage") or "watch"
+                    hud_parts.append(f"pipeline=RUNNING({st_lbl})")
                 if running_task_count > 0:
                     hud_parts.append(f"bg_running={running_task_count}")
 

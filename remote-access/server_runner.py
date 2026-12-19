@@ -139,8 +139,6 @@ def build_server_args(python: Path, script: Path, env: dict[str, str]) -> list[s
     ann_prof = (env.get("HARNESS_ANNOTATION_PROFILE") or "").strip().lower()
     if ann_prof in ("standard", "trusted"):
         args.extend(["--annotation-profile", ann_prof])
-    if (env.get("HARNESS_ENABLE_CLI_DISPATCH") or "").strip().lower() in ("1", "true", "yes"):
-        args.append("--enable-cli-dispatch")
     if (env.get("HARNESS_ALLOW_OUTSIDE_WORKSPACE") or "").strip().lower() in ("1", "true", "yes"):
         args.append("--allow-outside-workspace")
     if (env.get("HARNESS_STATELESS_HTTP") or "true").strip().lower() in ("0", "false", "no"):

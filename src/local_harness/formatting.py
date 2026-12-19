@@ -112,9 +112,17 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
             f"\n=== Active Mission: {msn.get('mission_id')} ({msn.get('status', 'active').upper()} | {done_m}/{tot_m} milestones) ==="
         )
         lines.append(f"goal      : {msn.get('goal')}")
+        if msn.get("attention_reason"):
+            lines.append(f"attention : {msn['attention_reason']}")
+        pipe = msn.get("pipeline")
+        if isinstance(pipe, dict):
+            p_tag = "RUNNING" if pipe.get("running") else str(pipe.get("status") or "stopped")
+            log_tag = f" | log={pipe['last_log_file']}" if pipe.get("last_log_file") else ""
+            lines.append(f"pipeline  : {p_tag} (pid={pipe.get('pid')}, stages_run={pipe.get('stages_executed', 0)}{log_tag})")
         for m in msn.get("milestones") or []:
+            r_tag = f" [run: {m['run_cmd']}]" if m.get("run_cmd") else ""
             v_tag = f" [verify: {m['verify_cmd']}]" if m.get("verify_cmd") else ""
-            lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{v_tag}")
+            lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{r_tag}{v_tag}")
         for tm in msn.get("active_timers") or []:
             lines.append(f"  * timer {tm.get('id')}: {tm.get('label')}")
         for de in msn.get("dead_ends") or []:
@@ -509,6 +517,20 @@ def _fmt_mission_control(res: dict[str, Any]) -> str:
     lines = [hdr]
     if res.get("goal"):
         lines.append(f"Goal: {res['goal']}")
+    if res.get("attention_reason"):
+        lines.append(f"Attention Required: {res['attention_reason']}")
+    pipe = res.get("pipeline")
+    if isinstance(pipe, dict):
+        p_state = "RUNNING" if pipe.get("running") else str(pipe.get("status") or "stopped")
+        st_part = f" stage={pipe['active_stage']}" if pipe.get("active_stage") else ""
+        log_part = f" log={pipe['last_log_file']}" if pipe.get("last_log_file") else ""
+        lines.append(
+            f"Pipeline: {p_state} (pid={pipe.get('pid')}, stages_executed={pipe.get('stages_executed', 0)}{st_part}{log_part})"
+        )
+    elif res.get("pipeline_started"):
+        lines.append(
+            f"Pipeline: STARTED (pid={res.get('pipeline_pid')}, daemon_log={res.get('daemon_log')})"
+        )
     v_rep = res.get("verification")
     if isinstance(v_rep, dict):
         v_state = "PASSED" if v_rep.get("passed") else f"FAILED ({v_rep.get('failure_reason')})"
@@ -516,9 +538,11 @@ def _fmt_mission_control(res: dict[str, Any]) -> str:
         if v_rep.get("output_tail"):
             lines.append(v_rep["output_tail"])
     for m in res.get("milestones") or []:
+        r_info = f" (run={m['run_cmd']!r})" if m.get("run_cmd") else ""
         v_info = f" (verify={m['verify_cmd']!r})" if m.get("verify_cmd") else ""
+        l_info = f" [log={m['last_log_file']}]" if m.get("last_log_file") else ""
         n_info = f" — {m['note']}" if m.get("note") else ""
-        lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{v_info}{n_info}")
+        lines.append(f"  - [{m.get('status')}] {m.get('id')}: {m.get('title')}{r_info}{v_info}{l_info}{n_info}")
     for tm in res.get("active_timers") or []:
         w_info = f" on_exit={tm['watch_task_id']}" if tm.get("watch_task_id") else ""
         iv_info = f" every={int(tm['interval_sec'])}s" if tm.get("interval_sec") else ""

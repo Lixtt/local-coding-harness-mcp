@@ -683,7 +683,8 @@ class TerminalAndTaskMixin:
             if still_running and wake_reason == "timeout_chunk_elapsed":
                 res_wait["hint"] = (
                     f"Task still running after {waited_ms}ms safe wait chunk; "
-                    "call manage_task(action='wait', ...) again to continue waiting or proceed with parallel edits."
+                    "call manage_task(action='wait', ...) again in this turn to keep advancing until exit/regex match, "
+                    "or perform parallel reads/edits while it runs."
                 )
             return res_wait
 
@@ -774,84 +775,3 @@ class TerminalAndTaskMixin:
             }
 
         raise HarnessError(f"Unsupported action: {action}")
-
-    # ------------------------------------------------------------------
-    # 6. Deep Read-Only Git Inspector & Persistent Task Checklist
-    # ------------------------------------------------------------------
-
-
-    def dispatch_local_agent(
-        self,
-        agent: Literal["gemini", "claude", "codex"],
-        prompt: str,
-        timeout_sec: int = 180,
-        session_id: str = "default",
-    ) -> dict[str, Any]:
-        sess = self._get_session(session_id)
-        if not self.enable_cli_dispatch:
-            raise HarnessError(
-                "Local CLI agent dispatch is disabled. Start server with "
-                "--enable-cli-dispatch or HARNESS_ENABLE_CLI_DISPATCH=true to allow."
-            )
-        if sess.mode == "architect":
-            raise HarnessError("Cannot dispatch autonomous CLI subagent in 'architect' mode.")
-
-        binary = shutil.which(agent)
-        if binary is None:
-            raise HarnessError(f"Local CLI '{agent}' not found on PATH.")
-
-        if agent in ("gemini", "claude"):
-            argv = [binary, "-p", prompt]
-        elif agent == "codex":
-            argv = [binary, "exec", prompt]
-        else:
-            raise HarnessError(f"Unsupported agent: {agent}")
-
-        env = os.environ.copy()
-        env.setdefault("PYTHONUTF8", "1")
-        if sess.persistent_env:
-            env.update(sess.persistent_env)
-        task_id = f"agent_{uuid.uuid4().hex[:8]}"
-        rel_cwd = self._rel(sess.current_cwd, session_id=session_id)
-        bg_task = self._spawn_backend_task(
-            task_id=task_id,
-            command=f"{agent} <dispatched-prompt>",
-            argv=argv,
-            shell_label=agent,
-            run_cwd=sess.current_cwd,
-            rel_cwd=rel_cwd,
-            env=env,
-        )
-        bg_task.session_id = sess.session_id
-        reader = threading.Thread(
-            target=self._task_output_reader,
-            args=(bg_task,),
-            daemon=True,
-        )
-        bg_task._reader_thread = reader
-        reader.start()
-
-        wait_ms = min(max(timeout_sec, 5) * 1000, 25_000)
-        deadline = time.monotonic() + (wait_ms / 1000.0)
-        while time.monotonic() < deadline:
-            if bg_task.poll() is not None:
-                reader.join(timeout=0.5)
-                self._cleanup_task_handles(bg_task)
-                return {
-                    "status": "completed",
-                    "agent": agent,
-                    "exit_code": bg_task.exit_code,
-                    "output": bg_task.read_all_output(strip_ansi=True, head_ratio=0.2),
-                }
-            time.sleep(0.05)
-
-        with self._tasks_lock:
-            self._gc_completed_tasks_locked()
-            self._tasks[task_id] = bg_task
-        return {
-            "status": "running",
-            "agent": agent,
-            "task_id": task_id,
-            "output_so_far": bg_task.read_new_output(strip_ansi=True),
-            "hint": "Use manage_task(action='status'|'kill'|'prune', task_id=...) to monitor.",
-        }

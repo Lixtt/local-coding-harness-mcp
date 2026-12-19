@@ -119,7 +119,7 @@ class CodingHarnessEngine(
         self._default_mode_initial: HarnessMode = default_mode
         self.allow_outside_workspace = allow_outside_workspace
         self.require_read_before_edit = require_read_before_edit
-        self.enable_cli_dispatch = enable_cli_dispatch
+        _ = enable_cli_dispatch  # Deprecated no-op kept only for caller kwarg compatibility
 
         if default_shell:
             self.default_shell = default_shell

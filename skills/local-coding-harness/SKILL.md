@@ -1,9 +1,9 @@
 ---
 name: local-coding-harness
-description: Operate the user's local workstation (Linux, WSL2, Windows, macOS) and Remote-SSH servers as a full 15-tool coding IDE via Local Coding Harness MCP. Trigger automatically whenever the user asks to inspect, edit, test, build, or run files, repositories, PDFs/Office/Notebooks, terminals, long-horizon missions, or SSH hosts on their computer, even when the connector is not @-mentioned.
+description: Operate the user's local workstation (Linux, WSL2, Windows, macOS) and Remote-SSH servers as a full 15-tool coding IDE from Web, Mobile, or Desktop chat clients via Local Coding Harness MCP. Trigger automatically whenever the user asks to inspect, edit, test, build, or run files, repositories, PDFs/Office/Notebooks, terminals, unattended multi-stage pipelines, long-horizon missions, or SSH hosts on their computer, even when the connector is not @-mentioned.
 ---
 
-# Local Coding Harness IDE Workflow
+# Local Coding Harness IDE Workflow (Web-First, Zero Local CLI Dependency)
 
 ## 0. Zero-`@` Auto-Discovery & Mode Check
 - When the user did not `@`-mention the connector and `harness_init` is not yet in your active tool declarations:
@@ -17,8 +17,8 @@ description: Operate the user's local workstation (Linux, WSL2, Windows, macOS) 
 
 ## 2. Navigate & Read Efficiently (`code_outline`, `grep_search`, `find_files`, `view_file`, `read_files`)
 - Jump to class/function definitions and call sites in one call with `code_outline(symbol="ClassName", include_references=True)` (use `symbol="ClassName."` to list class members), or map unfamiliar directories with `code_outline(path="src")`.
-- Batch slice reads in a single round-trip via `read_files(["src/a.py:40-120", "notes.pdf:1-80", "exp.ipynb:1-60"])`.
-- `view_file` and `read_files` natively parse `.pdf` (`#page=1-5`), `.pptx` (`#slide=1-10`), `.docx` (`#para=1-60`), and `.xlsx` (`#sheet=1` or `#sheet=Name`) inside an OS-killed `2.8s` subprocess timeout sandbox (making 20s MCP client timeouts impossible), render clean `.ipynb` cells, return multimodal `ImageContent` for images, and support `stat_only=True`. For >10 MB PDFs without `pdftotext`, pass `file.pdf#page=1-5` or extract via `execute_bash`.
+- Batch slice reads in a single round-trip via `read_files(["src/a.py:40-120", "paper.pdf#page=1-5", "exp.ipynb:1-60"])`.
+- `view_file` and `read_files` natively parse `.pdf` (`#page=1-5`), `.pptx` (`#slide=1-10`), `.docx` (`#para=1-60`), and `.xlsx` (`#sheet=1` or `#sheet=Name`) inside an OS-killed `2.8s` subprocess timeout sandbox (making 20s MCP client timeouts impossible), render clean `.ipynb` cells, return multimodal `ImageContent` for images, and support `stat_only=True`.
 
 ## 3. Edit Safely, Diagnose Immediately & Rewind When Needed
 - Always read an existing file (`view_file` or `read_files`) in the same `session_id` before editing or overwriting it.
@@ -26,10 +26,11 @@ description: Operate the user's local workstation (Linux, WSL2, Windows, macOS) 
 - Check any instant `syntax_diagnostics` attached to write/edit outputs, and run `code_diagnostics(path="...")` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) after non-trivial edits.
 - Every file edit/write/patch/single-file delete records a session checkpoint (`cp_0001`...); inspect with `fs_manage(action="checkpoints", path=".")` or rewind cleanly via `fs_manage(action="undo", path=".")` without dirtying Git history.
 
-## 4. Long-Horizon Missions, Bounded Wait (`<=12s`) & Watchdog Timers (`mission_control`, `manage_task`)
-- For multi-milestone or long-running tasks, initialize a persistent mission contract via `mission_control(action="init", goal="...", milestones=[{"id": "m1", "title": "...", "verify_cmd": "..."}], timebox_minutes=...)`.
-- Never mark a milestone complete without passing its `verify_cmd`; record failed hypotheses with `mission_control(action="add_dead_end", note="...")` so compacted/resumed turns never repeat dead ends.
-- Wait on background builds, servers, or training epochs safely via `manage_task(action="wait", task_id="...", timeout_ms=10000, until_regex="...")` (capped at 12s to prevent 20s MCP client timeouts), or register non-blocking `mission_control(action="timer_set", watch_task_id="...", interval_sec=...)` alerts surfaced automatically in `[MISSION HUD]`.
+## 4. Sustain Long-Horizon Work Without Any Local Coding CLI (`mission_control`, `manage_task`)
+You (the Web AI) are the sole reasoning brain — never spawn or depend on local coding CLIs (`claude`, `codex`, `gemini` CLI), which may be unavailable or out of quota. Drive long-horizon tasks through three pure Web + deterministic Python mechanisms:
+- **In-Turn Continuous Loop (`<=12s` chunks)**: After starting a build, test suite, or training job with `execute_bash`, call `manage_task(action="wait", task_id="...", timeout_ms=10000, until_regex="...")` repeatedly within the same turn to track output safely below the 20s MCP client timeout.
+- **Unattended Multi-Stage Local Pipeline (`run_pipeline`)**: For multi-stage jobs that must keep advancing even after the browser tab closes, define deterministic `run_cmd` + `verify_cmd` + `expect_files` + `max_retries` stages via `mission_control(action="init", goal="...", milestones=[{"id": "m1", "title": "...", "run_cmd": "...", "verify_cmd": "...", "expect_files": [...], "max_retries": 1}, ...])` and call `mission_control(action="run_pipeline")`. The pure-Python supervisor auto-chains `m1 -> m2 -> completed` in the background (streaming logs to `.harness/logs/pipeline_<id>.log`) and pauses in `status="needs_attention"` with log tails if a stage needs your code fix.
+- **Compaction-Proof Memory & Scheduled Check-Ins**: Record failed approaches with `mission_control(action="add_dead_end", note="...")`, register non-blocking `timer_set` / `watch_task_id` alerts surfaced in `[MISSION HUD]`, and optionally pair with Web Scheduled Actions so scheduled Web AI turns check `mission_control(action="status")`, inspect `.harness/logs/pipeline_<id>.log`, patch code, and re-run `run_pipeline`.
 
 ## 5. Agentless Remote-SSH Workspaces & Cross-Host Sync (`ssh://`)
 - Mount any `~/.ssh/config` host as a full IDE workspace with `harness_init(workspace="ssh://<host>/<remote_path>", env=["CUDA_VISIBLE_DEVICES=0"], session_id="remote")` — all 15 IDE tools operate transparently over multiplexed OpenSSH with zero remote daemon installation.

@@ -62,9 +62,6 @@ EXTRA_ARGS=()
 if [[ -n "${NODE_NAME}" ]]; then
   EXTRA_ARGS+=(--node-name "${NODE_NAME}")
 fi
-if [[ "${HARNESS_ENABLE_CLI_DISPATCH:-false}" == "true" ]]; then
-  EXTRA_ARGS+=(--enable-cli-dispatch)
-fi
 if [[ "${HARNESS_ALLOW_OUTSIDE_WORKSPACE:-false}" == "true" ]]; then
   EXTRA_ARGS+=(--allow-outside-workspace)
 fi

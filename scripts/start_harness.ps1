@@ -68,9 +68,6 @@ $ServerArgs = @(
 if ($FinalNode) {
     $ServerArgs += @('--node-name', $FinalNode)
 }
-if ($env:HARNESS_ENABLE_CLI_DISPATCH -eq 'true') {
-    $ServerArgs += '--enable-cli-dispatch'
-}
 
 if (Test-Path -LiteralPath $VenvPython) {
     & $VenvPython @ServerArgs

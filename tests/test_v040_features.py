@@ -284,7 +284,6 @@ class V040CoreAndToolingTests(unittest.TestCase):
         eng = CodingHarnessEngine(
             workspace_root=self.ws,
             default_mode="code_writer",
-            enable_cli_dispatch=True,
         )
         mcp = build_mcp_server(eng)
         tools = asyncio.run(mcp.list_tools())
@@ -308,9 +307,14 @@ class V040CoreAndToolingTests(unittest.TestCase):
             "execute_bash",
             "manage_task",
             "mission_control",
-            "dispatch_local_agent",
         }
         self.assertEqual(set(by_name.keys()), expected_read_only | expected_mutating)
+
+        mt_ann = by_name["manage_task"].annotations
+        mt_destr = getattr(mt_ann, "destructive_hint", None)
+        if mt_destr is None:
+            mt_destr = getattr(mt_ann, "destructiveHint", None)
+        self.assertFalse(mt_destr, "manage_task must have destructiveHint=False so status/wait checks are non-destructive")
 
         for name, tool in by_name.items():
             self.assertIsNotNone(tool.annotations, f"Missing ToolAnnotations on {name}")

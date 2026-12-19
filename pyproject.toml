@@ -4,12 +4,12 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.8.0"
-description = "Cross-platform (Windows / WSL2 / Linux / macOS) coding agent harness MCP server for local & remote AI clients"
+version = "0.8.1"
+description = "Cross-platform (Windows / WSL2 / Linux / macOS) Local & Remote-SSH IDE MCP server for Web, Mobile & Desktop AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-keywords = ["mcp", "coding-agent", "harness", "fastmcp", "wsl2", "pty", "codex", "claude-code"]
+keywords = ["mcp", "coding-agent", "harness", "fastmcp", "wsl2", "pty", "remote-ssh", "web-ide"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",

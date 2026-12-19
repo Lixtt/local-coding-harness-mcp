@@ -222,7 +222,6 @@ def main(argv: list[str] | None = None) -> int:
             f"HARNESS_PORT={args.port}",
             f"HARNESS_URL_SECRET={secret}",
             "HARNESS_AUTH_TOKEN=",
-            "HARNESS_ENABLE_CLI_DISPATCH=false",
         ]
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")

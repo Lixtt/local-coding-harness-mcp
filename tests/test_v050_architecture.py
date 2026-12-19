@@ -92,9 +92,9 @@ class V050ArchitectureAndToolsetTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_01_version_project_context_discovery_and_multi_session_isolation(self) -> None:
-        self.assertEqual(HARNESS_VERSION, "0.8.0")
+        self.assertEqual(HARNESS_VERSION, "0.8.1")
         info_a = self.engine.harness_init()
-        self.assertEqual(info_a["version"], "0.8.0")
+        self.assertEqual(info_a["version"], "0.8.1")
         self.assertEqual(info_a["session_id"], "default")
         pctx = info_a["project_context"]
         self.assertIn("python/pyproject", pctx["detected_stack"])
@@ -988,8 +988,9 @@ diff --git a/src/service.py b/src/service.py
         masked_txt = cc_masked.getvalue()
         self.assertNotIn(sec, masked_txt)
         self.assertIn("https://alice-dev.ngrok-free.app/<HARNESS_URL_SECRET>/mcp", masked_txt)
-        self.assertIn("claude mcp add local-coding-harness", masked_txt)
-        self.assertIn("[mcp_servers.local_coding_harness]", masked_txt)
+        self.assertIn("Gemini for macOS App", masked_txt)
+        self.assertIn("WorkBuddy", masked_txt)
+        self.assertNotIn("claude mcp add local-coding-harness", masked_txt)
 
         cc_rev = io.StringIO()
         with redirect_stdout(cc_rev):
@@ -1470,7 +1471,7 @@ diff --git a/src/service.py b/src/service.py
                 timeout=10,
             )
             self.assertEqual(help_proc.returncode, 0)
-            self.assertIn("0.8.0", help_proc.stdout)
+            self.assertIn("0.8.1", help_proc.stdout)
 
         cc_mac = io.StringIO()
         with redirect_stdout(cc_mac):
@@ -2052,7 +2053,7 @@ diff --git a/src/service.py b/src/service.py
         post_txt = (post_clear.content if hasattr(post_clear, "content") else post_clear)[0].text
         self.assertNotIn("[MISSION HUD:", post_txt)
 
-    def test_24_v080_autopilot_zero_token_promotion_custom_agent_handoff_and_stall_circuit_breaker(self) -> None:
+    def test_24_v081_web_first_deterministic_pipeline_retries_needs_attention_and_zero_local_cli(self) -> None:
         import io
         from contextlib import redirect_stdout
 
@@ -2062,59 +2063,121 @@ diff --git a/src/service.py b/src/service.py
         import autopilot_runner  # type: ignore[import-not-found]
         import harness_ctl  # type: ignore[import-not-found]
 
+        # 0. Verify ZERO local coding CLI coupling in autopilot_runner or MCP server
+        self.assertFalse(hasattr(autopilot_runner, "resolve_agent_cli"))
+        self.assertFalse(hasattr(self.engine, "dispatch_local_agent"))
+
         ap_ws = Path(self.tmp.name) / "ws_autopilot"
         ap_ws.mkdir(parents=True, exist_ok=True)
         eng_ap = CodingHarnessEngine(workspace_root=ap_ws, default_mode="code_writer")
         (ap_ws / "step1.ok").write_text("ready\n", encoding="utf-8")
 
+        py_exe = sys.executable
+        flaky_cmd = (
+            f'"{py_exe}" -c "import pathlib,sys; c=pathlib.Path(\'attempt.cnt\'); '
+            "n=int(c.read_text())+1 if c.exists() else 1; c.write_text(str(n)); "
+            "print(f'attempt={n}', flush=True); "
+            "pathlib.Path('weights.bin').write_bytes(b'MODEL_V1') if n>=2 else None; "
+            'sys.exit(0 if n>=2 else 2)"'
+        )
+        eval_cmd = (
+            f'"{py_exe}" -c "import pathlib; '
+            "w=pathlib.Path('weights.bin').read_bytes().decode(); "
+            "pathlib.Path('eval_report.json').write_text('{\\\"acc\\\": 0.99, \\\"src\\\": \\\"'+w+'\\\"}')\""
+        )
+        verify_eval_cmd = (
+            f'"{py_exe}" -c "import json,pathlib,sys; '
+            "d=json.loads(pathlib.Path('eval_report.json').read_text()); "
+            'sys.exit(0 if d.get(\'acc\')==0.99 else 3)"'
+        )
+
+        # 1. End-to-end unattended 3-stage pipeline via `mission_control(action="run_pipeline")`:
+        #    m1 (pre-verified 0s) -> m2 (fails attempt 1, auto-retries & passes attempt 2!) -> m3 (runs & verifies) -> COMPLETED!
         eng_ap.mission_control(
             action="init",
-            goal="Unattended 2-stage pipeline",
+            goal="Unattended 3-stage Web-authored ML pipeline",
             milestones=[
                 {"id": "m1", "title": "Pre-satisfied dataset check", "expect_files": ["step1.ok"]},
-                {"id": "m2", "title": "Produce trained model weights", "expect_files": ["weights.bin"]},
+                {
+                    "id": "m2",
+                    "title": "Train model with transient retry recovery",
+                    "run_cmd": flaky_cmd,
+                    "expect_files": ["weights.bin"],
+                    "max_retries": 1,
+                },
+                {
+                    "id": "m3",
+                    "title": "Evaluate trained weights & verify accuracy",
+                    "run_cmd": eval_cmd,
+                    "verify_cmd": verify_eval_cmd,
+                    "expect_files": ["eval_report.json"],
+                },
             ],
         )
 
-        # 1. `verify-only` promotes `m1` deterministically with ZERO LLM calls!
-        c1 = autopilot_runner.run_autopilot_cycle(
-            autopilot_runner.AutopilotConfig(workspace=ap_ws, agent="verify-only", once=True)
-        )
-        self.assertFalse(c1["llm_invoked"])
-        self.assertIn("m1", c1["promoted_milestones"])
-        self.assertEqual(c1["status"], "active")
+        launch_res = eng_ap.mission_control(action="run_pipeline", interval_sec=1.0)
+        self.assertTrue(launch_res["pipeline_started"])
+        deadline = time.monotonic() + 12.0
+        final_st: dict[str, object] = {}
+        while time.monotonic() < deadline:
+            final_st = eng_ap.mission_control(action="status")
+            if final_st.get("status") == "completed":
+                break
+            time.sleep(0.15)
+        self.assertEqual(final_st.get("status"), "completed", f"Pipeline did not complete in time: {final_st}")
+        self.assertEqual(final_st.get("completed_milestones"), 3)
+        self.assertTrue((ap_ws / ".harness" / "logs" / "pipeline_m2.log").is_file())
+        self.assertTrue((ap_ws / ".harness" / "logs" / "pipeline_m3.log").is_file())
 
-        # 2. Stall Circuit Breaker trips after `stall_limit=2` no-op agent cycles (instead of burning `max_cycles=6`)!
-        noop_cmd = f'"{sys.executable}" -c "import sys; sys.stdin.read(); print(\'no progress\')"'
+        # 2. Broken stage exhausts retries -> pauses cleanly in `status="needs_attention"` and surfaces in `[MISSION HUD]`!
+        eng_ap.mission_control(
+            action="init",
+            goal="Broken stage escalation to Web AI",
+            milestones=[
+                {
+                    "id": "m_bad",
+                    "title": "Broken training script needing Web AI edit",
+                    "run_cmd": f'"{py_exe}" -c "import sys; print(\'ZeroDivisionError: lr=0\', flush=True); sys.exit(4)"',
+                    "max_retries": 0,
+                }
+            ],
+        )
+        c_bad = autopilot_runner.run_autopilot_cycle(
+            autopilot_runner.AutopilotConfig(workspace=ap_ws, once=True)
+        )
+        self.assertEqual(c_bad["status"], "needs_attention")
+        self.assertEqual(c_bad["failed_milestone_id"], "m_bad")
+        self.assertIn("ZeroDivisionError: lr=0", c_bad["error_tail"])
+        eng_ap._get_session("default").cached_mission_mtime_ns = -1
+        hud_alert = eng_ap.collect_ambient_hud(tool_name="find_files")
+        self.assertIsNotNone(hud_alert)
+        self.assertIn("NEEDS ATTENTION:", hud_alert or "")
+
+        # 3. Watch-only milestone without `run_cmd` trips Stall Circuit Breaker after `stall_limit=2` unchanged checks
+        eng_ap.mission_control(
+            action="init",
+            goal="External artifact sentinel stall breaker",
+            milestones=[
+                {"id": "m_ext", "title": "Await external artifact", "expect_files": ["never_created.bin"]}
+            ],
+        )
         loop_stalled = autopilot_runner.run_autopilot_loop(
             autopilot_runner.AutopilotConfig(
                 workspace=ap_ws,
-                agent_cmd=noop_cmd,
-                interval_sec=0.05,
-                max_cycles=6,
+                interval_sec=0.1,
                 stall_limit=2,
+                max_minutes=1.0,
             )
         )
-        self.assertEqual(loop_stalled["llm_cycles"], 2)
         self.assertIn("circuit_breaker_stalled", loop_stalled["exit_reason"])
 
-        # 3. Real progress `--agent-cmd` creates `weights.bin` -> post-cycle verification marks mission `completed`!
-        solve_cmd = f'"{sys.executable}" -c "import pathlib,sys; prompt=sys.stdin.read(); assert \'m2\' in prompt; pathlib.Path(\'weights.bin\').write_bytes(b\'OK\')"'
-        c_solve = autopilot_runner.run_autopilot_cycle(
-            autopilot_runner.AutopilotConfig(workspace=ap_ws, agent_cmd=solve_cmd, once=True)
-        )
-        self.assertTrue(c_solve["llm_invoked"])
-        self.assertEqual(c_solve["status"], "completed")
-        self.assertIn("m2", c_solve["promoted_milestones"])
-
-        # 4. `harness_ctl.py autopilot status` & `install-local-launcher --install-skill --skills-dir`
+        # 4. `harness_ctl.py autopilot status` & `install-local-launcher` (zero local CLI skill pollution)
         st_buf = io.StringIO()
         with redirect_stdout(st_buf):
             rc_st = harness_ctl.main(["autopilot", "status", "--workspace", str(ap_ws)])
         self.assertEqual(rc_st, 0)
-        self.assertIn("[COMPLETED] (2/2 milestones)", st_buf.getvalue())
+        self.assertIn("[NEEDS_ATTENTION]", st_buf.getvalue())
 
-        # Verify `install-local-launcher` does NOT pollute local CLI skill directories (`~/.agents/skills`)
         ln_dir = ap_ws / "custom_bin"
         ln_buf = io.StringIO()
         with redirect_stdout(ln_buf):

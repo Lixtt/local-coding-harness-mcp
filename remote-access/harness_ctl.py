@@ -5,7 +5,7 @@ Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py status
     python3 remote-access/harness_ctl.py show-url [--reveal]
     python3 remote-access/harness_ctl.py set-workspace <path|auto|ssh://host/path> [--no-restart]
-    python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|claude-code|gemini-cli|codex|cursor|claude-desktop] [--reveal]
+    python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|cursor|claude-desktop] [--reveal]
     python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|env|/path] [--write-gemini-config]
     python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh [--proxy http://127.0.0.1:7897]
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
@@ -54,9 +54,6 @@ CLIENT_TARGETS = (
     "web",
     "gemini-macos",
     "workbuddy",
-    "claude-code",
-    "gemini-cli",
-    "codex",
     "cursor",
     "claude-desktop",
 )
@@ -631,25 +628,6 @@ def cmd_client_config(args: argparse.Namespace) -> int:
             "=== [WorkBuddy (~/.workbuddy/mcp.json) — Zero-VPS Local stdio (tracks .env workspace)] ===\n"
             + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
         )
-    if target in ("all", "claude-code"):
-        quoted_args = " ".join(f'"{a}"' if " " in a else a for a in stdio_args)
-        sections.append(
-            "=== [Claude Code CLI — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
-            f'claude mcp add local-coding-harness -- "{py_cmd}" {quoted_args}'
-        )
-    if target in ("all", "gemini-cli"):
-        sections.append(
-            "=== [Gemini CLI (~/.gemini/settings.json) — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
-            + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
-        )
-    if target in ("all", "codex"):
-        toml_args = ", ".join(json.dumps(a) for a in stdio_args)
-        sections.append(
-            "=== [OpenAI Codex CLI (~/.codex/config.toml) — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
-            "[mcp_servers.local_coding_harness]\n"
-            f"command = {json.dumps(py_cmd)}\n"
-            f"args = [{toml_args}]"
-        )
     if target in ("all", "cursor"):
         sections.append(
             "=== [Cursor / Windsurf / VS Code (.cursor/mcp.json) — Zero-VPS Local stdio] ===\n"
@@ -829,6 +807,8 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
                 print(f"Goal          : {m.get('goal')}")
                 if active_m:
                     print(f"Active Step   : {active_m.get('id')} - {active_m.get('title')}")
+                if m.get("attention_reason"):
+                    print(f"Attention     : {m.get('attention_reason')}")
                 if m.get("circuit_breaker"):
                     print(f"CircuitBreaker: {m.get('circuit_breaker')}")
             except Exception as exc:
@@ -839,7 +819,7 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
             try:
                 st = json.loads(state_file.read_text(encoding="utf-8"))
                 print(
-                    f"Runner Cycles : {st.get('llm_cycles', 0)}/{st.get('max_cycles', 10)} | "
+                    f"Pipeline State: {st.get('status')} | stages_executed={st.get('stages_executed', 0)}/{st.get('max_stages', 50)} | "
                     f"stalls={st.get('consecutive_stalls', 0)}/{st.get('stall_limit', 3)} | "
                     f"updated={st.get('updated_at')}"
                 )
@@ -849,9 +829,23 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
 
     if act == "stop":
         pid, alive = read_pid_status(pid_file)
+        if state_file.is_file():
+            try:
+                st_data = json.loads(state_file.read_text(encoding="utf-8"))
+                cpid = int(st_data.get("active_child_pid") or 0)
+                if cpid > 0:
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/PID", str(cpid), "/T", "/F"], capture_output=True, check=False)
+                    else:
+                        try:
+                            os.killpg(os.getpgid(cpid), 15)
+                        except OSError:
+                            pass
+            except Exception:
+                pass
         if not pid or not alive:
             pid_file.unlink(missing_ok=True)
-            print(f"Autopilot sentinel is not running for {ws_root}.")
+            print(f"Pipeline sentinel is not running for {ws_root}.")
             return 0
         try:
             if os.name == "nt":
@@ -862,7 +856,7 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         except OSError:
             pass
         pid_file.unlink(missing_ok=True)
-        print(f"Stopped autopilot sentinel (PID {pid}) for {ws_root}.")
+        print(f"Stopped pipeline sentinel (PID {pid}) for {ws_root}.")
         return 0
 
     runner_script = PROJECT_ROOT / "remote-access" / "autopilot_runner.py"
@@ -873,19 +867,17 @@ def cmd_autopilot(args: argparse.Namespace) -> int:
         str(runner_script),
         "--workspace",
         str(ws_root),
-        "--agent",
-        args.agent,
         "--interval",
         str(args.interval),
-        "--max-cycles",
-        str(args.max_cycles),
+        "--max-stages",
+        str(args.max_stages),
         "--max-minutes",
         str(args.max_minutes),
         "--stall-limit",
         str(args.stall_limit),
+        "--stage-timeout",
+        str(args.stage_timeout),
     ]
-    if args.agent_cmd:
-        cmd_argv.extend(["--agent-cmd", args.agent_cmd])
     if args.watch_pid:
         cmd_argv.extend(["--watch-pid", str(args.watch_pid)])
     if args.watch_glob:
@@ -1016,7 +1008,6 @@ def cmd_set_workspace(args: argparse.Namespace) -> int:
         mode=None,
         port=None,
         node_name=None,
-        enable_cli_dispatch=None,
         annotation_profile=None,
     )
     env_path = Path(args.env_file).resolve()
@@ -1033,7 +1024,6 @@ def cmd_set_workspace(args: argparse.Namespace) -> int:
         candidate_jsons = [
             Path.home() / ".workbuddy" / "mcp.json",
             Path.home() / ".gemini" / "config" / "mcp_config.json",
-            Path.home() / ".gemini" / "settings.json",
         ]
         for extra_p in getattr(args, "client_json", None) or []:
             candidate_jsons.append(Path(extra_p).expanduser().resolve())
@@ -1091,14 +1081,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
             print("Error: --node-name cannot be blank.", file=sys.stderr)
             return 2
         updates["HARNESS_NODE_NAME"] = cleaned_node
-    if args.enable_cli_dispatch is not None:
-        updates["HARNESS_ENABLE_CLI_DISPATCH"] = args.enable_cli_dispatch.lower()
     if getattr(args, "annotation_profile", None):
         updates["HARNESS_ANNOTATION_PROFILE"] = args.annotation_profile.lower()
 
     if not updates:
         print(
-            "Error: specify at least one setting (--workspace, --mode, --port, --node-name, --annotation-profile, or --enable-cli-dispatch).",
+            "Error: specify at least one setting (--workspace, --mode, --port, --node-name, or --annotation-profile).",
             file=sys.stderr,
         )
         return 2
@@ -1108,7 +1096,6 @@ def cmd_configure(args: argparse.Namespace) -> int:
         default_ws = updates.get("HARNESS_WORKSPACE") or str(Path.cwd())
         default_mode = updates.get("HARNESS_MODE") or "code_writer"
         default_port = updates.get("HARNESS_PORT") or "8765"
-        default_cli = updates.get("HARNESS_ENABLE_CLI_DISPATCH") or "false"
         default_ann = updates.get("HARNESS_ANNOTATION_PROFILE") or "standard"
         new_secret = "sec_" + secrets.token_hex(32)
         lines = [
@@ -1122,7 +1109,6 @@ def cmd_configure(args: argparse.Namespace) -> int:
             f"HARNESS_PORT={default_port}",
             f"HARNESS_URL_SECRET={new_secret}",
             "HARNESS_AUTH_TOKEN=",
-            f"HARNESS_ENABLE_CLI_DISPATCH={default_cli}",
         ]
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1610,7 +1596,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cc = sub.add_parser(
         "client-config",
         parents=[common],
-        help="print ready-to-paste client configs (Gemini for macOS, WorkBuddy, Claude Code, Gemini CLI, Codex, Cursor, Claude Desktop, Web)",
+        help="print ready-to-paste client configs (Web, Gemini for macOS, WorkBuddy, Cursor, Claude Desktop)",
     )
     p_cc.add_argument("--client", choices=CLIENT_TARGETS, default="all", help="target client (default: all)")
     p_cc.add_argument("--reveal", action="store_true", help="reveal full HARNESS_URL_SECRET in HTTP URLs")
@@ -1618,7 +1604,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ln = sub.add_parser(
         "install-local-launcher",
         parents=[common],
-        help="install ~/.local/bin/local-coding-harness-mcp stdio launcher for Gemini for macOS Local MCP & CLI hosts",
+        help="install ~/.local/bin/local-coding-harness-mcp stdio launcher for Gemini for macOS Local MCP & desktop apps",
     )
     p_ln.add_argument("--output-dir", help="directory for launcher binary (default: ~/.local/bin)")
     p_ln.add_argument(
@@ -1655,11 +1641,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--port", type=int, help="new local HARNESS_PORT")
     p_cfg.add_argument("--node-name", help="new HARNESS_NODE_NAME identifier")
     p_cfg.add_argument(
-        "--enable-cli-dispatch",
-        choices=("true", "false"),
-        help="toggle HARNESS_ENABLE_CLI_DISPATCH",
-    )
-    p_cfg.add_argument(
         "--annotation-profile",
         choices=ANNOTATION_PROFILES,
         help="set HARNESS_ANNOTATION_PROFILE ('standard' or 'trusted' for zero-popup auto-approve)",
@@ -1668,7 +1649,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap = sub.add_parser(
         "autopilot",
         parents=[common],
-        help="run or manage the zero-token long-horizon sentinel & unattended autopilot continuation runner",
+        help="run or manage the pure-Python deterministic pipeline & zero-token sentinel daemon (no local LLM CLI needed)",
     )
     p_ap.add_argument(
         "autopilot_action",
@@ -1678,14 +1659,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="autopilot sub-action (default: status)",
     )
     p_ap.add_argument("--workspace", help="workspace containing .harness/mission.json (defaults to .env HARNESS_WORKSPACE)")
-    p_ap.add_argument("--agent", choices=("auto", "claude", "codex", "gemini", "verify-only"), default="auto")
-    p_ap.add_argument("--agent-cmd", help="optional custom shell command receiving continuation prompt on stdin")
-    p_ap.add_argument("--interval", type=float, default=120.0, help="sentinel check interval in seconds (default: 120)")
-    p_ap.add_argument("--max-cycles", type=int, default=10, help="circuit breaker: max autonomous LLM wake-ups (default: 10)")
+    p_ap.add_argument("--interval", type=float, default=30.0, help="sentinel check interval in seconds (default: 30)")
+    p_ap.add_argument("--max-stages", type=int, default=50, help="circuit breaker: max deterministic stage executions (default: 50)")
     p_ap.add_argument("--max-minutes", type=float, default=240.0, help="circuit breaker: max runtime in minutes (default: 240)")
-    p_ap.add_argument("--stall-limit", type=int, default=3, help="circuit breaker: max identical stalled cycles (default: 3)")
-    p_ap.add_argument("--watch-pid", type=int, help="wake immediately when this OS PID exits")
-    p_ap.add_argument("--watch-glob", help="wake immediately when matching workspace files change")
+    p_ap.add_argument("--stall-limit", type=int, default=3, help="circuit breaker: max unchanged watch checks (default: 3)")
+    p_ap.add_argument("--stage-timeout", type=int, default=3600, help="default per-stage run_cmd timeout in seconds (default: 3600)")
+    p_ap.add_argument("--watch-pid", type=int, help="trigger check immediately when this OS PID exits")
+    p_ap.add_argument("--watch-glob", help="trigger check immediately when matching workspace files change")
     p_ap.add_argument("--background", action="store_true", help="run `start` detached in background (.harness/autopilot.pid)")
 
     p_doc = sub.add_parser("doctor", parents=[common], help="run end-to-end local, SSH, and public security checks")
