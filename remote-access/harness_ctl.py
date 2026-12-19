@@ -607,7 +607,7 @@ def cmd_client_config(args: argparse.Namespace) -> int:
             f"Streamable HTTP URL: {url_to_show}\n"
             f"Recommended Name   : Harness_{node_name}\n"
             "Recommended Desc   : Local & Remote-SSH Coding IDE MCP server (local/WSL2/Windows files, PDF/Office/Notebook, AST outline, diagnostics, Git, PTY terminals, long-horizon missions/timers, and ssh:// remote servers)\n"
-            "Zero-@ Auto-Trigger: Save `skills/local-coding-harness/SKILL.md` in Gemini App (Customise -> Skills) so Gemini auto-discovers and loads this connector even when you do NOT @-mention it!\n"
+            "Zero-@ Auto-Trigger: Save `skills/local-coding-harness/SKILL.md` ONLY in Web/Cloud clients (e.g. Gemini Web Customise -> Skills) so Web chats auto-discover this connector without @-mentions (do NOT install into local CLI skill dirs).\n"
             "Schema Refresh Note: After upgrading Harness versions, click Reconnect/Refresh on the connector in https://gemini.google.com/customize/connectors to sync new tools (`mission_control`) & `serverInfo.description`.\n"
             + ("(Pass `--reveal` to print the unmasked secret URL for copy-pasting.)" if not args.reveal else "")
         )
@@ -634,18 +634,18 @@ def cmd_client_config(args: argparse.Namespace) -> int:
     if target in ("all", "claude-code"):
         quoted_args = " ".join(f'"{a}"' if " " in a else a for a in stdio_args)
         sections.append(
-            "=== [Claude Code CLI — Zero-VPS Local stdio] ===\n"
+            "=== [Claude Code CLI — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
             f'claude mcp add local-coding-harness -- "{py_cmd}" {quoted_args}'
         )
     if target in ("all", "gemini-cli"):
         sections.append(
-            "=== [Gemini CLI (~/.gemini/settings.json) — Zero-VPS Local stdio] ===\n"
+            "=== [Gemini CLI (~/.gemini/settings.json) — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
             + json.dumps(mcp_json_obj, indent=2, ensure_ascii=False)
         )
     if target in ("all", "codex"):
         toml_args = ", ".join(json.dumps(a) for a in stdio_args)
         sections.append(
-            "=== [OpenAI Codex CLI (~/.codex/config.toml) — Zero-VPS Local stdio] ===\n"
+            "=== [OpenAI Codex CLI (~/.codex/config.toml) — Optional Cross-OS/Remote Bridge Only (not needed on same machine)] ===\n"
             "[mcp_servers.local_coding_harness]\n"
             f"command = {json.dumps(py_cmd)}\n"
             f"args = [{toml_args}]"
@@ -770,27 +770,6 @@ def upsert_mcp_json_config(
     return status
 
 
-def install_bundled_skill(skills_root: Path | None = None) -> list[str]:
-    """Sync `skills/local-coding-harness/SKILL.md` into local agent skill discovery roots."""
-    src_skill = PROJECT_ROOT / "skills" / "local-coding-harness" / "SKILL.md"
-    if not src_skill.is_file():
-        return []
-    body = src_skill.read_text(encoding="utf-8")
-    targets: list[Path] = []
-    if skills_root is not None:
-        targets.append(skills_root.expanduser().resolve() / "local-coding-harness" / "SKILL.md")
-    else:
-        targets.append(Path.home() / ".agents" / "skills" / "local-coding-harness" / "SKILL.md")
-        if (Path.home() / ".gemini").is_dir():
-            targets.append(Path.home() / ".gemini" / "skills" / "local-coding-harness" / "SKILL.md")
-    installed: list[str] = []
-    for dst in targets:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(body, encoding="utf-8")
-        installed.append(str(dst))
-    return installed
-
-
 def cmd_install_local_launcher(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
@@ -810,13 +789,6 @@ def cmd_install_local_launcher(args: argparse.Namespace) -> int:
             {"command": info["launcher_path"], "args": []},
         )
         print(f"  Gemini config  : {act} {g_cfg}")
-    if getattr(args, "install_skill", False) or (
-        out_dir is None and not getattr(args, "no_install_skill", False)
-    ):
-        sk_root = Path(args.skills_dir) if getattr(args, "skills_dir", None) else None
-        sk_paths = install_bundled_skill(sk_root)
-        if sk_paths:
-            print(f"  Agent Skill    : synced {', '.join(sk_paths)}")
     print("\nPaste this exact Command into Gemini.app (Customise -> Connectors -> + Custom -> Local MCP):")
     print(f"  {info['launcher_path']}")
     print("  (Remember to enable 'Allow full file access' in the connector's sandbox settings to avoid StdioMCPClientError code=3!)")
@@ -1659,9 +1631,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also create/update ~/.gemini/config/mcp_config.json (auto-repairs 0-byte empty file 4864 error)",
     )
-    p_ln.add_argument("--install-skill", action="store_true", help="sync bundled SKILL.md into ~/.agents/skills/")
-    p_ln.add_argument("--no-install-skill", action="store_true", help="skip syncing SKILL.md into ~/.agents/skills/")
-    p_ln.add_argument("--skills-dir", help=argparse.SUPPRESS)
     p_ln.add_argument("--gemini-config-path", help=argparse.SUPPRESS)
 
     p_tun = sub.add_parser(

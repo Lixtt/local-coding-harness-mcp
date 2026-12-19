@@ -10,7 +10,7 @@
 
 | 你的使用场景 | 推荐接入模式 | 费用 / 前置条件 | URL 是否固定 | 初始化命令（克隆并 `uv sync --no-install-project` 后） |
 | :--- | :--- | :--- | :---: | :--- |
-| **1. 本地 CLI / 桌面端直连**（**Gemini for macOS `Task` 模式**、Claude Code、Gemini CLI、Codex、Cursor、Claude Desktop） | **`stdio`（`~/.local/bin` 启动器） / 本机 `127.0.0.1`** | **0 元** · 免公网隧道、免 VPS、免域名 | 本机直连 | `python3 remote-access/bootstrap.py --workspace ~/code` 后运行 `python3 remote-access/harness_ctl.py install-local-launcher` 与 `client-config` |
+| **1. 桌面对话 App 直连**（**Gemini for macOS `Task` 模式**、WorkBuddy、Claude Desktop；注：本机原生 Coding CLI 自带本地能力，无需挂载本 MCP） | **`stdio`（`~/.local/bin` 启动器） / 本机 `127.0.0.1`** | **0 元** · 免公网隧道、免 VPS、免域名 | 本机直连 | `python3 remote-access/bootstrap.py --workspace ~/code` 后运行 `python3 remote-access/harness_ctl.py install-local-launcher` 与 `client-config` |
 | **2. 网页 / 手机端远程**（Gemini Web、Claude Web、ChatGPT）— **零注册立刻体验** | **`cloudflare-quick`** | **0 元** · 免注册、免域名、免 VPS，仅装 `cloudflared` | 重启后变化 | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel cloudflare-quick` |
 | **3. 网页 / 手机端远程** — **既无 VPS 也无域名，希望重启后 URL 保持不变** | **`ngrok`（免费静态域名）** | **0 元** · 免 VPS、免买域名（当前免费套餐提供静态域名，配额与域名后缀以 ngrok 最新政策为准） | **通常固定**（取决于 ngrok 账号/政策） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel ngrok --public-base-url https://<你的免费静态域名>` |
 | **4. 网页 / 手机端远程** — **已装 Tailscale 或拥有自有域名（免买服务器）** | **`tailscale` / `cloudflare-named`** | **0 元** · 免 VPS（Tailscale Funnel 提供 `*.ts.net` 域名，或使用 Cloudflare Zero Trust 托管域名；以服务商政策为准） | **通常固定**（取决于服务商/自有域名） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel tailscale` |
@@ -24,7 +24,7 @@
   - **抗压缩失忆目标契约与硬验收门禁（`.harness/mission.json` & `.harness/PROGRESS.md`）**：里程碑可绑定可执行 `verify_cmd` 与 `expect_files`，AI 标记 `completed` 时自动跑验收——未跑通自动拦截打回，彻底根治“半途虚假报完工”；内置 `dead_ends` 死胡同账本与连续无进展打转告警（`STALL ALERT`），上下文压缩或换客户端接手也能零失忆续跑；
   - **防 20s 超时的有界智能挂起（`manage_task(action="wait")`，硬上限 `12s`）与顺带式 `[MISSION HUD]` 定时器**：支持按 `until_regex`（如 `"Uvicorn running|Epoch 10/10|ERROR"`）分段安全等待后台构建/训练；支持注册倒计时、周期巡检与后台任务退出触发器（`watch_task_id`），到期或任务结束时零额外轮次自动附着在任意工具返回末尾；
   - **零 Token 无人值守拍醒守护（`harness_ctl.py autopilot` / `autopilot_runner.py`）**：后台纯标准库监听 PID 退出、产物文件变更与定时器（等待期 **0 LLM Token**），触发后先跑 `verify_cmd` 零成本自动推进里程碑，仅需决策时才唤醒本机 `claude` / `codex` / `gemini` CLI，并内置 `--max-cycles` / `--max-minutes` / `--stall-limit` / 写沙箱四重硬熔断。
-- **免 `@` 自动识别与全平台技能桥接（`serverInfo.description` + `skills/local-coding-harness/SKILL.md`）**：在 MCP `initialize` 握手中注入高信噪比语义 `description`，配合配套 `SKILL.md`（可一键保存至 Gemini App `Skills` 或同步至 `~/.agents/skills/`），即使对话中不手打 `@Harness_...` 也能在首轮自动识别并加载本机与 Remote-SSH 工具。
+- **网页端免 `@` 自动识别（`serverInfo.description` + 云端配套 `skills/local-coding-harness/SKILL.md`）**：专为无法直接操作本机的 Web / 手机端及沙盒桌面端设计——在 MCP `initialize` 握手中注入高信噪比语义 `description`，配合保存在云端平台（如 Gemini App `Customise → Skills`）的配套 `SKILL.md`，网页对话即使不手打 `@Harness_...` 也能首轮自动识别并加载本机与 Remote-SSH 工具（**无需、也不会写入本机 `~/.agents/skills/` 等本地 CLI 技能目录**，保持本机 Coding CLI 纯净）。
 - **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **15 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、长周期 `mission_control`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
 - **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与会话快照一键回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml` 语法并即时告警，同时自动生成内存快照点（`cp_0001`...，含单文件误删保护），随时通过 `fs_manage(action="undo")` 在本机或远程 SSH 主机上一键撤销重做；`code_diagnostics` 自动聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet` 诊断。
 - **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
@@ -325,7 +325,7 @@ mcp.example.com {
 | --- | --- |
 | `src/local_harness/` | v0.8.0 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`mission.py`（长周期目标契约、`verify_cmd` 硬验收门禁与 `[MISSION HUD]` 定时器）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` 微内核与跨机传输）、`diagnostics.py`、`skills.py`、`documents.py`、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录与 `--workspace env` 统一追踪 `.env`） |
-| `skills/local-coding-harness/` | 官方配套 `SKILL.md`（可粘贴至 Gemini App `Customise → Skills` 或软链至 `~/.agents/skills/`） |
+| `skills/local-coding-harness/` | Web / 云端客户端专用配套 `SKILL.md`（粘贴或保存至 Gemini App `Customise → Skills` 以实现免 `@` 自动触发；切勿装入本机 CLI 技能目录） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--proxy`、`--node-name` 与多机 `--remote-port`） |
 | `remote-access/harness_ctl.py` | 跨平台运维、长周期 `autopilot` 控制、工作区一键同步、客户端配置生成、macOS Local MCP 启动器安装与六步体检 CLI（`status` / `autopilot` / `show-url` / `set-workspace` / `client-config` / `install-local-launcher` / `use-tunnel` / `configure` / `doctor`） |
 | `remote-access/autopilot_runner.py` | 零 Token 进程/文件/定时器哨兵与无人值守续跑守护器（内置 0-Token 前置 `verify_cmd` 自动过关与四重硬熔断） |

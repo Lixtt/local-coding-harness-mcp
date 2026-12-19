@@ -2114,7 +2114,7 @@ diff --git a/src/service.py b/src/service.py
         self.assertEqual(rc_st, 0)
         self.assertIn("[COMPLETED] (2/2 milestones)", st_buf.getvalue())
 
-        sk_dir = ap_ws / "custom_skills"
+        # Verify `install-local-launcher` does NOT pollute local CLI skill directories (`~/.agents/skills`)
         ln_dir = ap_ws / "custom_bin"
         ln_buf = io.StringIO()
         with redirect_stdout(ln_buf):
@@ -2123,13 +2123,10 @@ diff --git a/src/service.py b/src/service.py
                     "install-local-launcher",
                     "--output-dir",
                     str(ln_dir),
-                    "--install-skill",
-                    "--skills-dir",
-                    str(sk_dir),
                 ]
             )
         self.assertEqual(rc_ln, 0)
-        self.assertTrue((sk_dir / "local-coding-harness" / "SKILL.md").is_file())
+        self.assertNotIn("Agent Skill", ln_buf.getvalue())
 
 
 if __name__ == "__main__":
