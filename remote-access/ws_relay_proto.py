@@ -19,6 +19,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import ssl
 import struct
 import urllib.parse
@@ -86,6 +87,24 @@ def decode_binary_chunk(payload: bytes) -> tuple[int, str, bytes]:
     return kind, req_id, payload[1 + REQ_ID_LEN :]
 
 
+def tune_tcp_socket(writer: asyncio.StreamWriter) -> None:
+    """Enable TCP_NODELAY and OS-level TCP keepalive probes to survive NAT/ISP idle drops."""
+    try:
+        sock = writer.get_extra_info("socket")
+        if sock is None:
+            return
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except OSError:
+        pass
+
+
 class AsyncWebSocket:
     """Minimal, RFC 6455 compliant async WebSocket over `(StreamReader, StreamWriter)`."""
 
@@ -101,6 +120,8 @@ class AsyncWebSocket:
         self.is_client = is_client
         self._write_lock = asyncio.Lock()
         self.closed = False
+        self.last_close_reason: str = ""
+        tune_tcp_socket(writer)
 
     async def send_frame(self, opcode: int, payload: bytes = b"") -> None:
         if self.closed:
@@ -148,14 +169,14 @@ class AsyncWebSocket:
             return
         try:
             body = struct.pack("!H", code) + reason.encode("utf-8")[:120]
-            await self.send_frame(OP_CLOSE, body)
+            await asyncio.wait_for(self.send_frame(OP_CLOSE, body), timeout=0.5)
         except Exception:
             pass
         finally:
             self.closed = True
             try:
                 self.writer.close()
-                await self.writer.wait_closed()
+                await asyncio.wait_for(self.writer.wait_closed(), timeout=0.5)
             except Exception:
                 pass
 
@@ -193,20 +214,32 @@ class AsyncWebSocket:
                 fin, opcode, payload = (
                     await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
                 )
-            except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            except asyncio.IncompleteReadError:
+                self.last_close_reason = "eof"
                 self.closed = True
                 return None
+            except (ConnectionError, OSError) as exc:
+                self.last_close_reason = f"{type(exc).__name__}: {exc}"
+                self.closed = True
+                return None
+            except asyncio.TimeoutError:
+                self.last_close_reason = f"recv_timeout({timeout}s)"
+                raise
 
             if opcode == OP_PING:
                 try:
                     await self.send_pong(payload[:125])
-                except Exception:
+                except Exception as exc:
+                    self.last_close_reason = f"pong_write_failed({type(exc).__name__})"
                     self.closed = True
                     return None
                 continue
             if opcode == OP_PONG:
                 continue
             if opcode == OP_CLOSE:
+                c_code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1005
+                c_txt = payload[2:].decode("utf-8", errors="replace").strip() if len(payload) > 2 else ""
+                self.last_close_reason = f"close_frame({c_code}{':' + c_txt if c_txt else ''})"
                 await self.close()
                 return None
 

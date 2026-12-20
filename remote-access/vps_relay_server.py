@@ -233,11 +233,22 @@ class VpsRelayServer:
         for slug, sess in list(self.nodes.items()):
             sess.closed = True
             sess.fail_all_pending("Relay server shutting down")
-            await sess.ws.close(1001, "Server shutdown")
+            try:
+                await asyncio.wait_for(sess.ws.close(1001, "Server shutdown"), timeout=0.8)
+            except Exception:
+                pass
             self.nodes.pop(slug, None)
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            try:
+                # Python 3.12+ wait_closed() waits for all open client transports; bound it so restarts are <1s!
+                await asyncio.wait_for(self._server.wait_closed(), timeout=1.0)
+            except asyncio.TimeoutError:
+                if hasattr(self._server, "abort_clients"):
+                    try:
+                        self._server.abort_clients()
+                    except Exception:
+                        pass
             self._server = None
 
     async def _revocation_watcher(self) -> None:

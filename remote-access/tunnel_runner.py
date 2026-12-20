@@ -632,6 +632,7 @@ def main() -> int:
                 pass
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    consecutive_fast_failures = 0
 
     while True:
         cfg = load_tunnel_config()
@@ -729,6 +730,10 @@ def main() -> int:
                 for raw_line in proc.stdout:
                     safe_line = redact_line(raw_line, secrets_to_hide)
                     log_stream.write(safe_line)
+                    if provider == "vps-ws":
+                        st_ln = safe_line.strip()
+                        if st_ln.startswith(("RELAY_DISCONNECTED", "RELAY_ERROR")):
+                            log(st_ln, secrets_to_hide)
 
                     if should_publish and secret and not published_base:
                         found_url: str | None = None
@@ -757,6 +762,10 @@ def main() -> int:
             remove_pid(CHILD_PID_FILE)
             uptime = int(time.monotonic() - started)
             log(f"Tunnel provider '{provider}' exited with code {rc} after {uptime}s", secrets_to_hide)
+            if published_base is not None or uptime >= 30:
+                consecutive_fast_failures = 0
+            else:
+                consecutive_fast_failures += 1
             if provider == "vps-ssh" and rc != 0:
                 local_node = (env.get("HARNESS_NODE_NAME") or "").strip()
                 outcome, detail = heal_or_diagnose_vps_remote_port(cfg, local_node)
@@ -791,9 +800,12 @@ def main() -> int:
             stop_poller.set()
             _active_child = None
             remove_pid(CHILD_PID_FILE)
+            consecutive_fast_failures += 1
             log(f"Tunnel process error ({provider}): {exc}", secrets_to_hide)
 
-        time.sleep(5)
+        backoff_schedule = (1.5, 3.0, 5.0, 10.0, 15.0) if provider == "vps-ws" else (5.0,)
+        delay = backoff_schedule[min(consecutive_fast_failures, len(backoff_schedule) - 1)]
+        time.sleep(delay)
 
 
 if __name__ == "__main__":

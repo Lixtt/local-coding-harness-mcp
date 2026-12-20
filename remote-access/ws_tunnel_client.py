@@ -42,8 +42,8 @@ from ws_relay_proto import (  # noqa: E402
     ws_client_connect,
 )
 
-HEARTBEAT_INTERVAL_SEC = 20.0
-WS_RECV_TIMEOUT_SEC = 65.0
+HEARTBEAT_INTERVAL_SEC = 15.0
+WS_RECV_TIMEOUT_SEC = 55.0
 LOCAL_CONNECT_TIMEOUT_SEC = 10.0
 
 
@@ -271,6 +271,10 @@ class WsTunnelClient:
                     break
                 msg = recv_task.result()
                 if msg is None:
+                    print(
+                        f"RELAY_DISCONNECTED node={self.node_slug} reason={ws.last_close_reason or 'eof'}",
+                        flush=True,
+                    )
                     break
                 opcode, payload = msg
                 if opcode == OP_TEXT:
@@ -399,7 +403,8 @@ async def _main_async(args: argparse.Namespace) -> int:
         await client.run_session(stop_event=stop_event)
         return 0 if stop_event.is_set() else 1
     except Exception as exc:
-        print(f"RELAY_ERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        detail = str(exc) or "handshake or recv timeout"
+        print(f"RELAY_ERROR: {type(exc).__name__}: {detail}", file=sys.stderr, flush=True)
         return 1
 
 

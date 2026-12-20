@@ -2383,6 +2383,7 @@ def cmd_deploy_relay(args: argparse.Namespace) -> int:
         f"ExecStart=/usr/bin/python3 -u /opt/local-harness-relay/vps_relay_server.py --host 127.0.0.1 --port {relay_port} --tokens-file /etc/local-harness-relay/tokens.json\n"
         "Restart=always\n"
         "RestartSec=2\n"
+        "TimeoutStopSec=5\n"
         "NoNewPrivileges=yes\n"
         "PrivateTmp=yes\n"
         "ProtectSystem=strict\n"
