@@ -1,7 +1,9 @@
-"""Local Coding Harness MCP (v0.8.0) — Modular Local & Remote-SSH coding agent IDE harness package."""
+"""Local Coding Harness MCP — Modular Local & Remote-SSH coding agent IDE harness package."""
 
 from __future__ import annotations
 
+from .checkpoints import CheckpointMixin
+from .config import LIMITS, NAMING, TIMEOUTS, default_session_store_path
 from .diagnostics import SUPPORTED_LINTERS, check_buffer_syntax, run_local_diagnostics
 from .documents import (
     ALL_DOCUMENT_EXTENSIONS,
@@ -97,6 +99,7 @@ from .session import (
     WorkspaceSession,
     discover_project_context,
 )
+from .session_store import SessionStore
 from .skills import (
     GLOBAL_SKILL_SUBDIRS,
     WORKSPACE_SKILL_SUBDIRS,
@@ -118,6 +121,12 @@ from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess
 
 __all__ = [
     "HARNESS_VERSION",
+    "NAMING",
+    "LIMITS",
+    "TIMEOUTS",
+    "default_session_store_path",
+    "CheckpointMixin",
+    "SessionStore",
     "ANNOTATION_PROFILES",
     "IS_WINDOWS",
     "IS_MACOS",

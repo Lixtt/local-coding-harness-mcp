@@ -1,4 +1,4 @@
-# Local Coding Harness MCP (v0.8.2)
+# Local Coding Harness MCP
 
 > **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Web-First Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP — built specifically for **Web, Mobile, and Desktop chat clients** (Gemini Web, Claude Web, ChatGPT Web, Gemini for macOS `Task` mode, WorkBuddy, Claude Desktop) that cannot directly operate your local machine or SSH servers, with **zero dependency on local coding CLIs**. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, Claude Code, and Anthropic Long-Running Agent Harnesses** in **15 orthogonal IDE tools**: persistent long-horizon Mission Contracts, unattended pure-Python multi-stage pipeline execution (`mission_control(action="run_pipeline")`), and executable Definition-of-Done gates (`verify_cmd`), MCP-safe bounded task waits (`manage_task(action="wait")`, `<=12s`) + zero-roundtrip `[MISSION HUD]` watchdog timers, agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` local Agent Skill discovery, symbol definition + call-site reference jump, sub-3s `SIGKILL`-sandboxed `.pdf`/`.pptx`/`.docx`/`.xlsx` & `.ipynb` + `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Licensed under [MIT](LICENSE).
 
@@ -14,16 +14,16 @@
 | **2. 网页 / 手机端远程**（Gemini Web、Claude Web、ChatGPT）— **零注册立刻体验** | **`cloudflare-quick`** | **0 元** · 免注册、免域名、免 VPS，仅装 `cloudflared` | 重启后变化 | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel cloudflare-quick` |
 | **3. 网页 / 手机端远程** — **既无 VPS 也无域名，希望重启后 URL 保持不变** | **`ngrok`（免费静态域名）** | **0 元** · 免 VPS、免买域名（当前免费套餐提供静态域名，配额与域名后缀以 ngrok 最新政策为准） | **通常固定**（取决于 ngrok 账号/政策） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel ngrok --public-base-url https://<你的免费静态域名>` |
 | **4. 网页 / 手机端远程** — **已装 Tailscale 或拥有自有域名（免买服务器）** | **`tailscale` / `cloudflare-named`** | **0 元** · 免 VPS（Tailscale Funnel 提供 `*.ts.net` 域名，或使用 Cloudflare Zero Trust 托管域名；以服务商政策为准） | **通常固定**（取决于服务商/自有域名） | `python3 remote-access/bootstrap.py --workspace ~/code --tunnel tailscale` |
-| **5. 自有云服务器进阶**（国内低延迟直连 / 多台机器共用同一入口） | **`vps-ssh`（一键自动配额与 Caddy 路由）** | 需自有 Linux VPS（无域名时自动用 `<ip>.sslip.io`） | **固定**（自有 IP/域名不变时） | `python3 remote-access/harness_ctl.py provision-vps --ssh-target my-vps`（Linux 可直接 `./scripts/install_systemd_user_service.sh ~/code --provision-vps my-vps`） |
+| **5. 自有云服务器进阶（最推荐多机方案）**（免 SSH 最小权限 / 0 秒重连 / 国内低延迟直连） | **`vps-ws`（零 SSH 纯 HTTPS/WSS 中继）** / `vps-ssh` | 需自有 Linux VPS（仅管理员一次性部署，开发机**零 SSH 权限**，仅凭单机 Token 出站 443） | **固定**（`/n/<node>/<secret>/mcp`） | 管理员执行 `deploy-relay` 与 `relay-token issue`，开发机执行 `harness_ctl.py use-tunnel --provider vps-ws --relay-url wss://<domain>/_relay/connect --node-slug <node> --relay-token <tok>` |
 
 > 初始化后随时可通过 `python3 remote-access/harness_ctl.py use-tunnel --provider <模式>` 无损切换隧道方案（自动保留 `.env` 既有密钥），并用 `python3 remote-access/harness_ctl.py show-url --reveal` 或 `client-config --reveal` 获取完整接入配置。
 
-## v0.8.2 核心架构与特性（纯 Web 大脑 + 多机 VPS 自愈编排 + 本机/Remote-SSH 长周期全栈 IDE）
+## 核心架构与特性（纯 Web 大脑 + 多机 VPS 自愈编排 + 本机/Remote-SSH 长周期全栈 IDE）
 
-- **多机共用 VPS 一键自动编排与断线自愈（`provision-vps` + `fleet` + 僵尸端口自清理）**：
-  - **一键上云免手改 Caddyfile（`harness_ctl.py provision-vps --ssh-target <vps>`）**：新增机器接入已有 VPS 时无需手动查端口或手改 `/etc/caddy/Caddyfile`——自动识别 VPS 域名（无域名时自动回退 `<ip>.sslip.io`）、扫描 `Caddyfile` 与 `ss -tln` 分配零冲突回环端口（`18765`、`18766`、`18767`...）、幂等插入 `handle_path /<node>/*` 路由并通过 `caddy validate` 校验后平滑重载，同时自动配置 VPS `/etc/ssh/sshd_config.d/90-local-harness-keepalive.conf`（`ClientAliveInterval 30`）；
-  - **休眠断网半开僵尸端口 1 秒自愈 + 端口冲突精准告警（`tunnel_runner.py`）**：笔记本合盖休眠、Wi-Fi 切换或 VPN 重连后，若 VPS 上旧的半开 `sshd` 进程仍占着回环端口导致 `ExitOnForwardFailure` 重连失败，`tunnel_runner.py` 会自动探测远端 `/healthz`：确认为死连接时直接清理该僵尸 `sshd` PID 并在 1 秒内恢复隧道（告别默认 2 小时 TCP 超时锁死）；若检测到端口正被另一台在线机器占用，则明确打印冲突节点名与 `provision-vps` 修复命令并退避；
-  - **全集群状态总览（`harness_ctl.py fleet`）与跨平台守护加固**：一条命令查看同一台 VPS 上挂载的所有开发机（端口、路由路径、在线状态、平台与版本号）；Linux `install_systemd_user_service.sh` 支持 `--provision-vps` 一键装齐并自动开启 `loginctl enable-linger`（防止退出 SSH 或注销桌面后服务掉线）；Windows 侧自动按整棵进程树回收 `uv` 启动器子进程，Remote-SSH 改用 `zlib` 标准输入微内核引导（命令行 `<200B`，彻底消除 Windows `CreateProcess` 32KB `WinError 206` 限制并支持连向 Windows OpenSSH 服务器）。
+- **多机共用 VPS 零 SSH 安全中继（`vps-ws`，最推荐）与传统 SSH 自愈编排（`provision-vps` + `fleet`）**：
+  - **零 SSH 最小权限 HTTPS/WSS 中继（`deploy-relay` + `relay-token` + `use-tunnel --provider vps-ws`）**：纯 Python 标准库编写，VPS 仅运行无登录 Shell、无 sudo、锁定 `ProtectSystem=strict` 的 `harness-relay` 进程（监听 `127.0.0.1:18760`）；每台开发机**不再需要 VPS SSH 密钥或 22 端口权限**，仅凭管理员签发的单机可吊销 `HARNESS_RELAY_TOKEN`（VPS 仅存 SHA-256 哈希，开发机仅存 `0600` `.env`）经 443 端口建立 WSS 长连接（支持代理穿透与零缓冲 SSE 流式转发），并严格限定只能响应自己的 `/n/<node_slug>/*` 路径；重连时 0 秒原子接管旧连接，彻底告别僵尸 `sshd` 端口锁；
+  - **传统 `vps-ssh` 一键编排与自愈保留兼容（`provision-vps`）**：支持与 `vps-ws` 在同一台 VPS Caddy 上平滑共存零中断迁移，自动分配无冲突回环端口、加固 `ClientAliveInterval` 并在断网休眠后自动回收半开僵尸 `sshd` 端口；
+  - **全集群统一状态总览（`harness_ctl.py fleet`）与跨平台守护加固**：一条命令同时查看同一台 VPS 上所有 `vps-ws` 与 `vps-ssh` 开发机的路由、在线状态、平台与版本号；Linux `install_systemd_user_service.sh` 自动开启 `loginctl enable-linger`；Windows 侧按整棵进程树清理子进程，Remote-SSH 改用 `<200B` `zlib` 标准输入微内核引导。
 
 - **纯 Web 驱动的三层长周期持续推进架构（零本机 Coding CLI 依赖）**：
   - **抗压缩失忆目标契约与硬验收门禁（`mission_control` → `.harness/mission.json` & `.harness/PROGRESS.md`）**：里程碑可绑定执行命令 `run_cmd`、验收命令 `verify_cmd`、预期产物 `expect_files` 与确定性重试次数 `max_retries`；标记 `completed` 时自动跑验收——未跑通自动拦截打回，彻底根治“半途虚假报完工”；内置 `dead_ends` 死胡同账本与连续无进展打转告警（`STALL ALERT`），上下文压缩或新开网页会话接手也能零失忆续跑；
@@ -31,8 +31,9 @@
   - **关掉网页也能跑的纯 Python 多阶段无人值守流水线（`mission_control(action="run_pipeline")` / `autopilot_runner.py`）+ 云端定时巡检协同**：网页端 AI 写好代码并编排多阶段 `run_cmd` + `verify_cmd` 后，一键调用 `run_pipeline` 启动本机纯标准库守护进程（**完全不调用 `claude` / `codex` / `gemini` 等本机 CLI，等待与执行全程 0 LLM Token**），后台自动串联 `m1 → m2 → ... → completed` 并实时写入 `.harness/logs/pipeline_<id>.log`；一旦某阶段超出 `max_retries` 仍失败需修改代码，立即切换为 `status="needs_attention"` 并保留错误栈停机待命，配合 Gemini Web `Scheduled Actions` 等云端定时任务即可实现由网页端大模型全权接管的闭环排障续跑。
 - **网页端免 `@` 自动识别（`serverInfo.description` + 云端配套 `skills/local-coding-harness/SKILL.md`）**：专为无法直接操作本机的 Web / 手机端及沙盒桌面端设计——在 MCP `initialize` 握手中注入高信噪比语义 `description`，配合保存在云端平台（如 Gemini App `Customise → Skills`）的配套 `SKILL.md`，网页对话即使不手打 `@Harness_...` 也能首轮自动识别并加载本机与 Remote-SSH 工具（**无需、也不会写入本机 `~/.agents/skills/` 等本地 CLI 技能目录**，保持本机 Coding CLI 纯净）。
 - **免装远端插件的 Native Remote-SSH 工作区（VS Code Remote-SSH 同构体验）**：远端服务器无需预装 MCP 服务、无需开放额外端口，只要你本机 `~/.ssh/config` 能免密 SSH 登录，调用 `harness_init(workspace="ssh://<主机别名>/path/to/repo", session_id="gpu")` 即可把全部 **15 个 IDE 工具**（文件切片、`.ipynb`/PDF/Office 解析、远端训练图表多模态 `ImageContent` 回传、AST 符号跳转、四级自适应 `edit_file`、多文件原子 `apply_patch`、远端 `rg`/`git_inspect`、远端 `code_diagnostics`、长周期 `mission_control`、持久终端任务与跨机 `upload`/`download`/双远端直传）透明挂载到远程主机；POSIX 下自动启用 OpenSSH `ControlMaster` 连接复用与休眠断线自愈，单次交互仅需 `20~40ms`。
-- **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与会话快照一键回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml` 语法并即时告警，同时自动生成内存快照点（`cp_0001`...，含单文件误删保护），随时通过 `fs_manage(action="undo")` 在本机或远程 SSH 主机上一键撤销重做；`code_diagnostics` 自动聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet` 诊断。
-- **模块化微内核 + 多会话持久环境隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（保留 `src/harness_server.py` 兼容入口）；每个 `session_id` 独立维护 `workspace_root`、持久 `current_cwd`、持久环境变量 `env`（敏感键名自动脱敏展示）、`mode`、写白名单与已读文件安全锁，多窗口并发互不干扰。
+- **IDE 级实时语法护栏、静态诊断面板（`code_diagnostics`）与重启不丢的磁盘快照回滚（`checkpoints` / `undo`）**：每次 `edit_file` / `apply_patch` / `write_file` 落盘后 `<2ms` 内自动校验 `.py`/`.ipynb`/`.json`/`.toml`/`.xml` 语法并即时告警，同时自动将快照点（`cp_0001`...，含单文件误删保护）持久化至 `.harness/checkpoints/`（重启后仍可一键 `fs_manage(action="undo")` 回滚）；`code_diagnostics` 在统一时间预算内聚合内置语法检查与工作区 `ruff` / `pyright` / `mypy` / `tsc` / `cargo` / `go vet`（本机与 Remote-SSH 完全对齐，超时/缺失显式上报 `checker_warnings`）。
+- **单一事实来源配置 + 持久化多会话隔离（`session_id` / `cwd` / `env`）**：核心代码位于高内聚的 `src/local_harness/` 模块包（`_version.py` 单源版本、`config.py` 环境变量可覆盖强类型限额与命名注册表、`fs_utils.py` 共享原子 I/O、独立可静态校验的 `_remote_agent.py` 微内核，以及拆分的 `engine_read`/`engine_edit`/`engine_fs`/`checkpoints`/`session_store` 模块）；每个 `session_id` 的工作区、`cwd`、`env` 与已读锁可跨服务重启自动恢复。
+- **负偏移尾部秒读、流式 `rg`、分页 `git_inspect` 与单次环境变量覆盖**：`view_file(path, start_line=-80)` 与 `read_files(["app.log:-80"])` 原生支持负偏移尾部读取（超大日志文件自动走 O(tail) 末尾反向寻址）；`grep_search` 采用流式 `rg --json` 早停且自动搜索 `.github/` 等隐藏配置并跳过 `.harness/` 噪音；`git_inspect` 全部子命令支持 `start_line`/`end_line` 分页及 `HEAD~1..HEAD` 版本区间；`execute_bash` 支持单次 `env=['KEY=VAL']` 覆盖且与 `autopilot_runner` 共享一致的 Shell/环境上下文。
 - **项目上下文 + 本机 Agent Skills 与用户 CLI 工具链自动感知**：`harness_init` 第一轮自动探测工作区 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`、构建栈标记，以及本机已安装的 **Agent Skills**（工作区与用户目录下的 `.agents/skills`、`.claude/skills`、`.codex/skills`、`.gemini/skills`、`.cursor/skills`）；在保持工作区写入沙箱隔离的前提下，允许跨工作区只读查阅技能 `SKILL.md` / `references/*`，并自动把 `nvm`、`pnpm`、`bun`、`cargo`、`go`、`conda`、`~/.local/bin` 等用户 CLI 目录注入后台守护进程 `PATH`。
 - **全库符号定义 + 引用点直达（`code_outline(symbol=..., include_references=True)`）、分文件切片读取与模糊路径纠错**：`code_outline` 既能提取单文件/整目录 AST 符号图，也能毫秒级跨全库定位类/函数定义行及全仓调用引用位置；`read_files` 支持 `["src/a.py:40-120", "exp.ipynb:1-60"]` 单次跨文件精准切片；路径拼写偏差时自动给出 `Did you mean: ...?` 提示；`find_files` 原生支持 `**/` 与 `{py,ts}` 通配符。
 - **PDF / Office 文档（`.pdf` / `.pptx` / `.docx` / `.xlsx`）+ Jupyter Notebook（`.ipynb`）+ 本地图片多模态视觉（`≤2.8s` 子进程 `SIGKILL` 硬抢占 + `#page`/`#slide`/`#sheet` 定向分页架构）**：
@@ -279,7 +280,21 @@ python3 remote-access/harness_ctl.py doctor
 
 多台开发机（如 **机器 A：WSL2 主力台式机** + **机器 B：Windows 笔记本** + **机器 C：实验室 Linux 工作站或 macOS**）可共用同一台公网 VPS 上的 Caddy，同时挂载为一个客户端里的多个 MCP Connector：
 
-- **一键全自动上云（推荐，免手动查端口、免手改 `/etc/caddy/Caddyfile`）**：
+- **方式 A（强烈推荐）：零 SSH 最小权限 HTTPS/WSS 中继（`vps-ws`，开发机无需任何 VPS SSH 权限）**：
+  ```bash
+  # 1. 仅管理员在自己可控机器上执行一次：在 VPS 部署受限的 harness-relay 服务并配置 Caddy /_relay/* 与 /n/* 路由
+  python3 remote-access/harness_ctl.py deploy-relay --ssh-target my-vps
+
+  # 2. 管理员为每台开发机签发独立、可随时吊销的单节点 Token（VPS 仅存 SHA-256）
+  python3 remote-access/harness_ctl.py relay-token issue --ssh-target my-vps --node win-laptop --reveal
+
+  # 3. 在目标开发机上切换为 vps-ws（全程无需配置 SSH 密钥，Token 仅写入本机 0600 .env）
+  python3 remote-access/harness_ctl.py use-tunnel --provider vps-ws \
+    --relay-url wss://<your-domain>/_relay/connect --node-slug win-laptop --relay-token <hrly_...>
+  # 随时吊销某台机器权限（~3s 内断开）：
+  python3 remote-access/harness_ctl.py relay-token revoke --ssh-target my-vps --node win-laptop
+  ```
+- **方式 B（传统兼容）：`vps-ssh` 一键自动编排（保留兼容，可与 `vps-ws` 同机共存）**：
   在每台新机器克隆并 `uv sync --no-install-project` 后，直接执行：
   ```bash
   # Linux / WSL2（一条命令完成 .env 生成 + VPS 端口分配 + Caddyfile 校验重载 + sshd 保活加固 + linger + 双守护启动）：
@@ -291,7 +306,7 @@ python3 remote-access/harness_ctl.py doctor
   .\remote-access\install-windows-tasks.ps1
   .\remote-access\gateway.ps1 -Action Restart
   ```
-  随时在任意节点运行 `python3 remote-access/harness_ctl.py fleet` 即可查看整套多机集群在线表。
+  随时在管理员节点运行 `python3 remote-access/harness_ctl.py fleet --ssh-target my-vps` 即可统一查看所有 `vps-ws` 与 `vps-ssh` 机器在线表。
 - **端口规划**：机器 A 默认 `18765`，后续机器由 `provision-vps` 自动递增分配 `18766`、`18767`...（均仅绑定 VPS `127.0.0.1` 回环网卡）。
 - **双重认证机制**：
   1. **URL 路径密钥（`HARNESS_URL_SECRET`）**：每台机器拥有独立生成的 256-bit `sec_...` 随机路径前缀（`https://<endpoint>/<HARNESS_URL_SECRET>/mcp`），适配不支持自定义 HTTP Header 的网页端 MCP 连接器（Gemini、Claude Web、ChatGPT 等）；
@@ -348,11 +363,12 @@ mcp.example.com {
 
 | 路径 | 说明 |
 | --- | --- |
-| `src/local_harness/` | v0.8.2 模块化核心包：`engine*`（本地 + `ssh://` 多会话引擎与 Undo Checkpoints）、`mission.py`（长周期目标契约、`run_pipeline` 纯 Python 多阶段流水线、`verify_cmd` 硬验收门禁与 `[MISSION HUD]` 定时器）、`ssh_remote.py`（免装端 OpenSSH `ControlMaster` + `zlib` stdin 微内核与跨机传输）、`diagnostics.py`、`skills.py`、`documents.py`、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
+| `src/local_harness/` | 模块化核心包：`_version.py`（单源版本）、`config.py`（环境变量可覆盖配置）、`fs_utils.py`（原子 I/O）、`engine*`（本地 + `ssh://` 多会话引擎、磁盘 Checkpoints 与重启会话持久化）、`mission.py`（长周期目标契约、`run_pipeline` 纯 Python 多阶段流水线与 `[MISSION HUD]`）、`_remote_agent.py` + `ssh_remote.py`（免装端 OpenSSH `ControlMaster` 与跨机传输）、`diagnostics.py`、`skills.py`、`documents.py`、`patcher.py`、`outline.py`、`notebook.py`、`formatting.py`、`security.py`、`mcp_server.py` |
 | `src/harness_server.py` | CLI 启动与公共 API 兼容入口（支持 `--workspace auto` 自动跟随客户端目录与 `--workspace env` 统一追踪 `.env`） |
 | `skills/local-coding-harness/` | Web / 云端客户端专用配套 `SKILL.md`（粘贴或保存至 Gemini App `Customise → Skills` 以实现免 `@` 自动触发；切勿装入本机 CLI 技能目录） |
 | `remote-access/bootstrap.py` | 机器初始化脚本（生成 `.env`、支持零 VPS 隧道选型、`--proxy`、`--node-name` 与多机 `--remote-port`） |
-| `remote-access/harness_ctl.py` | 跨平台运维、多机 VPS 自动编排（`provision-vps` / `fleet`）、纯 Python `autopilot` 流水线控制、工作区同步、客户端配置生成与六步体检 CLI |
+| `remote-access/harness_ctl.py` | 跨平台运维、零 SSH 中继部署与令牌管理（`deploy-relay` / `relay-token`）、多机 VPS 编排（`provision-vps` / `fleet`）、纯 Python `autopilot` 流水线控制、工作区同步、客户端配置生成与六步体检 CLI |
+| `remote-access/vps_relay_server.py`、`ws_tunnel_client.py`、`ws_relay_proto.py` | 纯 Python 标准库零 SSH 多机 HTTPS/WSS 反向中继服务端/客户端及 RFC 6455 流式复用协议（支持单机 SHA-256 令牌吊销、0 秒断线接管、HTTP `CONNECT` 代理穿透与零缓冲 SSE 流） |
 | `remote-access/autopilot_runner.py` | 纯 Python 标准库多阶段确定性流水线与零 Token 进程/文件/定时器哨兵（零本机 LLM CLI 依赖，内置失败重试、自动串联过关、`needs_attention` 停机汇报与四重硬熔断） |
 | `remote-access/server_runner.py` | 本地 HTTP MCP 守护器（5 MB 日志轮转、`server.pid`、Windows 进程树完整清理、`.env` 配置全透传） |
 | `remote-access/tunnel_runner.py` | 统一免 VPS 与自愈型自有 VPS 隧道守护器（内置半开僵尸 `sshd` 端口自动回收、端口冲突检测与 `StrictHostKeyChecking=accept-new`） |

@@ -26,21 +26,24 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Literal
 import uuid
 
+from .config import LIMITS, NAMING, TIMEOUTS
 from .exceptions import CATASTROPHIC_PATTERNS, HarnessError
+from .fs_utils import atomic_write_json, atomic_write_text
+from .platform_utils import format_posix_relpath
 from .session import WorkspaceSession
 
-MISSION_STATE_FILENAME = "mission.json"
-MISSION_PROGRESS_FILENAME = "PROGRESS.md"
-MISSION_HISTORY_FILENAME = "missions_history.jsonl"
-AUTOPILOT_PID_FILENAME = "autopilot.pid"
-AUTOPILOT_STATE_FILENAME = "autopilot_state.json"
-DEFAULT_MAX_STALL_CALLS = 12
-MAX_VERIFY_SYNC_MS = 12_000
+MISSION_STATE_FILENAME = NAMING.mission_state_filename
+MISSION_PROGRESS_FILENAME = NAMING.mission_progress_filename
+MISSION_HISTORY_FILENAME = NAMING.mission_history_filename
+AUTOPILOT_PID_FILENAME = NAMING.pipeline_pid_filename
+AUTOPILOT_STATE_FILENAME = NAMING.pipeline_state_filename
+PIPELINE_ENV_FILENAME = NAMING.pipeline_env_filename
+DEFAULT_MAX_STALL_CALLS = LIMITS.default_max_stall_calls
+MAX_VERIFY_SYNC_MS = TIMEOUTS.max_verify_sync_ms
 
 MissionAction = Literal[
     "init",
@@ -141,33 +144,6 @@ def _validate_command_safety(cmd: str | None, field_name: str) -> None:
             raise HarnessError(
                 f"Blocked potentially catastrophic command in `{field_name}` matching safety filter: {pat.pattern}"
             )
-
-
-def atomic_write_text(target: Path, content: str) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    data = content.encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-        dir=str(target.parent),
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
-    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
 
 
 def load_mission_file(harness_dir: Path) -> dict[str, Any] | None:
@@ -540,7 +516,12 @@ class MissionAndTimerMixin:
                     clean_pat = pat.strip().lstrip("/")
                     if not clean_pat:
                         continue
-                    ff = self.find_files(pattern=clean_pat, max_results=5, session_id=sess.session_id)
+                    ff = self.find_files(
+                        pattern=clean_pat,
+                        max_results=5,
+                        respect_gitignore=False,
+                        session_id=sess.session_id,
+                    )
                     if ff.get("files"):
                         matched_files.append(clean_pat)
                     else:
@@ -677,6 +658,24 @@ class MissionAndTimerMixin:
             clean_goal = (goal or "").strip()
             if not clean_goal:
                 raise HarnessError("`goal` is required when initializing a mission (`action='init'`).")
+            # Stop any prior pipeline and archive any existing active mission before replacing it
+            prev_mission = self._load_session_mission(sess)
+            if not sess.is_remote:
+                self._stop_session_pipeline(sess)
+            if prev_mission:
+                hist_path = sess.harness_dir / MISSION_HISTORY_FILENAME
+                try:
+                    hist_path.parent.mkdir(parents=True, exist_ok=True)
+                    with hist_path.open("a", encoding="utf-8") as hfh:
+                        hfh.write(
+                            json.dumps(
+                                {**prev_mission, "archived_at": now_iso, "archived_reason": "replaced_by_init"},
+                                ensure_ascii=False,
+                            )
+                            + "\n"
+                        )
+                except OSError:
+                    pass
             norm_ms = normalize_milestones_input(milestones)
             if not norm_ms:
                 norm_ms = normalize_milestones_input(
@@ -764,7 +763,12 @@ class MissionAndTimerMixin:
                     hfh.write(json.dumps(archived, ensure_ascii=False) + "\n")
             except OSError:
                 pass
-            for fname in (MISSION_STATE_FILENAME, MISSION_PROGRESS_FILENAME, AUTOPILOT_STATE_FILENAME):
+            for fname in (
+                MISSION_STATE_FILENAME,
+                MISSION_PROGRESS_FILENAME,
+                AUTOPILOT_STATE_FILENAME,
+                PIPELINE_ENV_FILENAME,
+            ):
                 try:
                     (sess.harness_dir / fname).unlink(missing_ok=True)
                 except OSError:
@@ -854,12 +858,32 @@ class MissionAndTimerMixin:
                 str(iv_sec),
             ]
             if watch_task_id and watch_task_id.strip():
+                wtid = watch_task_id.strip()
                 with self._tasks_lock:
-                    t_obj = self._tasks.get(watch_task_id.strip())
-                    if t_obj is not None and t_obj.pid:
+                    t_obj = self._tasks.get(wtid)
+                    if t_obj is None:
+                        raise HarnessError(
+                            f"Unknown watch_task_id {wtid!r}. Call manage_task(action='list') to verify active task IDs."
+                        )
+                    if t_obj.pid:
                         cmd_argv.extend(["--watch-pid", str(t_obj.pid)])
 
-            logs_dir = sess.harness_dir / "logs"
+            # Persist session persistent_env & relative cwd (0600) so pipeline stages match execute_bash semantics
+            rel_cwd_str = format_posix_relpath(sess.current_cwd, sess.workspace_root)
+            try:
+                atomic_write_json(
+                    sess.harness_dir / PIPELINE_ENV_FILENAME,
+                    {
+                        "cwd": rel_cwd_str,
+                        "env": dict(sess.persistent_env),
+                        "updated_at": now_iso,
+                    },
+                    private_mode=0o600,
+                )
+            except OSError:
+                pass
+
+            logs_dir = sess.harness_dir / NAMING.logs_dirname
             logs_dir.mkdir(parents=True, exist_ok=True)
             daemon_log = logs_dir / "autopilot_daemon.log"
             popen_kw: dict[str, Any] = {"cwd": str(sess.workspace_root)}
@@ -876,6 +900,16 @@ class MissionAndTimerMixin:
                     **popen_kw,
                 )
             time.sleep(0.15)
+            early_rc = bg_proc.poll()
+            if early_rc is not None and early_rc != 0:
+                log_tail = ""
+                try:
+                    log_tail = daemon_log.read_text(encoding="utf-8", errors="replace")[-1200:].strip()
+                except OSError:
+                    pass
+                raise HarnessError(
+                    f"Pipeline daemon exited immediately with code {early_rc}.\n{log_tail}"
+                )
             sess.cached_mission_mtime_ns = -1
             sess.calls_since_progress = 0
             self._audit(
@@ -888,7 +922,7 @@ class MissionAndTimerMixin:
                 "action": "run_pipeline",
                 "pipeline_started": True,
                 "pipeline_pid": bg_proc.pid,
-                "daemon_log": ".harness/logs/autopilot_daemon.log",
+                "daemon_log": f"{NAMING.harness_dirname}/{NAMING.logs_dirname}/autopilot_daemon.log",
                 **brief,
             }
 

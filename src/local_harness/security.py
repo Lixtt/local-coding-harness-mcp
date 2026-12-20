@@ -12,6 +12,7 @@ import socket
 import urllib.parse
 from typing import Any, Callable
 
+from .config import NAMING
 from .exceptions import HARNESS_VERSION
 
 
@@ -77,7 +78,7 @@ class HarnessSecurityMiddleware:
             if self._is_direct_loopback(scope):
                 payload.update(
                     {
-                        "service": "local-coding-harness-mcp",
+                        "service": NAMING.service_id,
                         "version": HARNESS_VERSION,
                         "node_name": self.node_name,
                         "platform": platform.system(),
@@ -89,10 +90,10 @@ class HarnessSecurityMiddleware:
         matched_url_secret = False
         rewritten_scope = scope
         if self.url_secret:
-            prefix = f"/{self.url_secret}"
-            if path == prefix or path.startswith(prefix + "/"):
+            first_seg, sep, rest_path = (path[1:] if path.startswith("/") else "").partition("/")
+            if path.startswith("/") and hmac.compare_digest(first_seg, self.url_secret):
                 matched_url_secret = True
-                new_path = path[len(prefix) :] or "/"
+                new_path = f"/{rest_path}" if sep else "/"
                 rewritten_scope = dict(scope)
                 rewritten_scope["path"] = new_path
                 if "raw_path" in scope:

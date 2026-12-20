@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-coding-harness-mcp"
-version = "0.8.2"
+dynamic = ["version"]
 description = "Cross-platform (Windows / WSL2 / Linux / macOS) Local & Remote-SSH IDE MCP server for Web, Mobile & Desktop AI clients"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,6 +35,9 @@ Issues = "https://github.com/Lixtt/local-coding-harness-mcp/issues"
 [project.scripts]
 local-harness-mcp = "harness_server:main"
 local-coding-harness-mcp = "harness_server:main"
+
+[tool.hatch.version]
+path = "src/local_harness/_version.py"
 
 [tool.hatch.build]
 exclude = [

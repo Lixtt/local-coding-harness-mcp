@@ -17,8 +17,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
+import xml.etree.ElementTree as ET
 from typing import Any
 
+from .config import LIMITS, TIMEOUTS
 from .encoding import decode_text_bytes
 from .exceptions import IGNORED_METADATA_FILES, IS_WINDOWS, is_ignored_dir_name
 from .platform_utils import format_posix_relpath
@@ -57,11 +60,11 @@ def _sanitize_ipython_cell_source(src: str) -> str:
 
 def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]:
     """
-    Fast (<2ms), zero-subprocess syntax validation for `.py`/`.pyi`, `.ipynb`, `.json`, and `.toml`.
+    Fast (<2ms), zero-subprocess syntax validation for `.py`/`.pyi`, `.ipynb`, `.json`, `.toml`, and `.xml`.
     Returns a list of diagnostic dicts (empty when syntax is valid or file type has no stdlib parser).
     """
     ext = Path(rel_path).suffix.lower()
-    if ext not in (".py", ".pyi", ".pyw", ".json", ".toml", ".ipynb"):
+    if ext not in (".py", ".pyi", ".pyw", ".json", ".toml", ".ipynb", ".xml"):
         return []
 
     dec = decode_text_bytes(raw_bytes)
@@ -173,6 +176,24 @@ def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]
             ]
         return []
 
+    if ext == ".xml":
+        try:
+            ET.fromstring(text)
+        except ET.ParseError as exc:
+            pos = getattr(exc, "position", None) or (1, 1)
+            return [
+                {
+                    "path": rel_path,
+                    "line": int(pos[0] or 1),
+                    "col": int(pos[1] or 1),
+                    "severity": "error",
+                    "source": "xml",
+                    "code": "XMLParseError",
+                    "message": str(exc),
+                }
+            ]
+        return []
+
     return []
 
 
@@ -196,7 +217,7 @@ def _find_workspace_tool(ws_root: Path, name: str) -> str | None:
     return shutil.which(name)
 
 
-def _iter_source_files_for_syntax(root: Path, limit: int = 400) -> list[Path]:
+def _iter_source_files_for_syntax(root: Path, limit: int = LIMITS.max_syntax_sweep_files) -> list[Path]:
     if root.is_file():
         return [root]
     found: list[Path] = []
@@ -206,11 +227,45 @@ def _iter_source_files_for_syntax(root: Path, limit: int = 400) -> list[Path]:
             if fname in IGNORED_METADATA_FILES:
                 continue
             ext = Path(fname).suffix.lower()
-            if ext in (".py", ".pyi", ".ipynb", ".json", ".toml", ".sh"):
+            if ext in (".py", ".pyi", ".ipynb", ".json", ".toml", ".xml", ".sh"):
                 found.append(Path(cur_root) / fname)
                 if len(found) >= limit:
                     return found
     return found
+
+
+def _run_checker_subprocess(
+    name: str,
+    cmd: list[str],
+    *,
+    cwd: Path,
+    deadline: float,
+    warnings_out: list[str],
+) -> subprocess.CompletedProcess[str] | None:
+    remaining = deadline - time.monotonic()
+    if remaining < 0.5:
+        warnings_out.append(
+            f"Skipped '{name}': shared diagnostics time budget exhausted; run via execute_bash for full analysis."
+        )
+        return None
+    try:
+        return subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=remaining,
+        )
+    except subprocess.TimeoutExpired:
+        warnings_out.append(
+            f"'{name}' timed out after {remaining:.1f}s; run via execute_bash for full project diagnostics."
+        )
+        return None
+    except OSError as exc:
+        warnings_out.append(f"Failed to invoke '{name}': {exc}")
+        return None
 
 
 def run_local_diagnostics(
@@ -219,13 +274,16 @@ def run_local_diagnostics(
     *,
     linter: str = "auto",
     max_diagnostics: int = 60,
+    budget_sec: float | None = None,
 ) -> dict[str, Any]:
     """
     Collect structured IDE diagnostics (`path`, `line`, `col`, `severity`, `source`, `code`, `message`)
-    for a single file or workspace directory.
+    for a single file or workspace directory within an MCP-safe wall-clock budget.
     """
     choice = (linter or "auto").strip().lower()
-    cap = max(5, min(int(max_diagnostics or 60), 300))
+    cap = max(5, min(int(max_diagnostics or 60), LIMITS.max_diagnostics_cap))
+    eff_budget = float(budget_sec if budget_sec is not None else TIMEOUTS.diagnostics_budget_sec)
+    deadline = time.monotonic() + max(1.5, eff_budget)
     rel_target = format_posix_relpath(target_path, ws_root)
 
     available_linters: list[str] = ["syntax"]
@@ -234,6 +292,7 @@ def run_local_diagnostics(
             available_linters.append(tool_name)
 
     checkers_run: list[str] = []
+    checker_warnings: list[str] = []
     all_diags: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, int, str]] = set()
 
@@ -243,20 +302,29 @@ def run_local_diagnostics(
             seen_keys.add(key)
             all_diags.append(item)
 
-    # 1. Built-in zero-dependency syntax sweep (`.py`, `.ipynb`, `.json`, `.toml`, `.sh`)
+    if choice not in ("auto", "syntax") and choice not in available_linters:
+        checker_warnings.append(
+            f"Requested linter '{choice}' was not found in workspace virtualenvs, node_modules/.bin, or PATH."
+        )
+
+    # 1. Built-in zero-dependency syntax sweep (`.py`, `.ipynb`, `.json`, `.toml`, `.xml`, `.sh`)
     if choice in ("auto", "syntax"):
         checkers_run.append("syntax")
         bash_bin = shutil.which("bash") if not IS_WINDOWS else None
         for fpath in _iter_source_files_for_syntax(target_path):
+            if time.monotonic() >= deadline:
+                checker_warnings.append("Syntax sweep reached wall-clock budget before scanning every file.")
+                break
             frel = format_posix_relpath(fpath, ws_root)
             if fpath.suffix.lower() == ".sh":
                 if bash_bin:
+                    rem = max(0.5, min(3.0, deadline - time.monotonic()))
                     try:
                         proc = subprocess.run(
                             [bash_bin, "-n", str(fpath)],
                             capture_output=True,
                             text=True,
-                            timeout=4,
+                            timeout=rem,
                         )
                         if proc.returncode != 0:
                             for err_ln in proc.stderr.splitlines():
@@ -272,11 +340,13 @@ def run_local_diagnostics(
                                         "message": m.group(2).strip() if m else err_ln.strip(),
                                     }
                                 )
-                    except Exception:
-                        pass
+                    except subprocess.TimeoutExpired:
+                        checker_warnings.append(f"Shell syntax check (`bash -n`) timed out on '{frel}'.")
+                    except OSError as exc:
+                        checker_warnings.append(f"Shell syntax check failed on '{frel}': {exc}")
                 continue
             try:
-                if fpath.stat().st_size > 2 * 1024 * 1024:
+                if fpath.stat().st_size > LIMITS.max_scan_source_bytes:
                     continue
                 raw = fpath.read_bytes()
             except OSError:
@@ -295,96 +365,98 @@ def run_local_diagnostics(
         or any(p.suffix.lower() == ".py" for p in _iter_source_files_for_syntax(target_path, limit=40))
     )
 
-    if has_python and choice in ("auto", "ruff"):
+    if (has_python and choice == "auto") or choice == "ruff":
         ruff_bin = _find_workspace_tool(ws_root, "ruff")
         if ruff_bin:
             checkers_run.append("ruff")
-            try:
-                proc = subprocess.run(
-                    [ruff_bin, "check", "--output-format", "json", "--no-cache", str(target_path)],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=15,
-                )
+            proc = _run_checker_subprocess(
+                "ruff",
+                [ruff_bin, "check", "--output-format", "json", "--no-cache", str(target_path)],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
                 if proc.stdout.strip().startswith("["):
-                    for rec in json.loads(proc.stdout):
-                        fname = rec.get("filename") or str(target_path)
-                        loc = rec.get("location") or {}
-                        _add_diag(
-                            {
-                                "path": format_posix_relpath(Path(fname), ws_root),
-                                "line": int(loc.get("row") or 1),
-                                "col": int(loc.get("column") or 1),
-                                "severity": "warning" if str(rec.get("code") or "").startswith("W") else "error",
-                                "source": "ruff",
-                                "code": str(rec.get("code") or "ruff"),
-                                "message": str(rec.get("message") or ""),
-                            }
-                        )
-            except Exception:
-                pass
+                    try:
+                        for rec in json.loads(proc.stdout):
+                            fname = rec.get("filename") or str(target_path)
+                            loc = rec.get("location") or {}
+                            _add_diag(
+                                {
+                                    "path": format_posix_relpath(Path(fname), ws_root),
+                                    "line": int(loc.get("row") or 1),
+                                    "col": int(loc.get("column") or 1),
+                                    "severity": "warning" if str(rec.get("code") or "").startswith("W") else "error",
+                                    "source": "ruff",
+                                    "code": str(rec.get("code") or "ruff"),
+                                    "message": str(rec.get("message") or ""),
+                                }
+                            )
+                    except ValueError as exc:
+                        checker_warnings.append(f"Could not parse ruff JSON output: {exc}")
+                elif proc.returncode not in (0, 1):
+                    checker_warnings.append(f"ruff exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
-    if has_python and (choice == "pyright" or (choice == "auto" and "ruff" not in checkers_run)):
+    if (has_python and choice == "auto" and "ruff" not in checkers_run) or choice == "pyright":
         pyright_bin = _find_workspace_tool(ws_root, "pyright")
         if pyright_bin:
             checkers_run.append("pyright")
-            try:
-                proc = subprocess.run(
-                    [pyright_bin, "--outputjson", str(target_path)],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                )
+            proc = _run_checker_subprocess(
+                "pyright",
+                [pyright_bin, "--outputjson", str(target_path)],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
                 if proc.stdout.strip().startswith("{"):
-                    pdata = json.loads(proc.stdout)
-                    for rec in pdata.get("generalDiagnostics") or []:
-                        fname = rec.get("file") or str(target_path)
-                        rng = (rec.get("range") or {}).get("start") or {}
-                        sev_raw = str(rec.get("severity") or "error").lower()
-                        _add_diag(
-                            {
-                                "path": format_posix_relpath(Path(fname), ws_root),
-                                "line": int(rng.get("line", 0)) + 1,
-                                "col": int(rng.get("character", 0)) + 1,
-                                "severity": "warning" if "warn" in sev_raw else "error",
-                                "source": "pyright",
-                                "code": str(rec.get("rule") or "typecheck"),
-                                "message": str(rec.get("message") or "").replace("\n", " "),
-                            }
-                        )
-            except Exception:
-                pass
+                    try:
+                        pdata = json.loads(proc.stdout)
+                        for rec in pdata.get("generalDiagnostics") or []:
+                            fname = rec.get("file") or str(target_path)
+                            rng = (rec.get("range") or {}).get("start") or {}
+                            sev_raw = str(rec.get("severity") or "error").lower()
+                            _add_diag(
+                                {
+                                    "path": format_posix_relpath(Path(fname), ws_root),
+                                    "line": int(rng.get("line", 0)) + 1,
+                                    "col": int(rng.get("character", 0)) + 1,
+                                    "severity": "warning" if "warn" in sev_raw else "error",
+                                    "source": "pyright",
+                                    "code": str(rec.get("rule") or "typecheck"),
+                                    "message": str(rec.get("message") or "").replace("\n", " "),
+                                }
+                            )
+                    except ValueError as exc:
+                        checker_warnings.append(f"Could not parse pyright JSON output: {exc}")
+                elif proc.returncode not in (0, 1):
+                    checker_warnings.append(f"pyright exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
-    if has_python and choice == "mypy":
+    if choice == "mypy":
         mypy_bin = _find_workspace_tool(ws_root, "mypy")
         if mypy_bin:
             checkers_run.append("mypy")
-            try:
-                proc = subprocess.run(
-                    [
-                        mypy_bin,
-                        "--no-color-output",
-                        "--no-error-summary",
-                        "--show-column-numbers",
-                        "--show-error-codes",
-                        str(target_path),
-                    ],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                )
+            proc = _run_checker_subprocess(
+                "mypy",
+                [
+                    mypy_bin,
+                    "--no-color-output",
+                    "--no-error-summary",
+                    "--show-column-numbers",
+                    "--show-error-codes",
+                    str(target_path),
+                ],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
+                parsed_any = False
                 for ln in proc.stdout.splitlines():
                     m = re.match(r"^(.+?):(\d+):(?:(\d+):)?\s*(error|warning|note):\s*(.+?)(?:\s+\[([^\]]+)\])?$", ln)
                     if m and m.group(4) != "note":
+                        parsed_any = True
                         _add_diag(
                             {
                                 "path": format_posix_relpath(Path(ws_root / m.group(1)), ws_root),
@@ -396,8 +468,8 @@ def run_local_diagnostics(
                                 "message": m.group(5).strip(),
                             }
                         )
-            except Exception:
-                pass
+                if proc.returncode not in (0, 1) and not parsed_any:
+                    checker_warnings.append(f"mypy exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
     # 3. TypeScript (`tsc --noEmit --pretty false`)
     has_ts = (ws_root / "tsconfig.json").is_file() and (
@@ -407,16 +479,14 @@ def run_local_diagnostics(
         tsc_bin = _find_workspace_tool(ws_root, "tsc")
         if tsc_bin:
             checkers_run.append("tsc")
-            try:
-                proc = subprocess.run(
-                    [tsc_bin, "--noEmit", "--pretty", "false"],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                )
+            proc = _run_checker_subprocess(
+                "tsc",
+                [tsc_bin, "--noEmit", "--pretty", "false"],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
                 for ln in proc.stdout.splitlines():
                     m = re.match(r"^(.+?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$", ln)
                     if m:
@@ -434,28 +504,27 @@ def run_local_diagnostics(
                                 "message": m.group(6).strip(),
                             }
                         )
-            except Exception:
-                pass
 
     # 4. Rust (`cargo check`) / Go (`go vet`) when explicitly selected or repo root matches
     if choice == "cargo" or (choice == "auto" and (ws_root / "Cargo.toml").is_file()):
         cargo_bin = _find_workspace_tool(ws_root, "cargo")
         if cargo_bin:
             checkers_run.append("cargo")
-            try:
-                proc = subprocess.run(
-                    [cargo_bin, "check", "--message-format=json"],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=25,
-                )
+            proc = _run_checker_subprocess(
+                "cargo",
+                [cargo_bin, "check", "--message-format=json"],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
                 for ln in proc.stdout.splitlines():
                     if not ln.startswith("{"):
                         continue
-                    rec = json.loads(ln)
+                    try:
+                        rec = json.loads(ln)
+                    except ValueError:
+                        continue
                     if rec.get("reason") != "compiler-message":
                         continue
                     msg_obj = rec.get("message") or {}
@@ -477,23 +546,19 @@ def run_local_diagnostics(
                             "message": str(msg_obj.get("message") or ""),
                         }
                     )
-            except Exception:
-                pass
 
     if choice == "go" or (choice == "auto" and (ws_root / "go.mod").is_file()):
         go_bin = _find_workspace_tool(ws_root, "go")
         if go_bin:
             checkers_run.append("go")
-            try:
-                proc = subprocess.run(
-                    [go_bin, "vet", "./..."],
-                    cwd=str(ws_root),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=20,
-                )
+            proc = _run_checker_subprocess(
+                "go",
+                [go_bin, "vet", "./..."],
+                cwd=ws_root,
+                deadline=deadline,
+                warnings_out=checker_warnings,
+            )
+            if proc is not None:
                 for ln in (proc.stderr + "\n" + proc.stdout).splitlines():
                     m = re.match(r"^(.+?\.go):(\d+):(?:(\d+):)?\s*(.+)$", ln.strip())
                     if m:
@@ -508,8 +573,6 @@ def run_local_diagnostics(
                                 "message": m.group(4).strip(),
                             }
                         )
-            except Exception:
-                pass
 
     # Sort errors before warnings, then by path & line
     all_diags.sort(
@@ -523,7 +586,7 @@ def run_local_diagnostics(
     err_cnt = sum(1 for d in all_diags if d.get("severity") == "error")
     warn_cnt = sum(1 for d in all_diags if d.get("severity") != "error")
     truncated = len(all_diags) > cap
-    return {
+    out: dict[str, Any] = {
         "path": rel_target,
         "linter_requested": choice,
         "checkers_run": checkers_run,
@@ -531,7 +594,10 @@ def run_local_diagnostics(
         "error_count": err_cnt,
         "warning_count": warn_cnt,
         "total_count": len(all_diags),
-        "clean": len(all_diags) == 0,
+        "clean": len(all_diags) == 0 and not checker_warnings,
         "truncated": truncated,
         "diagnostics": all_diags[:cap],
     }
+    if checker_warnings:
+        out["checker_warnings"] = checker_warnings
+    return out

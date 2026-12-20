@@ -1,4 +1,4 @@
-"""3-Tier Adaptive Matching Engine (exact -> rstrip -> indent_shift) & Codex V4A Patch Parser."""
+"""4-Tier Adaptive Matching Engine (exact -> rstrip -> indent_shift -> line_num_stripped) & Dual-Grammar Patch Parser."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ class V4AHunk:
     old_text: str
     new_text: str
     anchor: str | None = None
+    replace_all: bool = False
 
 
 @dataclass
@@ -57,26 +58,62 @@ def find_occurrence_lines(text: str, needle: str) -> list[int]:
 
 
 def closest_line_hint(text: str, old_block: str) -> str:
-    first_non_empty = next((ln.strip() for ln in old_block.splitlines() if ln.strip()), "")
-    if not first_non_empty:
+    """Locate the closest multi-line window in `text` matching `old_block` for actionable edit diagnostics."""
+    old_lines = [ln.strip() for ln in old_block.splitlines()]
+    non_empty_indices = [(idx, ln) for idx, ln in enumerate(old_lines) if ln]
+    if not non_empty_indices:
         return "Call view_file to verify exact indentation and whitespace."
-    best_ratio = 0.0
-    best_line_no = 0
+
     all_lines = text.splitlines()
-    for idx, line in enumerate(all_lines, start=1):
-        ratio = difflib.SequenceMatcher(None, first_non_empty, line.strip()).ratio()
-        if ratio > best_ratio:
-            best_ratio = ratio
-            best_line_no = idx
-    if best_ratio >= 0.55:
-        w_start = max(1, best_line_no - 2)
-        w_end = min(len(all_lines), best_line_no + 2)
+    if not all_lines:
+        return "File is empty; use write_file or provide empty old_text on a new file."
+
+    # Choose the most distinctive (longest) non-empty line in `old_block` as anchor so common
+    # first lines like `try:`, `else:`, `return {`, or `}` never hijack the match!
+    anchor_offset, anchor_text = max(non_empty_indices, key=lambda pair: (len(pair[1]), -pair[0]))
+    window_len = max(1, len(old_lines))
+    old_joined = "\n".join(old_lines[:12])
+
+    # Score top anchor line candidates, then rank by full multi-line block similarity
+    anchor_scores: list[tuple[float, int]] = []
+    for line_idx, raw_line in enumerate(all_lines):
+        s_line = raw_line.strip()
+        if not s_line:
+            continue
+        r_anchor = difflib.SequenceMatcher(None, anchor_text, s_line).ratio()
+        if r_anchor >= 0.48:
+            anchor_scores.append((r_anchor, line_idx))
+    anchor_scores.sort(key=lambda item: item[0], reverse=True)
+
+    best_ratio = 0.0
+    best_start_idx = 0
+    best_focus_line = 1
+    for r_anchor, cand_idx in anchor_scores[:24]:
+        win_start = max(0, cand_idx - anchor_offset)
+        win_end = min(len(all_lines), win_start + min(window_len, 12))
+        cand_joined = "\n".join(ln.strip() for ln in all_lines[win_start:win_end])
+        block_ratio = (
+            r_anchor
+            if window_len == 1
+            else difflib.SequenceMatcher(None, old_joined, cand_joined).ratio()
+        )
+        # Weight multi-line block fidelity strongly while using anchor ratio as tie-breaker
+        combined = block_ratio if window_len == 1 else (0.75 * block_ratio + 0.25 * r_anchor)
+        if combined > best_ratio:
+            best_ratio = combined
+            best_start_idx = win_start
+            best_focus_line = win_start + 1
+
+    if best_ratio >= 0.50:
+        span_after = max(2, min(window_len + 1, 6))
+        w_start = max(1, best_start_idx + 1 - 2)
+        w_end = min(len(all_lines), best_start_idx + 1 + span_after)
         snippet = "\n".join(
             f"  {ln_no:>4} | {all_lines[ln_no - 1][:120]}"
             for ln_no in range(w_start, w_end + 1)
         )
         return (
-            f"Closest match for first line is at line {best_line_no} "
+            f"Closest match is near line {best_focus_line} "
             f"(similarity {best_ratio:.0%}):\n{snippet}"
         )
     return "Call view_file to verify current file lines."
@@ -610,6 +647,7 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
                             old_text=str(h_item["old_text"]),
                             new_text=str(h_item["new_text"]),
                             anchor=str(h_item["anchor"]) if h_item.get("anchor") else None,
+                            replace_all=bool(h_item.get("replace_all", False)),
                         )
                     )
             elif "old_text" in item and "new_text" in item:
@@ -618,6 +656,7 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
                         old_text=str(item["old_text"]),
                         new_text=str(item["new_text"]),
                         anchor=str(item["anchor"]) if item.get("anchor") else None,
+                        replace_all=bool(item.get("replace_all", False)),
                     )
                 )
             else:

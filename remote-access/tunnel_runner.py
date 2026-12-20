@@ -50,6 +50,7 @@ SUPPORTED_PROVIDERS = (
     "cloudflare-named",
     "ngrok",
     "tailscale-funnel",
+    "vps-ws",
     "vps-ssh",
 )
 
@@ -85,6 +86,9 @@ def normalize_provider_name(raw: str) -> str:
         "cf-quick": "cloudflare-quick",
         "cf-named": "cloudflare-named",
         "tailscale": "tailscale-funnel",
+        "ws": "vps-ws",
+        "wss": "vps-ws",
+        "relay-ws": "vps-ws",
         "ssh": "vps-ssh",
         "relay": "vps-ssh",
     }
@@ -381,6 +385,43 @@ def build_provider_command(
         argv = [ts_bin, "funnel", str(local_port)]
         return argv, child_env, discovered
 
+    if norm == "vps-ws":
+        relay_token = (env.get("HARNESS_RELAY_TOKEN") or cfg.get("relay_token") or "").strip()
+        if not relay_token:
+            raise ValueError(
+                "HARNESS_RELAY_TOKEN is missing from .env (required for zero-SSH vps-ws provider)."
+            )
+        relay_url = str(cfg.get("relay_url") or "").strip()
+        if not relay_url:
+            raise ValueError("`relay_url` (e.g. wss://your-domain/_relay/connect) is required for vps-ws.")
+        node_slug = str(cfg.get("node_slug") or "").strip().lower()
+        if not node_slug:
+            raise ValueError("`node_slug` is required for vps-ws provider.")
+        if not public_base:
+            import urllib.parse as _up
+
+            pu = _up.urlsplit(relay_url)
+            http_scheme = "http" if pu.scheme in ("ws", "http") else "https"
+            if pu.netloc:
+                public_base = f"{http_scheme}://{pu.netloc}/n/{node_slug}"
+        child_env["HARNESS_RELAY_TOKEN"] = relay_token
+        client_script = RUN_DIR / "ws_tunnel_client.py"
+        if not client_script.is_file():
+            raise FileNotFoundError(f"Zero-SSH WSS client script not found: {client_script}")
+        argv = [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(client_script),
+            "--relay-url",
+            relay_url,
+            "--node-slug",
+            node_slug,
+            "--local-port",
+            str(local_port),
+        ]
+        return argv, child_env, public_base
+
     if norm == "vps-ssh":
         ssh_fallbacks = (
             [Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"]
@@ -466,19 +507,29 @@ def heal_or_diagnose_vps_remote_port(
         "    sys.exit(0)\n"
         "except Exception:\n"
         "  pass\n"
-        "ss=subprocess.run(['ss','-tlnp'],capture_output=True,text=True)\n"
-        "pids=[]\n"
-        "for ln in (ss.stdout or '').splitlines():\n"
-        "  if f':{p} ' in ln or ln.rstrip().endswith(f':{p}'):\n"
-        "    pids.extend(int(x) for x in re.findall(r'pid=(\\d+)', ln))\n"
+        "def find_sshd_pids(cmd):\n"
+        "  r=subprocess.run(cmd,capture_output=True,text=True)\n"
+        "  found,listening=[],False\n"
+        "  for ln in (r.stdout or '').splitlines():\n"
+        "    if f':{p} ' in ln or ln.rstrip().endswith(f':{p}'):\n"
+        "      listening=True\n"
+        "      if 'sshd' in ln or 'users:' not in ln:\n"
+        "        found.extend(int(x) for x in re.findall(r'\"sshd\",pid=(\\d+)', ln))\n"
+        "  return found, listening\n"
+        "pids,listening=find_sshd_pids(['ss','-tlnp'])\n"
+        "if listening and not pids:\n"
+        "  pids,_=find_sshd_pids(['sudo','-n','ss','-tlnp'])\n"
         "reaped=[]\n"
+        "my_uid=os.getuid()\n"
         "for pid in sorted(set(pids)):\n"
         "  try:\n"
-        "    os.kill(pid, 15)\n"
-        "    reaped.append(pid)\n"
+        "    if os.stat(f'/proc/{pid}').st_uid==my_uid:\n"
+        "      os.kill(pid, 15)\n"
+        "      reaped.append(pid)\n"
         "  except OSError:\n"
         "    pass\n"
-        "print(json.dumps({'state':'reaped' if reaped else 'free','pids':reaped}))\n"
+        "st='reaped' if reaped else ('locked_unprivileged' if listening else 'free')\n"
+        "print(json.dumps({'state':st,'pids':reaped}))\n"
     )
     ssh_cmd = [
         ssh_bin,
@@ -525,6 +576,8 @@ def heal_or_diagnose_vps_remote_port(
             return ("conflict", other)
         if parsed.get("state") == "reaped" and parsed.get("pids"):
             return ("reaped_zombie", ",".join(str(x) for x in parsed["pids"]))
+        if parsed.get("state") == "locked_unprivileged":
+            return ("locked_unprivileged", f"port_{remote_port}_hidden_from_nonroot_ss")
     except Exception as exc:
         return ("free_or_unknown", str(exc)[:160])
     return ("free_or_unknown", "ok")
@@ -590,6 +643,7 @@ def main() -> int:
         secrets_to_hide = [
             env.get("HARNESS_URL_SECRET", ""),
             env.get("HARNESS_AUTH_TOKEN", ""),
+            env.get("HARNESS_RELAY_TOKEN", ""),
             env.get("CLOUDFLARE_TUNNEL_TOKEN", ""),
             env.get("NGROK_AUTHTOKEN", ""),
         ]
@@ -640,7 +694,7 @@ def main() -> int:
             _active_child = proc
             write_pid(CHILD_PID_FILE, proc.pid)
 
-            if should_publish and static_base_url and secret:
+            if should_publish and static_base_url and secret and provider != "vps-ws":
                 with publish_lock:
                     publish_url(static_base_url, secret)
                     published_base = static_base_url
@@ -685,6 +739,8 @@ def main() -> int:
                         elif provider == "tailscale-funnel":
                             m_ts = TS_NET_URL_RE.search(raw_line)
                             found_url = m_ts.group(0).rstrip("/") if m_ts else None
+                        elif provider == "vps-ws" and raw_line.strip().startswith("RELAY_CONNECTED"):
+                            found_url = static_base_url
                         if found_url:
                             with publish_lock:
                                 if published_base is None:
@@ -721,6 +777,15 @@ def main() -> int:
                         secrets_to_hide,
                     )
                     time.sleep(1)
+                    continue
+                if outcome == "locked_unprivileged":
+                    log(
+                        f"[VPS PORT LOCKED] Dead socket on VPS port {r_port} is hidden from non-root `ss -tlnp` "
+                        "(sshd PR_SET_DUMPABLE=0) and passwordless `sudo -n ss` is unavailable; waiting for VPS "
+                        "ClientAliveInterval (<=90s) to clear it...",
+                        secrets_to_hide,
+                    )
+                    time.sleep(15)
                     continue
         except Exception as exc:
             stop_poller.set()

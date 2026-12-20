@@ -41,18 +41,72 @@ SRC_ROOT = REPO_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from local_harness.config import LIMITS, NAMING  # noqa: E402
+from local_harness.exceptions import IS_WINDOWS  # noqa: E402
 from local_harness.mission import (  # noqa: E402
-     atomic_write_json,
+    atomic_write_json,
     check_local_expected_files,
     load_mission_file,
     save_mission_bundle,
     utc_now_iso,
 )
-from local_harness.platform_utils import enrich_service_path  # noqa: E402
+from local_harness.platform_utils import (  # noqa: E402
+    build_shell_invocation,
+    detect_available_shells,
+    detect_wsl2,
+    enrich_service_path,
+    get_wsl_automount_root,
+)
 
-AUTOPILOT_PID_FILENAME = "autopilot.pid"
-AUTOPILOT_STATE_FILENAME = "autopilot_state.json"
-AUTOPILOT_LOG_FILENAME = "autopilot.jsonl"
+AUTOPILOT_PID_FILENAME = NAMING.pipeline_pid_filename
+AUTOPILOT_STATE_FILENAME = NAMING.pipeline_state_filename
+AUTOPILOT_LOG_FILENAME = NAMING.pipeline_log_filename
+PIPELINE_ENV_FILENAME = NAMING.pipeline_env_filename
+
+
+def _load_pipeline_context(harness_dir: Path, ws_root: Path) -> tuple[Path, dict[str, str]]:
+    """Load optional session `cwd` and `persistent_env` written by `mission_control(action='run_pipeline')`."""
+    ctx_file = harness_dir / PIPELINE_ENV_FILENAME
+    run_cwd = ws_root
+    extra_env: dict[str, str] = {}
+    if not ctx_file.is_file():
+        return run_cwd, extra_env
+    try:
+        data = json.loads(ctx_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return run_cwd, extra_env
+        raw_env = data.get("env")
+        if isinstance(raw_env, dict):
+            for k, v in raw_env.items():
+                if isinstance(k, str) and k:
+                    extra_env[k] = str(v)
+        raw_cwd = str(data.get("cwd") or "").strip()
+        if raw_cwd and raw_cwd != ".":
+            cand = (ws_root / raw_cwd).resolve()
+            if cand.is_dir():
+                run_cwd = cand
+    except (OSError, ValueError):
+        pass
+    return run_cwd, extra_env
+
+
+def _build_pipeline_shell_argv(command: str, run_cwd: Path) -> list[str]:
+    """Use the same shell resolution (`bash` / `zsh` / `pwsh`) as `execute_bash` instead of bare `/bin/sh`."""
+    is_wsl, _ = detect_wsl2()
+    wsl_mount = get_wsl_automount_root() if is_wsl else "/mnt"
+    avail = detect_available_shells(is_wsl, wsl_mount)
+    default_sh = next(iter(avail.values()), "/bin/sh")
+    argv, _ = build_shell_invocation(
+        command=command,
+        shell_choice="auto",
+        available_shells=avail,
+        default_shell_path=default_sh,
+        is_windows_host=IS_WINDOWS,
+        is_wsl_host=is_wsl,
+        run_cwd=run_cwd,
+        prefer_default_shell=False,
+    )
+    return argv
 
 
 @dataclass
@@ -187,6 +241,8 @@ def verify_milestone_standalone(
     ms: dict[str, Any],
     *,
     timeout_sec: int = 60,
+    run_cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     exp_files = list(ms.get("expect_files") or [])
     v_cmd = str(ms.get("verify_cmd") or "").strip() or None
@@ -199,13 +255,17 @@ def verify_milestone_standalone(
     out_tail = ""
 
     if v_cmd:
+        eff_cwd = run_cwd if (run_cwd is not None and run_cwd.is_dir()) else ws_root
         env = os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        if extra_env:
+            env.update(extra_env)
         try:
+            argv = _build_pipeline_shell_argv(v_cmd, eff_cwd)
             proc = subprocess.run(
-                v_cmd,
-                cwd=str(ws_root),
-                shell=True,
+                argv,
+                cwd=str(eff_cwd),
                 env=env,
                 capture_output=True,
                 text=True,
@@ -252,6 +312,8 @@ def _execute_stage_command(
     log_path: Path,
     *,
     timeout_sec: int,
+    run_cwd: Path | None = None,
+    extra_env: dict[str, str] | None = None,
     stop_check: Any = None,
     on_spawn: Any = None,
 ) -> tuple[int, bool, float]:
@@ -261,15 +323,18 @@ def _execute_stage_command(
     """
     enrich_service_path()
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_cwd = run_cwd if (run_cwd is not None and run_cwd.is_dir()) else ws_root
     env = os.environ.copy()
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PAGER", "cat")
     env.setdefault("GIT_PAGER", "cat")
+    if extra_env:
+        env.update(extra_env)
 
+    argv = _build_pipeline_shell_argv(command, eff_cwd)
     popen_kw: dict[str, Any] = {
-        "cwd": str(ws_root),
-        "shell": True,
+        "cwd": str(eff_cwd),
         "env": env,
         "stdin": subprocess.DEVNULL,
     }
@@ -285,7 +350,7 @@ def _execute_stage_command(
     with log_path.open("a", encoding="utf-8") as lfh:
         lfh.write(f"\n=== [{utc_now_iso()}] START run_cmd: {command} ===\n")
         lfh.flush()
-        proc = subprocess.Popen(command, stdout=lfh, stderr=subprocess.STDOUT, **popen_kw)
+        proc = subprocess.Popen(argv, stdout=lfh, stderr=subprocess.STDOUT, **popen_kw)
         if callable(on_spawn):
             on_spawn(proc.pid)
         try:
@@ -385,7 +450,7 @@ def run_autopilot_cycle(
 ) -> dict[str, Any]:
     """Execute one deterministic pipeline / verification pass with ZERO local LLM CLI calls."""
     ws_root = cfg.workspace.expanduser().resolve()
-    harness_dir = ws_root / ".harness"
+    harness_dir = ws_root / NAMING.harness_dirname
     mission = load_mission_file(harness_dir)
     if not mission:
         return {
@@ -403,6 +468,8 @@ def run_autopilot_cycle(
             "promoted_milestones": [],
         }
 
+    expected_mission_id = mission.get("mission_id")
+    stage_cwd, stage_env = _load_pipeline_context(harness_dir, ws_root)
     milestones: list[dict[str, Any]] = mission.get("milestones") or []
     promoted: list[str] = []
     stages_executed = 0
@@ -441,6 +508,8 @@ def run_autopilot_cycle(
                 ws_root,
                 active_ms,
                 timeout_sec=cfg.verify_timeout_sec,
+                run_cwd=stage_cwd,
+                extra_env=stage_env,
             )
             if v_pre["passed"]:
                 _promote_milestone_complete(
@@ -487,11 +556,11 @@ def run_autopilot_cycle(
             _append_autopilot_log(harness_dir, rec)
             return rec
 
-        max_retries = max(0, min(10, int(active_ms.get("max_retries") or 0)))
+        max_retries = max(0, min(LIMITS.max_mission_retries, int(active_ms.get("max_retries") or 0)))
         max_attempts = 1 + max_retries
         stage_timeout = max(5, int(active_ms.get("timeout_sec") or cfg.stage_timeout_sec))
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", ms_id)
-        rel_log = f".harness/logs/pipeline_{safe_id}.log"
+        rel_log = f"{NAMING.harness_dirname}/{NAMING.logs_dirname}/pipeline_{safe_id}.log"
         log_path = ws_root / rel_log
         active_ms["last_log_file"] = rel_log
         mission["status"] = "active"
@@ -532,11 +601,24 @@ def run_autopilot_cycle(
                 run_cmd,
                 log_path,
                 timeout_sec=stage_timeout,
+                run_cwd=stage_cwd,
+                extra_env=stage_env,
                 stop_check=stop_check,
                 on_spawn=_on_child_spawn,
             )
-            # Reload in case an external status note was written, keeping milestone reference aligned
-            mission = load_mission_file(harness_dir) or mission
+            # Reload mission from disk; NEVER resurrect a cleared or replaced mission!
+            reloaded = load_mission_file(harness_dir)
+            if reloaded is None or reloaded.get("mission_id") != expected_mission_id:
+                rec_ext = {
+                    "status": "idle",
+                    "mission_id": expected_mission_id,
+                    "promoted_milestones": promoted,
+                    "stages_executed": stages_executed,
+                    "reason": "mission_cleared_or_replaced_externally",
+                }
+                _append_autopilot_log(harness_dir, rec_ext)
+                return rec_ext
+            mission = reloaded
             milestones = mission.get("milestones") or []
             active_ms = next((m for m in milestones if str(m.get("id")) == ms_id), active_ms)
             active_ms["run_attempts"] = int(active_ms.get("run_attempts") or 0) + 1
@@ -560,6 +642,8 @@ def run_autopilot_cycle(
                         ws_root,
                         active_ms,
                         timeout_sec=cfg.verify_timeout_sec,
+                        run_cwd=stage_cwd,
+                        extra_env=stage_env,
                     )
                     last_verify = v_post
                     if v_post["passed"]:

@@ -8,37 +8,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import INSTRUCTION_CANDIDATES, NAMING, STACK_MARKERS
 from .encoding import decode_text_bytes
 from .exceptions import HarnessMode
 from .skills import discover_installed_skills
 from .ssh_remote import SshEndpoint, discover_ssh_host_aliases
-
-INSTRUCTION_CANDIDATES = (
-    "AGENTS.md",
-    "CLAUDE.md",
-    "GEMINI.md",
-    ".harness/instructions.md",
-    ".github/copilot-instructions.md",
-    ".cursorrules",
-)
-
-STACK_MARKERS: tuple[tuple[str, str], ...] = (
-    ("pyproject.toml", "python/pyproject"),
-    ("uv.lock", "uv"),
-    ("requirements.txt", "python/pip"),
-    (".venv", "local-venv"),
-    ("package.json", "node/npm"),
-    ("pnpm-lock.yaml", "pnpm"),
-    ("tsconfig.json", "typescript"),
-    ("Cargo.toml", "rust/cargo"),
-    ("go.mod", "go"),
-    ("pom.xml", "java/maven"),
-    ("build.gradle", "gradle"),
-    ("CMakeLists.txt", "c-cpp/cmake"),
-    ("Makefile", "make"),
-    ("Dockerfile", "docker"),
-    ("docker-compose.yml", "docker-compose"),
-)
 
 
 @dataclass
@@ -90,6 +64,7 @@ class WorkspaceSession:
     inode_records: dict[tuple[int, int], FileReadRecord] = field(default_factory=dict)
     persistent_env: dict[str, str] = field(default_factory=dict)
     checkpoints: list[EditCheckpoint] = field(default_factory=list)
+    checkpoints_hydrated: bool = False
     checkpoint_seq: int = 0
     calls_since_progress: int = 0
     last_known_checkpoint_seq: int = 0
@@ -122,16 +97,20 @@ class WorkspaceSession:
                 "_",
                 f"{self.session_id}_{self.ssh_endpoint.authority}",
             )[:80]
-            return Path.home() / ".harness" / "remote-sessions" / safe_tag
-        return self.workspace_root / ".harness"
+            return Path.home() / NAMING.harness_dirname / NAMING.remote_sessions_dirname / safe_tag
+        return self.workspace_root / NAMING.harness_dirname
 
     @property
     def audit_log_path(self) -> Path:
-        return self.harness_dir / "audit.jsonl"
+        return self.harness_dir / NAMING.audit_filename
 
     @property
     def spill_dir(self) -> Path:
-        return self.harness_dir / "tmp"
+        return self.harness_dir / NAMING.spill_dirname
+
+    @property
+    def checkpoints_dir(self) -> Path:
+        return self.harness_dir / NAMING.checkpoints_dirname
 
     def touch(self) -> None:
         self.last_accessed = time.time()

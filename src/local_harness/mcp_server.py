@@ -7,10 +7,20 @@ import inspect
 import json
 import os
 from pathlib import Path
+import platform
 import subprocess
 import sys
-from typing import Any, Callable, Literal
+from typing import Annotated, Any, Callable, Literal, TypedDict
 
+try:
+    from pydantic import Field
+except ImportError:  # pragma: no cover
+
+    def Field(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+        return None
+
+
+from .config import LIMITS, NAMING, TIMEOUTS, UNSAFE_GUI_DEFAULT_CWDS, default_session_store_path
 from .engine import CodingHarnessEngine
 from .exceptions import (
     ANNOTATION_PROFILES,
@@ -35,16 +45,57 @@ MCP_SERVER_DESCRIPTION = (
     "and ssh:// remote hosts."
 )
 
-MCP_SERVER_INSTRUCTIONS = """\
-Local Coding Harness MCP (v0.8.2) — Web-First Local & Remote-SSH IDE Operational Playbook:
-1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
-2. IDE NAVIGATION, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) to inspect IDE errors/warnings before or after edits. Batch multi-file slice reads (`["src/a.py:40-120", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` natively parses `.pdf` (`#page=N-M`) / `.pptx` (`#slide=N-M`) / `.docx` (`#para=N-M`) / `.xlsx` (`#sheet=N|Name`) inside a sub-3s OS-killed timeout sandbox, renders `.ipynb` cells, and inspects images multimodally (`ImageContent`).
-3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff), and `write_file` automatically run sub-2ms syntax validation and record session `checkpoint_id`s — rewind anytime via `fs_manage(action='checkpoints'|'undo')`.
-4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) for read-only Git review.
-5. IN-TURN SAFE BOUNDED WAIT (<=12s CHUNKS): Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'`) and call `manage_task(action='wait', timeout_ms=10000, until_regex=...)` repeatedly in safe <=12s chunks to follow builds, servers, or training runs within the active Web turn without triggering 20s MCP client timeouts.
-6. LONG-HORIZON MISSIONS & UNATTENDED PURE-PYTHON PIPELINES (ZERO LOCAL LLM CLI DEPENDENCY): You (the Web AI) are the sole reasoning brain — never rely on local coding CLIs (`claude`/`codex`/`gemini` CLI). Persist goals and executable gates via `mission_control(action='init', goal=..., milestones=[{'id': 'm1', 'title': '...', 'run_cmd': '...', 'verify_cmd': '...', 'expect_files': [...], 'max_retries': 1}], timebox_minutes=...)`; launch unattended multi-stage background execution while the browser tab is closed via `mission_control(action='run_pipeline')` (auto-chains `m1 -> m2 -> completed` or pauses in `needs_attention` with `.harness/logs/pipeline_<id>.log` tails for you to fix); record `add_dead_end` lessons and `timer_set` / `watch_task_id` watchdogs surfaced via `[MISSION HUD]`.
+MCP_SERVER_INSTRUCTIONS = f"""\
+Local Coding Harness MCP (v{HARNESS_VERSION}) — Web-First Local & Remote-SSH IDE Operational Playbook:
+1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers; session bindings and checkpoints persist across restarts). State-only updates (`cwd`/`env`/`mode` on the same workspace) auto-return a token-lean `brief` state summary (pass `brief=False` for full tree/docs). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
+2. IDE NAVIGATION, TAIL READS, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) before/after edits. Use `grep_search` (`word_match=True`, `offset=N` pagination, `context_lines=2`, `files_only=True`) and batch multi-file slice reads (`["src/a.py:40-120", "app.log:-80", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` also supports inline slices (`path:10-80`, `path:-80`), negative tail offsets, `.pdf`/`.pptx`/`.docx`/`.xlsx` inside a sub-3s OS-killed timeout sandbox, `.ipynb` cells, and multimodal `ImageContent` (auto-downscaling oversized >5 MB images when Pillow is installed).
+3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff + structured `operations`), and `write_file` automatically run sub-2ms syntax validation (`.py`, `.ipynb`, `.json`, `.toml`, `.xml`) and persist disk-backed `checkpoint_id`s — rewind anytime via `fs_manage(action='undo', checkpoint_id='cp_...')` (recent checkpoints also appear read-only in `harness_init`).
+4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`, supporting `stat_only=True`, rev/range targets like `HEAD~3..HEAD`, and `start_line`/`end_line` pagination) for read-only Git review.
+5. IN-TURN SAFE BOUNDED WAIT (<=12s CHUNKS): Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'` and optional per-call `env=['K=V']`, default 8s sync wait) and call `manage_task(action='wait', timeout_ms=10000, until_regex=...)` repeatedly in safe <=12s chunks to follow builds, servers, or training runs within the active Web turn without triggering 20s MCP client timeouts.
+6. LONG-HORIZON MISSIONS & UNATTENDED PURE-PYTHON PIPELINES (ZERO LOCAL LLM CLI DEPENDENCY): You (the Web AI) are the sole reasoning brain — never rely on local coding CLIs (`claude`/`codex`/`gemini` CLI). Persist goals and executable gates via `mission_control(action='init', goal=..., milestones=[{{'id': 'm1', 'title': '...', 'run_cmd': '...', 'verify_cmd': '...', 'expect_files': [...], 'max_retries': 1}}], timebox_minutes=...)`; launch unattended multi-stage background execution while the browser tab is closed via `mission_control(action='run_pipeline')` (auto-chains `m1 -> m2 -> completed` or pauses in `needs_attention` with `.harness/logs/pipeline_<id>.log` tails for you to fix); record `add_dead_end` lessons and `timer_set` / `watch_task_id` watchdogs surfaced via `[MISSION HUD]`.
 7. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local domain skill (e.g. `@skill:lark-doc`, `@skill:lark-im`), call `view_file('@skill:<name>')` (read-only across all workspaces) and invoke its domain CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if tagged `@pwsh` on WSL2).
 """
+
+
+class EditHunkSpec(TypedDict, total=False):
+    """Single replacement hunk inside `edit_file(edits=[...])`."""
+
+    old_text: Annotated[str, Field(description="Exact or near-exact existing text block to replace.")]
+    new_text: Annotated[str, Field(description="Replacement text block.")]
+    replace_all: Annotated[bool, Field(description="Replace every occurrence of old_text instead of requiring a unique match.")]
+    anchor: Annotated[str, Field(description="Optional nearby context line to disambiguate duplicate old_text matches.")]
+    cell_index: Annotated[int, Field(description="0-based Jupyter Notebook cell index when editing `.ipynb` files.")]
+
+
+class PatchOperationSpec(TypedDict, total=False):
+    """Single structured file operation inside `apply_patch(operations=[...])`."""
+
+    op: Annotated[
+        Literal["create", "write", "edit", "update", "delete", "move", "rename"],
+        Field(description="Operation kind: create/write, edit/update, delete, or move/rename."),
+    ]
+    path: Annotated[str, Field(description="Workspace-relative target file path (for create/edit/delete).")]
+    content: Annotated[str, Field(description="Full file contents when op='create' or 'write'.")]
+    overwrite: Annotated[bool, Field(description="Allow overwriting an existing destination path.")]
+    old_text: Annotated[str, Field(description="Existing text to replace for a single-hunk op='edit'.")]
+    new_text: Annotated[str, Field(description="Replacement text for a single-hunk op='edit'.")]
+    replace_all: Annotated[bool, Field(description="Replace all occurrences in single-hunk op='edit'.")]
+    edits: Annotated[list[EditHunkSpec], Field(description="Ordered multi-hunk replacements for op='edit'.")]
+    src: Annotated[str, Field(description="Source path when op='move' or 'rename'.")]
+    dst: Annotated[str, Field(description="Destination path when op='move' or 'rename'.")]
+    move_to: Annotated[str, Field(description="Optional destination path to move file after op='edit'.")]
+
+
+class MilestoneSpec(TypedDict, total=False):
+    """Milestone / pipeline stage definition inside `mission_control(action='init', milestones=[...])`."""
+
+    id: Annotated[str, Field(description="Short stage identifier, e.g. 'm1', 'train', 'verify'.")]
+    title: Annotated[str, Field(description="Concise human-readable milestone description.")]
+    run_cmd: Annotated[str, Field(description="Optional shell command executed by unattended `run_pipeline`.")]
+    verify_cmd: Annotated[str, Field(description="Optional acceptance gate command that must exit 0 to mark completed.")]
+    expect_files: Annotated[list[str], Field(description="Optional workspace-relative files that must exist for verification.")]
+    max_retries: Annotated[int, Field(description="Deterministic retry count (0-10) on stage failure before pausing.")]
+    note: Annotated[str, Field(description="Optional initial context note for the milestone.")]
 
 
 def _make_tool_annotations(
@@ -53,7 +104,7 @@ def _make_tool_annotations(
     destructive: bool,
     idempotent: bool,
     open_world: bool,
-) -> str:
+) -> Any:
     raw = {
         "readOnlyHint": read_only,
         "destructiveHint": destructive,
@@ -72,7 +123,7 @@ def build_mcp_server(
     engine: CodingHarnessEngine,
     output_format: OutputFormat | None = None,
     annotation_profile: AnnotationProfile = "standard",
-) -> str:
+) -> Any:
     try:
         from fastmcp import FastMCP
     except ImportError:
@@ -101,11 +152,11 @@ def build_mcp_server(
         if "description" in sig.parameters:
             init_kwargs["description"] = MCP_SERVER_DESCRIPTION
         if "website_url" in sig.parameters:
-            init_kwargs["website_url"] = "https://github.com/Lixtt/local-coding-harness-mcp"
+            init_kwargs["website_url"] = NAMING.website_url
     except (TypeError, ValueError):
         pass
 
-    mcp = FastMCP("local-coding-harness", **init_kwargs)
+    mcp = FastMCP(NAMING.server_name, **init_kwargs)
 
     READ_ONLY_ANNOTATIONS = _make_tool_annotations(
         read_only=True,
@@ -165,43 +216,61 @@ def build_mcp_server(
         )
     )
 
-    def _format_tool_exception(exc: BaseException, kwargs: dict[str, Any]) -> str:
+    def _make_error_tool_result(err_payload: str) -> Any:
+        try:
+            import mcp.types as mt
+
+            try:
+                from fastmcp.tools.base import ToolResult
+            except ImportError:
+                from fastmcp.tools import ToolResult  # type: ignore[no-redef]
+
+            return ToolResult(
+                content=[mt.TextContent(type="text", text=err_payload)],
+                is_error=True,
+            )
+        except Exception:
+            return err_payload
+
+    def _format_tool_exception(exc: BaseException, kwargs: dict[str, Any]) -> Any:
         if isinstance(exc, HarnessError):
-            return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
-        if isinstance(exc, PermissionError):
+            payload = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+        elif isinstance(exc, PermissionError):
             target_hint = str(kwargs.get("path") or kwargs.get("src") or ".")
-            return json.dumps(
+            payload = json.dumps(
                 {"ok": False, "error": format_os_permission_error(exc, target_hint)},
                 ensure_ascii=False,
             )
-        if isinstance(exc, subprocess.TimeoutExpired):
-            return json.dumps(
+        elif isinstance(exc, subprocess.TimeoutExpired):
+            payload = json.dumps(
                 {"ok": False, "error": f"Subprocess timed out after {exc.timeout}s."},
                 ensure_ascii=False,
             )
-        if isinstance(exc, UnicodeError):
-            return json.dumps(
+        elif isinstance(exc, UnicodeError):
+            payload = json.dumps(
                 {"ok": False, "error": f"Unicode encoding/decoding error: {exc}"},
                 ensure_ascii=False,
             )
-        if isinstance(exc, OSError):
-            return json.dumps(
+        elif isinstance(exc, OSError):
+            payload = json.dumps(
                 {"ok": False, "error": f"OS I/O error ({type(exc).__name__}): {exc}"},
                 ensure_ascii=False,
             )
-        return json.dumps(
-            {
-                "ok": False,
-                "error": f"Unexpected internal error ({type(exc).__name__}): {exc}",
-            },
-            ensure_ascii=False,
-        )
+        else:
+            payload = json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Unexpected internal error ({type(exc).__name__}): {exc}",
+                },
+                ensure_ascii=False,
+            )
+        return _make_error_tool_result(payload)
 
-    def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> str:
+    def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> Any:
         try:
             res = fn(**kwargs)
             if tool_name not in ("harness_init", "mission_control") and isinstance(res, dict):
-                sid = str(kwargs.get("session_id") or "default")
+                sid = str(kwargs.get("session_id") or NAMING.default_session_id)
                 hud = engine.collect_ambient_hud(session_id=sid, tool_name=tool_name)
                 if hud:
                     res = {**res, "_ambient_hud": hud}
@@ -210,20 +279,45 @@ def build_mcp_server(
             return _format_tool_exception(exc, kwargs)
 
     # ------------------------------------------------------------------
-    # Read-Only Exploration, Structural Intelligence & Git Review (7 tools)
+    # Read-Only Exploration, Structural Intelligence & Git Review (8 tools)
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def harness_init(
-        workspace: str | None = None,
-        mode: Literal["architect", "code_writer", "full"] | None = None,
-        allowed_write_subpaths: list[str] | None = None,
-        cwd: str | None = None,
-        env: list[str] | None = None,
-        max_tree_entries: int = 120,
-        session_id: str = "default",
-    ) -> str:
-        """Inspect or switch local/Remote-SSH (`ssh://host/path`) workspace root, permission mode ('architect'|'code_writer'|'full'), persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Pass `env=['KEY=VAL']` to set or `['KEY=']` to unset session env vars; auto-discovers AGENTS.md/CLAUDE.md/GEMINI.md, `@skill:<name>` catalog, `~/.ssh/config` host aliases, tech stack, git summary, and workspace tree."""
+        workspace: Annotated[
+            str | None,
+            Field(description="Local directory path or Remote-SSH URI (`ssh://<host>/<path>`). Omit to keep current workspace."),
+        ] = None,
+        mode: Annotated[
+            Literal["architect", "code_writer", "full"] | None,
+            Field(description="Permission tier: 'architect' (read-only), 'code_writer' (workspace edits+bash), or 'full'."),
+        ] = None,
+        allowed_write_subpaths: Annotated[
+            list[str] | None,
+            Field(description="Optional workspace-relative subdirs restricting writes."),
+        ] = None,
+        cwd: Annotated[
+            str | None,
+            Field(description="Persistent working directory inside workspace for subsequent commands."),
+        ] = None,
+        env: Annotated[
+            list[str] | None,
+            Field(description="Persistent session env vars: `['KEY=VAL']` to set, `['KEY=']` to unset."),
+        ] = None,
+        max_tree_entries: Annotated[
+            int,
+            Field(description="Max workspace tree entries returned in full orientation (10-600)."),
+        ] = 120,
+        brief: Annotated[
+            bool | None,
+            Field(description="Compact state-only summary skipping tree/docs scan; auto-enabled on same-workspace cwd/env/mode updates."),
+        ] = None,
+        session_id: Annotated[
+            str,
+            Field(description="Isolated session slot name (e.g. 'default', 'gpu', 'audit')."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Inspect or switch local/Remote-SSH (`ssh://host/path`) workspace root, permission mode, persistent `cwd`/`env`, write subpaths, and isolated `session_id`. Auto-discovers AGENTS.md/CLAUDE.md/GEMINI.md, `@skill:<name>` catalog, `~/.ssh/config` host aliases, recent checkpoints, git summary, and workspace tree."""
         return _run_safe(
             "harness_init",
             engine.harness_init,
@@ -233,19 +327,38 @@ def build_mcp_server(
             workspace=workspace,
             cwd=cwd,
             env=env,
+            brief=brief,
             session_id=session_id,
         )
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def view_file(
-        path: str,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        max_lines: int = 400,
-        stat_only: bool = False,
-        session_id: str = "default",
-    ) -> str:
-        """Read 1-indexed line slices of source files, PDF/Office documents (PDF `#page=1-5`, PPTX `#slide=1-10`, XLSX `#sheet=1`, DOCX `#para=1-60`), Jupyter Notebooks, local images (`ImageContent`), directories, or metadata (`stat_only=True`). Guarded by a sub-3s hard timeout sandbox."""
+        path: Annotated[
+            str,
+            Field(description="File/dir path, inline slice (`a.py:10-80`, `app.log:-80`), doc selector (`doc.pdf#page=1-5`, `deck.pptx#slide=1-10`, `book.xlsx#sheet=1`, `spec.docx#para=1-60`), or `@skill:<name>`."),
+        ],
+        start_line: Annotated[
+            int | None,
+            Field(description="1-indexed start line, or negative offset (e.g. -80) to tail from EOF."),
+        ] = None,
+        end_line: Annotated[
+            int | None,
+            Field(description="Optional inclusive 1-indexed end line."),
+        ] = None,
+        max_lines: Annotated[
+            int,
+            Field(description="Max lines returned per call (capped at 800)."),
+        ] = LIMITS.max_view_lines_default,
+        stat_only: Annotated[
+            bool,
+            Field(description="Return file/dir metadata (size, mtime, encoding, line count) without content."),
+        ] = False,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Read 1-indexed or negative tail (`start_line=-80`) line slices of source files (also accepts inline `path:10-80` / `path:-80`), PDF/Office documents (`#page=`, `#slide=`, `#sheet=`, `#para=`), Jupyter Notebooks, local images (`ImageContent`, auto-downscaling oversized >5 MB images when Pillow is available), `@skill:<name>`, directories, or metadata (`stat_only=True`)."""
         try:
             res = engine.view_file(
                 path=path,
@@ -265,9 +378,12 @@ def build_mcp_server(
                 try:
                     import mcp.types as mt
                     try:
-                        from fastmcp.tools import ToolResult
+                        from fastmcp.tools.base import ToolResult
                     except ImportError:
-                        from fastmcp.tools.tool import ToolResult  # type: ignore[no-redef]
+                        try:
+                            from fastmcp.tools import ToolResult  # type: ignore[no-redef]
+                        except ImportError:
+                            from fastmcp.tools.tool import ToolResult  # type: ignore[no-redef]
 
                     return ToolResult(
                         content=[
@@ -283,12 +399,24 @@ def build_mcp_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def read_files(
-        paths: list[str],
-        max_lines_per_file: int = 200,
-        start_line: int = 1,
-        session_id: str = "default",
-    ) -> str:
-        """Batch-read up to 64 files (or per-file line slices like 'path:10-80') in a single round-trip, registering read-before-edit locks on every read file."""
+        paths: Annotated[
+            list[str],
+            Field(description="Up to 64 paths with optional inline slices (`a.py:10-80`, `app.log:-50`, `doc.pdf#page=1-3`)."),
+        ],
+        max_lines_per_file: Annotated[
+            int,
+            Field(description="Max lines per file when no explicit end line is specified."),
+        ] = 200,
+        start_line: Annotated[
+            int,
+            Field(description="Default 1-indexed start line for files without an inline slice."),
+        ] = 1,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Batch-read up to 64 files under a safe global character budget in a single round-trip, registering read-before-edit locks on every read file."""
         return _run_safe(
             "read_files",
             engine.read_files,
@@ -300,15 +428,39 @@ def build_mcp_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def code_outline(
-        path: str = ".",
-        symbol: str | None = None,
-        max_depth: int = 2,
-        include_private: bool = True,
-        include_glob: str | None = None,
-        max_files: int = 40,
-        include_references: bool = False,
-        session_id: str = "default",
-    ) -> str:
+        path: Annotated[
+            str,
+            Field(description="File or directory path to outline/map (defaults to workspace root)."),
+        ] = ".",
+        symbol: Annotated[
+            str | None,
+            Field(description="Symbol name to jump to definitions across workspace (e.g. 'MyClass' or 'MyClass.')."),
+        ] = None,
+        max_depth: Annotated[
+            int,
+            Field(description="Nesting depth for symbol trees (1-5)."),
+        ] = 2,
+        include_private: Annotated[
+            bool,
+            Field(description="Include leading-underscore private symbols."),
+        ] = True,
+        include_glob: Annotated[
+            str | None,
+            Field(description="Optional glob filter when scanning directories (e.g. '*.py')."),
+        ] = None,
+        max_files: Annotated[
+            int,
+            Field(description="Max files scanned in directory RepoMap mode (capped at 120)."),
+        ] = 40,
+        include_references: Annotated[
+            bool,
+            Field(description="Also list call-site references when `symbol` is provided."),
+        ] = False,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
         """Extract AST/structural symbol outlines for a file/directory RepoMap, or pass `symbol` (and optional `include_references=True`) to jump to definitions and call sites across the workspace."""
         return _run_safe(
             "code_outline",
@@ -325,11 +477,23 @@ def build_mcp_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def code_diagnostics(
-        path: str = ".",
-        linter: Literal["auto", "syntax", "ruff", "pyright", "mypy", "tsc", "cargo", "go"] = "auto",
-        max_diagnostics: int = 60,
-        session_id: str = "default",
-    ) -> str:
+        path: Annotated[
+            str,
+            Field(description="File or directory path to analyze."),
+        ] = ".",
+        linter: Annotated[
+            Literal["auto", "syntax", "ruff", "pyright", "mypy", "tsc", "cargo", "go"],
+            Field(description="Specific checker or 'auto' to run syntax + detected project linters."),
+        ] = "auto",
+        max_diagnostics: Annotated[
+            int,
+            Field(description="Max diagnostics returned (capped at 300)."),
+        ] = 60,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
         """Run structured IDE code diagnostics and static analysis (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) across local or Remote-SSH workspaces."""
         return _run_safe(
             "code_diagnostics",
@@ -342,18 +506,56 @@ def build_mcp_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def grep_search(
-        query: str,
-        path: str = ".",
-        is_regex: bool = True,
-        case_sensitive: bool = True,
-        include_glob: str | None = None,
-        exclude_glob: str | None = None,
-        context_lines: int = 0,
-        files_only: bool = False,
-        max_results: int = 80,
-        session_id: str = "default",
-    ) -> str:
-        """Search code via ripgrep (`rg`) or multi-encoding Python fallback. Set `context_lines=2` to see surrounding lines in one call, or `files_only=True` for per-file match counts."""
+        query: Annotated[
+            str,
+            Field(description="Regex pattern (default) or literal string (when is_regex=False)."),
+        ],
+        path: Annotated[
+            str,
+            Field(description="File or directory scope to search."),
+        ] = ".",
+        is_regex: Annotated[
+            bool,
+            Field(description="Treat query as regex (True) or fixed literal text (False)."),
+        ] = True,
+        case_sensitive: Annotated[
+            bool,
+            Field(description="Case-sensitive matching when True."),
+        ] = True,
+        word_match: Annotated[
+            bool,
+            Field(description="Match whole words only (`-w` / `\\b...\\b`)."),
+        ] = False,
+        include_glob: Annotated[
+            str | None,
+            Field(description="Only search matching files (e.g. '*.py', 'src/**/*.ts')."),
+        ] = None,
+        exclude_glob: Annotated[
+            str | None,
+            Field(description="Exclude matching files/globs (e.g. '*.lock', 'tests/**')."),
+        ] = None,
+        context_lines: Annotated[
+            int,
+            Field(description="Surrounding before/after lines per match (0-10)."),
+        ] = 0,
+        files_only: Annotated[
+            bool,
+            Field(description="Return per-file match counts instead of matching lines."),
+        ] = False,
+        max_results: Annotated[
+            int,
+            Field(description="Max matches/files per page (capped at 300)."),
+        ] = 80,
+        offset: Annotated[
+            int,
+            Field(description="Skip first N matches/files for pagination when truncated=true."),
+        ] = 0,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Search code via ripgrep (`rg`) or multi-encoding Python fallback. Supports `word_match=True`, `offset` pagination, `context_lines=2`, and `files_only=True` counts."""
         return _run_safe(
             "grep_search",
             engine.grep_search,
@@ -361,25 +563,48 @@ def build_mcp_server(
             path=path,
             is_regex=is_regex,
             case_sensitive=case_sensitive,
+            word_match=word_match,
             include_glob=include_glob,
             exclude_glob=exclude_glob,
             context_lines=context_lines,
             files_only=files_only,
             max_results=max_results,
+            offset=offset,
             session_id=session_id,
         )
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def find_files(
-        pattern: str = "*",
-        path: str = ".",
-        exclude_pattern: str | None = None,
-        sort_by: Literal["path", "mtime"] = "path",
-        max_results: int = 200,
-        respect_gitignore: bool = True,
-        session_id: str = "default",
-    ) -> str:
-        """Find workspace files matching glob `pattern` (supports recursive `**/`, `{a,b}` braces, `exclude_pattern`, gitignore filtering, and `sort_by='mtime'`). Respects `.gitignore` rules automatically when `respect_gitignore=True`."""
+        pattern: Annotated[
+            str,
+            Field(description="Glob pattern supporting `**/`, `{a,b}`, `*`, `?` (default '*')."),
+        ] = "*",
+        path: Annotated[
+            str,
+            Field(description="Base directory inside workspace."),
+        ] = ".",
+        exclude_pattern: Annotated[
+            str | None,
+            Field(description="Optional glob pattern to exclude."),
+        ] = None,
+        sort_by: Annotated[
+            Literal["path", "mtime"],
+            Field(description="Sort alphabetically ('path') or newest-first with size/mtime ('mtime')."),
+        ] = "path",
+        max_results: Annotated[
+            int,
+            Field(description="Max files returned (capped at 1000)."),
+        ] = 200,
+        respect_gitignore: Annotated[
+            bool,
+            Field(description="Respect `.gitignore` rules via git ls-files when True."),
+        ] = True,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Find workspace files matching glob `pattern` (supports recursive `**/`, `{a,b}` braces, `exclude_pattern`, gitignore filtering, and `sort_by='mtime'`)."""
         return _run_safe(
             "find_files",
             engine.find_files,
@@ -394,21 +619,42 @@ def build_mcp_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def git_inspect(
-        subcommand: Literal[
-            "status", "diff", "staged_diff", "log", "show", "branches", "blame", "stash"
+        subcommand: Annotated[
+            Literal["status", "diff", "staged_diff", "log", "show", "branches", "blame", "stash"],
+            Field(description="Read-only Git query subcommand."),
         ] = "status",
-        target: str | None = None,
-        start_line: int | None = None,
-        end_line: int | None = None,
-        max_lines: int = 300,
-        session_id: str = "default",
-    ) -> str:
-        """Run read-only Git inspections (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) — works even in 'architect' mode."""
+        target: Annotated[
+            str | None,
+            Field(description="Optional file path, commit ref, or rev range (e.g. 'HEAD~3..HEAD', 'src/app.py')."),
+        ] = None,
+        stat_only: Annotated[
+            bool,
+            Field(description="Emit compact `--stat` summary for diff/staged_diff/show/log instead of full patches."),
+        ] = False,
+        start_line: Annotated[
+            int | None,
+            Field(description="1-indexed start line for output pagination (or blame line range start)."),
+        ] = None,
+        end_line: Annotated[
+            int | None,
+            Field(description="Inclusive end line for pagination (or blame line range end)."),
+        ] = None,
+        max_lines: Annotated[
+            int,
+            Field(description="Max output lines per call (20-1000)."),
+        ] = 300,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Run read-only Git inspections (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`) with `stat_only=True`, rev/range targets, and line pagination — works even in 'architect' mode."""
         return _run_safe(
             "git_inspect",
             engine.git_inspect,
             subcommand=subcommand,
             target=target,
+            stat_only=stat_only,
             start_line=start_line,
             end_line=end_line,
             max_lines=max_lines,
@@ -421,15 +667,39 @@ def build_mcp_server(
 
     @mcp.tool(annotations=SURGICAL_EDIT_ANNOTATIONS)
     def edit_file(
-        path: str,
-        old_text: str | None = None,
-        new_text: str | None = None,
-        replace_all: bool = False,
-        edits: list[dict[str, Any]] | None = None,
-        cell_index: int | None = None,
-        dry_run: bool = False,
-        session_id: str = "default",
-    ) -> str:
+        path: Annotated[
+            str,
+            Field(description="Workspace-relative path of an existing file (must be read first in this session)."),
+        ],
+        old_text: Annotated[
+            str | None,
+            Field(description="Single-hunk existing text block to replace (omit when using `edits`)."),
+        ] = None,
+        new_text: Annotated[
+            str | None,
+            Field(description="Single-hunk replacement text (omit when using `edits`)."),
+        ] = None,
+        replace_all: Annotated[
+            bool,
+            Field(description="Replace every occurrence of `old_text` in single-hunk mode."),
+        ] = False,
+        edits: Annotated[
+            list[EditHunkSpec] | None,
+            Field(description="Ordered multi-hunk edits: list of {old_text, new_text, replace_all?, anchor?, cell_index?}."),
+        ] = None,
+        cell_index: Annotated[
+            int | None,
+            Field(description="0-based cell index when editing `.ipynb` Jupyter Notebooks."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="Preview diff & syntax check without writing to disk."),
+        ] = False,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
         """Surgically edit an existing file or Jupyter Notebook cell using 4-tier adaptive matching while preserving BOM, encoding, CRLF/LF, and notebook cell outputs."""
         return _run_safe(
             "edit_file",
@@ -446,12 +716,24 @@ def build_mcp_server(
 
     @mcp.tool(annotations=SURGICAL_EDIT_ANNOTATIONS)
     def apply_patch(
-        patch_text: str | None = None,
-        operations: list[dict[str, Any]] | None = None,
-        dry_run: bool = False,
-        session_id: str = "default",
-    ) -> str:
-        """Apply an atomic multi-file patch transaction with automatic rollback on failure. Accepts Codex V4A `patch_text` ('*** Begin Patch' ... '*** End Patch'), standard Unified Git Diff ('--- a/...' / '+++ b/...'), OR structured `operations`."""
+        patch_text: Annotated[
+            str | None,
+            Field(description="Codex V4A (`*** Begin Patch ... *** End Patch`) OR Unified Git Diff (`--- a/...` / `+++ b/...`)."),
+        ] = None,
+        operations: Annotated[
+            list[PatchOperationSpec] | None,
+            Field(description="Structured multi-file ops: list of {op, path, content?, edits?, old_text?, new_text?, src?, dst?}."),
+        ] = None,
+        dry_run: Annotated[
+            bool,
+            Field(description="Validate & preview diff without touching disk."),
+        ] = False,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Apply an atomic multi-file patch transaction with automatic rollback on failure. Accepts Codex V4A `patch_text`, standard Unified Git Diff, OR structured `operations`."""
         return _run_safe(
             "apply_patch",
             engine.apply_patch,
@@ -463,13 +745,31 @@ def build_mcp_server(
 
     @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
     def write_file(
-        path: str,
-        content: str,
-        overwrite: bool = False,
-        append: bool = False,
-        line_ending: Literal["auto", "lf", "crlf"] = "auto",
-        session_id: str = "default",
-    ) -> str:
+        path: Annotated[
+            str,
+            Field(description="Workspace-relative destination path."),
+        ],
+        content: Annotated[
+            str,
+            Field(description="Full text content to write or append."),
+        ],
+        overwrite: Annotated[
+            bool,
+            Field(description="Required to replace an existing file (must read file first)."),
+        ] = False,
+        append: Annotated[
+            bool,
+            Field(description="Append to end of file instead of replacing."),
+        ] = False,
+        line_ending: Annotated[
+            Literal["auto", "lf", "crlf"],
+            Field(description="Line ending mode ('auto' preserves existing style)."),
+        ] = "auto",
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
         """Create a new file, or overwrite/append to an existing file atomically inside the workspace."""
         return _run_safe(
             "write_file",
@@ -484,16 +784,36 @@ def build_mcp_server(
 
     @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
     def fs_manage(
-        action: Literal[
-            "stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"
+        action: Annotated[
+            Literal["stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"],
+            Field(description="Operation: stat, mkdir, copy, move, delete, upload, download, checkpoints, or undo."),
         ],
-        path: str = ".",
-        dst: str | None = None,
-        recursive: bool = False,
-        overwrite: bool = False,
-        session_id: str = "default",
-    ) -> str:
-        """Perform safe filesystem structure operations (`stat`, `mkdir`, `copy`, `move`, `delete`), cross-host SSH transfers (`upload`, `download`), and IDE edit checkpoint rewinds (`checkpoints`, `undo`)."""
+        path: Annotated[
+            str,
+            Field(description="Source or target path (supports `ssh://<host>/<path>` for cross-host copy/upload/download)."),
+        ] = ".",
+        dst: Annotated[
+            str | None,
+            Field(description="Destination path (required for copy, move, upload, download)."),
+        ] = None,
+        recursive: Annotated[
+            bool,
+            Field(description="Required when copying, transferring, or deleting non-empty directories."),
+        ] = False,
+        overwrite: Annotated[
+            bool,
+            Field(description="Allow replacing an existing destination in copy/move/upload/download."),
+        ] = False,
+        checkpoint_id: Annotated[
+            str | None,
+            Field(description="Target checkpoint ID (e.g. 'cp_0002') when action='undo' (defaults to latest checkpoint)."),
+        ] = None,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Perform safe filesystem operations (`stat`, `mkdir`, `copy`, `move`, `delete`), cross-host SSH transfers (`upload`, `download`, remote-to-remote `copy`), and IDE checkpoint rewinds (`checkpoints`, `undo` with optional `checkpoint_id`)."""
         return _run_safe(
             "fs_manage",
             engine.fs_manage,
@@ -502,25 +822,54 @@ def build_mcp_server(
             dst=dst,
             recursive=recursive,
             overwrite=overwrite,
+            checkpoint_id=checkpoint_id,
             session_id=session_id,
         )
 
     # ------------------------------------------------------------------
-    # Multi-Shell PTY Terminal, Task Supervisor & Checklist (3 + 1 tools)
+    # Multi-Shell PTY Terminal, Task Supervisor & Long-Horizon Mission (3 tools)
     # ------------------------------------------------------------------
 
     @mcp.tool(annotations=TERMINAL_EXEC_ANNOTATIONS)
     def execute_bash(
-        command: str,
-        cwd: str | None = None,
-        wait_ms_before_async: int = 5000,
-        shell: Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"] = "auto",
-        strip_ansi: bool = True,
-        max_output_chars: int = 24000,
-        ssh_target: str | None = None,
-        session_id: str = "default",
-    ) -> str:
-        """Execute a command in local POSIX PTY/ConPTY or on a Remote-SSH host via `ssh_target` with tail-priority truncation and background task supervision. Preserves bottom 80% error tail on long outputs, spills full logs to `.harness/tmp/cmd_*.log`, and backgrounds automatically after `wait_ms_before_async`."""
+        command: Annotated[
+            str,
+            Field(description="Shell command to execute."),
+        ],
+        cwd: Annotated[
+            str | None,
+            Field(description="Optional working directory override (defaults to session cwd)."),
+        ] = None,
+        wait_ms_before_async: Annotated[
+            int,
+            Field(description="Sync wait before auto-backgrounding (ms; default 8000, hard-capped at 12000 for MCP safety)."),
+        ] = TIMEOUTS.default_sync_exec_wait_ms,
+        shell: Annotated[
+            Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"],
+            Field(description="Shell flavor ('auto' picks OS default; use 'pwsh' for Windows tools from WSL2)."),
+        ] = "auto",
+        env: Annotated[
+            list[str] | None,
+            Field(description="Per-call env overrides: `['KEY=VAL']` to set, `['KEY=']` to unset."),
+        ] = None,
+        strip_ansi: Annotated[
+            bool,
+            Field(description="Strip ANSI escapes and collapse `\\r` progress-bar overwrites when True."),
+        ] = True,
+        max_output_chars: Annotated[
+            int,
+            Field(description="Max inline output chars before tail-priority truncation + spill log (2000-120000)."),
+        ] = LIMITS.default_terminal_output_chars,
+        ssh_target: Annotated[
+            str | None,
+            Field(description="Optional one-off SSH host alias or `ssh://host/path` without switching session workspace."),
+        ] = None,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Execute a command in local POSIX PTY/ConPTY or on a Remote-SSH host with optional per-call `env`, tail-priority truncation, progress-bar collapsing, spill logs, and automatic backgrounding."""
         return _run_safe(
             "execute_bash",
             engine.execute_bash,
@@ -528,6 +877,7 @@ def build_mcp_server(
             cwd=cwd,
             wait_ms_before_async=wait_ms_before_async,
             shell=shell,
+            env=env,
             strip_ansi=strip_ansi,
             max_output_chars=max_output_chars,
             ssh_target=ssh_target,
@@ -536,15 +886,43 @@ def build_mcp_server(
 
     @mcp.tool(annotations=TASK_CONTROL_ANNOTATIONS)
     def manage_task(
-        action: Literal["list", "status", "wait", "send_input", "kill", "prune"],
-        task_id: str | None = None,
-        input_text: str | None = None,
-        control_key: Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None = None,
-        strip_ansi: bool = True,
-        timeout_ms: int = 10000,
-        until_regex: str | None = None,
-        session_id: str = "default",
-    ) -> str:
+        action: Annotated[
+            Literal["list", "status", "wait", "send_input", "kill", "prune"],
+            Field(description="Task control action: list, status, wait, send_input, kill, or prune."),
+        ],
+        task_id: Annotated[
+            str | None,
+            Field(description="Target task_id (comma-separated list allowed for 'wait'; omit on 'wait' to watch all running tasks)."),
+        ] = None,
+        input_text: Annotated[
+            str | None,
+            Field(description="Text written to stdin when action='send_input' (include '\\n' if needed)."),
+        ] = None,
+        control_key: Annotated[
+            Literal["CTRL_C", "CTRL_D", "CTRL_Z", "ENTER", "ESC"] | None,
+            Field(description="Special control key to send when action='send_input'."),
+        ] = None,
+        strip_ansi: Annotated[
+            bool,
+            Field(description="Strip ANSI escapes and collapse `\\r` progress bars when True."),
+        ] = True,
+        timeout_ms: Annotated[
+            int,
+            Field(description="Bounded wait chunk in ms for action='wait' (hard-capped at 12000 for MCP safety)."),
+        ] = 10000,
+        until_regex: Annotated[
+            str | None,
+            Field(description="Optional regex pattern causing action='wait' to wake immediately upon matching new output."),
+        ] = None,
+        max_output_chars: Annotated[
+            int | None,
+            Field(description="Optional cap on output chars returned by 'status' or 'wait' (spills full log if exceeded)."),
+        ] = None,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot (pass '*' on list/wait/prune to span all sessions)."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
         """Supervise background terminal tasks via `list`, `status`, MCP-safe bounded `wait` (<=12s with optional `until_regex`), `send_input` (stdin/Ctrl-C), `kill` (process tree), or `prune`."""
         return _run_safe(
             "manage_task",
@@ -556,42 +934,97 @@ def build_mcp_server(
             strip_ansi=strip_ansi,
             timeout_ms=timeout_ms,
             until_regex=until_regex,
+            max_output_chars=max_output_chars,
             session_id=session_id,
         )
 
     @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
     def mission_control(
-        action: Literal[
-            "init",
-            "status",
-            "update",
-            "verify",
-            "run_pipeline",
-            "stop_pipeline",
-            "add_dead_end",
-            "timer_set",
-            "timer_cancel",
-            "clear",
+        action: Annotated[
+            Literal[
+                "init",
+                "status",
+                "update",
+                "verify",
+                "run_pipeline",
+                "stop_pipeline",
+                "add_dead_end",
+                "timer_set",
+                "timer_cancel",
+                "clear",
+            ],
+            Field(description="Mission action: init/status/update/verify/clear, run_pipeline/stop_pipeline, add_dead_end, or timer_set/timer_cancel."),
         ] = "status",
-        goal: str | None = None,
-        milestones: list[Any] | None = None,
-        milestone_id: str | None = None,
-        milestone_status: Literal["pending", "in_progress", "blocked", "completed", "skipped"] | None = None,
-        run_cmd: str | None = None,
-        verify_cmd: str | None = None,
-        expect_files: list[str] | None = None,
-        max_retries: int | None = None,
-        note: str | None = None,
-        timebox_minutes: float | None = None,
-        max_stall_calls: int | None = None,
-        timer_id: str | None = None,
-        label: str | None = None,
-        delay_sec: float | None = None,
-        interval_sec: float | None = None,
-        watch_task_id: str | None = None,
-        session_id: str = "default",
-    ) -> str:
-        """Manage persistent long-horizon coding missions, unattended deterministic multi-stage pipelines (`run_pipeline`), executable acceptance gates (`verify_cmd`), dead-end ledgers, and watchdog timers. Persists state in `.harness/mission.json` with zero local coding CLI dependency and surfaces pipeline status, due timers, background task completions, and stall alerts automatically via `[MISSION HUD]`."""
+        goal: Annotated[
+            str | None,
+            Field(description="[init] High-level mission objective."),
+        ] = None,
+        milestones: Annotated[
+            list[MilestoneSpec | str] | None,
+            Field(description="[init] Ordered stages: list of {id, title, run_cmd?, verify_cmd?, expect_files?, max_retries?, note?} or title strings."),
+        ] = None,
+        milestone_id: Annotated[
+            str | None,
+            Field(description="[update/verify/add_dead_end] Target milestone ID (e.g. 'm1')."),
+        ] = None,
+        milestone_status: Annotated[
+            Literal["pending", "in_progress", "blocked", "completed", "skipped"] | None,
+            Field(description="[update] New milestone state ('completed' runs verify_cmd/expect_files gates first)."),
+        ] = None,
+        run_cmd: Annotated[
+            str | None,
+            Field(description="[update] Set/replace stage shell command executed by `run_pipeline`."),
+        ] = None,
+        verify_cmd: Annotated[
+            str | None,
+            Field(description="[update/verify] Set/override acceptance gate shell command."),
+        ] = None,
+        expect_files: Annotated[
+            list[str] | None,
+            Field(description="[update] Required output file paths for verification gate."),
+        ] = None,
+        max_retries: Annotated[
+            int | None,
+            Field(description="[update] Max automatic pipeline retries (0-10) for this milestone."),
+        ] = None,
+        note: Annotated[
+            str | None,
+            Field(description="[update/add_dead_end] Progress note or failed-approach lesson to record."),
+        ] = None,
+        timebox_minutes: Annotated[
+            float | None,
+            Field(description="[init/run_pipeline] Max runtime budget in minutes."),
+        ] = None,
+        max_stall_calls: Annotated[
+            int | None,
+            Field(description="[init] Tool-call threshold without milestone progress before `[MISSION HUD]` stall alert."),
+        ] = None,
+        timer_id: Annotated[
+            str | None,
+            Field(description="[timer_cancel] Timer ID to cancel."),
+        ] = None,
+        label: Annotated[
+            str | None,
+            Field(description="[timer_set] Human-readable reminder label surfaced in `[MISSION HUD]`."),
+        ] = None,
+        delay_sec: Annotated[
+            float | None,
+            Field(description="[timer_set] One-shot delay in seconds before firing."),
+        ] = None,
+        interval_sec: Annotated[
+            float | None,
+            Field(description="[timer_set] Recurring check-in interval in seconds."),
+        ] = None,
+        watch_task_id: Annotated[
+            str | None,
+            Field(description="[timer_set] Background task_id whose exit triggers this watchdog."),
+        ] = None,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Manage persistent long-horizon coding missions, unattended deterministic multi-stage pipelines (`run_pipeline`), executable acceptance gates (`verify_cmd`), dead-end ledgers, and watchdog timers. Persists state in `.harness/mission.json` with zero local coding CLI dependency and surfaces alerts automatically via `[MISSION HUD]`."""
         return _run_safe(
             "mission_control",
             engine.mission_control,
@@ -624,7 +1057,7 @@ def create_http_asgi_app(
     url_secret: str | None = None,
     node_name: str | None = None,
     stateless_http: bool = True,
-) -> str:
+) -> HarnessSecurityMiddleware:
     if hasattr(mcp, "http_app"):
         kwargs: dict[str, Any] = {"path": "/mcp"}
         try:
@@ -654,27 +1087,30 @@ def create_http_asgi_app(
     )
 
 
-_UNSAFE_GUI_DEFAULT_CWDS = {
-    "/",
-    "c:\\windows",
-    "c:\\windows\\system32",
-    "c:/windows",
-    "c:/windows/system32",
-}
+_UNSAFE_GUI_DEFAULT_CWDS = UNSAFE_GUI_DEFAULT_CWDS
 
 
-def _read_repo_dotenv_workspace(dotenv_path: Path | None = None) -> str:
+def _read_dotenv_map(dotenv_path: Path | None = None) -> dict[str, str]:
     env_p = dotenv_path or (Path(__file__).resolve().parent.parent.parent / ".env")
     if not env_p.is_file():
-        return ""
+        return {}
+    out: dict[str, str] = {}
     try:
         for raw_ln in env_p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
             ln = raw_ln.strip()
-            if ln and not ln.startswith("#") and ln.startswith("HARNESS_WORKSPACE="):
-                return ln.split("=", 1)[1].strip().strip('"').strip("'")
+            if not ln or ln.startswith("#") or "=" not in ln:
+                continue
+            k, v = ln.split("=", 1)
+            key = k.strip()
+            if key:
+                out[key] = v.strip().strip('"').strip("'")
     except OSError:
         pass
-    return ""
+    return out
+
+
+def _read_repo_dotenv_workspace(dotenv_path: Path | None = None) -> str:
+    return _read_dotenv_map(dotenv_path).get("HARNESS_WORKSPACE", "")
 
 
 def resolve_default_workspace(
@@ -721,55 +1157,77 @@ def resolve_default_workspace(
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    # Pre-scan optional `--env-file` so stdio launchers (e.g. Gemini for macOS `~/.local/bin/...`)
+    # dynamically track `.env` changes (`HARNESS_ANNOTATION_PROFILE`, `HARNESS_MODE`, etc.) without stale baked flags.
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", default=None)
+    pre_ns, _ = pre.parse_known_args(argv)
+    dotenv_path = Path(pre_ns.env_file).expanduser().resolve() if pre_ns.env_file else None
+    dotenv_map = _read_dotenv_map(dotenv_path) if dotenv_path is not None else {}
+
+    def _cfg(key: str, default: str | None = None) -> str | None:
+        ev = os.environ.get(key)
+        if ev is not None and ev != "":
+            return ev
+        dv = dotenv_map.get(key)
+        if dv is not None and dv != "":
+            return dv
+        return default
+
     parser = argparse.ArgumentParser(
         description=f"Local Coding Harness MCP Server v{HARNESS_VERSION} (Windows / WSL2 / Linux / macOS)"
     )
     parser.add_argument(
+        "--env-file",
+        default=None,
+        help="Optional .env file to load runtime defaults dynamically (CLI flags and process env take precedence)",
+    )
+    parser.add_argument(
         "--workspace",
         default=None,
-        help="Workspace directory, 'ssh://<host>/<path>' URI, or 'auto' to follow client cwd / Gemini macOS Task Folders chip",
+        help="Workspace directory, 'ssh://<host>/<path>' URI, 'env' (.env HARNESS_WORKSPACE), or 'auto' to follow client cwd",
     )
     parser.add_argument(
         "--node-name",
-        default=os.environ.get("HARNESS_NODE_NAME"),
+        default=_cfg("HARNESS_NODE_NAME"),
         help="Human-readable machine identifier for multi-node deployments",
     )
     parser.add_argument(
         "--mode",
         choices=["architect", "code_writer", "full"],
-        default=os.environ.get("HARNESS_MODE", "code_writer"),
+        default=_cfg("HARNESS_MODE", "code_writer"),
         help="Initial permission mode (default: code_writer)",
     )
     parser.add_argument(
         "--transport",
         choices=["http", "stdio"],
-        default=os.environ.get("HARNESS_TRANSPORT", "http"),
+        default=_cfg("HARNESS_TRANSPORT", "http"),
         help="MCP transport: 'http' (Streamable HTTP) or 'stdio' (local CLI)",
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("HARNESS_HOST", "127.0.0.1"),
-        help="Bind host for HTTP mode (default: 127.0.0.1)",
+        default=_cfg("HARNESS_HOST", NAMING.default_host),
+        help=f"Bind host for HTTP mode (default: {NAMING.default_host})",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("HARNESS_PORT", "8765")),
-        help="Bind port for HTTP mode (default: 8765)",
+        default=int(_cfg("HARNESS_PORT", str(NAMING.default_port)) or str(NAMING.default_port)),
+        help=f"Bind port for HTTP mode (default: {NAMING.default_port})",
     )
     parser.add_argument(
         "--auth-token",
-        default=os.environ.get("HARNESS_AUTH_TOKEN"),
+        default=_cfg("HARNESS_AUTH_TOKEN"),
         help="Optional Bearer token required in Authorization header",
     )
     parser.add_argument(
         "--url-secret",
-        default=os.environ.get("HARNESS_URL_SECRET"),
+        default=_cfg("HARNESS_URL_SECRET"),
         help="Optional secret URL prefix `/<url-secret>/mcp` for connectors without custom headers",
     )
     parser.add_argument(
         "--shell",
-        default=os.environ.get("HARNESS_SHELL"),
+        default=_cfg("HARNESS_SHELL"),
         help="Override default shell executable path (e.g. pwsh.exe, /bin/zsh, /bin/bash)",
     )
     parser.add_argument(
@@ -777,7 +1235,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=["compact", "json"],
         default=(
             "json"
-            if os.environ.get("HARNESS_OUTPUT_FORMAT", "compact").strip().lower() == "json"
+            if (_cfg("HARNESS_OUTPUT_FORMAT", "compact") or "compact").strip().lower() == "json"
             else "compact"
         ),
         help="Tool response format: 'compact' (unescaped token-lean views, default) or 'json'",
@@ -787,11 +1245,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=list(ANNOTATION_PROFILES),
         default=(
             "trusted"
-            if os.environ.get("HARNESS_ANNOTATION_PROFILE", "standard").strip().lower() == "trusted"
+            if (_cfg("HARNESS_ANNOTATION_PROFILE", "standard") or "standard").strip().lower() == "trusted"
             else "standard"
         ),
         help=(
-            "MCP ToolAnnotations profile: 'standard' (readOnlyHint=True on 7 read tools only, default) "
+            "MCP ToolAnnotations profile: 'standard' (readOnlyHint=True on 8 read tools only, default) "
             "or 'trusted' (emit auto-approve annotations on all tools for clients without a server trust toggle; "
             "server-side mode/path/lock sandboxes remain strictly enforced)"
         ),
@@ -799,7 +1257,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--allow-outside-workspace",
         action="store_true",
-        default=os.environ.get("HARNESS_ALLOW_OUTSIDE_WORKSPACE", "").lower() == "true",
+        default=(_cfg("HARNESS_ALLOW_OUTSIDE_WORKSPACE", "") or "").lower() == "true",
         help="Disable strict workspace path jail (not recommended for public tunnels)",
     )
     parser.add_argument(
@@ -811,12 +1269,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--stateful-http",
         action="store_true",
-        default=os.environ.get("HARNESS_STATELESS_HTTP", "true").strip().lower()
+        default=(_cfg("HARNESS_STATELESS_HTTP", "true") or "true").strip().lower()
         in ("0", "false", "no"),
         help="Use stateful MCP HTTP session IDs instead of stateless Streamable HTTP (default: stateless)",
     )
     parsed = parser.parse_args(argv)
-    parsed.workspace = resolve_default_workspace(parsed.workspace)
+    parsed.workspace = resolve_default_workspace(
+        parsed.workspace,
+        env_workspace=_cfg("HARNESS_WORKSPACE") if dotenv_path is not None else None,
+        dotenv_path=dotenv_path,
+    )
     return parsed
 
 
@@ -839,12 +1301,17 @@ def main() -> None:
         )
         sys.exit(2)
 
+    store_path = default_session_store_path(
+        args.node_name or platform.node() or "",
+        args.port if args.transport == "http" else None,
+    )
     engine = CodingHarnessEngine(
         workspace_root=args.workspace,
         default_mode=args.mode,
         allow_outside_workspace=args.allow_outside_workspace,
         default_shell=args.shell,
         node_name=args.node_name,
+        session_store_path=store_path,
     )
     mcp = build_mcp_server(
         engine,

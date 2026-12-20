@@ -17,14 +17,14 @@ description: Operate the user's local workstation (Linux, WSL2, Windows, macOS) 
 
 ## 2. Navigate & Read Efficiently (`code_outline`, `grep_search`, `find_files`, `view_file`, `read_files`)
 - Jump to class/function definitions and call sites in one call with `code_outline(symbol="ClassName", include_references=True)` (use `symbol="ClassName."` to list class members), or map unfamiliar directories with `code_outline(path="src")`.
-- Batch slice reads in a single round-trip via `read_files(["src/a.py:40-120", "paper.pdf#page=1-5", "exp.ipynb:1-60"])`.
-- `view_file` and `read_files` natively parse `.pdf` (`#page=1-5`), `.pptx` (`#slide=1-10`), `.docx` (`#para=1-60`), and `.xlsx` (`#sheet=1` or `#sheet=Name`) inside an OS-killed `2.8s` subprocess timeout sandbox (making 20s MCP client timeouts impossible), render clean `.ipynb` cells, return multimodal `ImageContent` for images, and support `stat_only=True`.
+- Batch slice reads in a single round-trip via `read_files(["src/a.py:40-120", "app.log:-80", "paper.pdf#page=1-5", "exp.ipynb:1-60"])`; `view_file` also supports inline slices (`path:10-80`, `path:-80`) and negative tail offsets (`start_line=-80`) with O(tail) reverse seek on huge logs. Use `grep_search(word_match=True, offset=N)` for exact-word & paginated searches, and `git_inspect(subcommand="diff", stat_only=True)` for quick change summaries.
+- `view_file` and `read_files` natively parse `.pdf` (`#page=1-5`), `.pptx` (`#slide=1-10`), `.docx` (`#para=1-60`), and `.xlsx` (`#sheet=1` or `#sheet=Name`) inside an OS-killed `2.8s` subprocess timeout sandbox (making 20s MCP client timeouts impossible), render clean `.ipynb` cells, return multimodal `ImageContent` for images (auto-downscaling oversized >5 MB images when Pillow is installed), and support `stat_only=True`.
 
 ## 3. Edit Safely, Diagnose Immediately & Rewind When Needed
 - Always read an existing file (`view_file` or `read_files`) in the same `session_id` before editing or overwriting it.
 - Prefer `edit_file` (4-tier adaptive matching + surgical `.ipynb` `cell_index` editing) for single-file changes, and `apply_patch` (Codex V4A `*** Begin Patch` or Unified Git Diff) for atomic multi-file changes.
 - Check any instant `syntax_diagnostics` attached to write/edit outputs, and run `code_diagnostics(path="...")` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) after non-trivial edits.
-- Every file edit/write/patch/single-file delete records a session checkpoint (`cp_0001`...); inspect with `fs_manage(action="checkpoints", path=".")` or rewind cleanly via `fs_manage(action="undo", path=".")` without dirtying Git history.
+- Every file edit/write/patch/single-file delete records a disk-backed session checkpoint (`cp_0001`...) that survives restarts; inspect recent checkpoints in `harness_init` or `fs_manage(action="checkpoints")`, and rewind cleanly via `fs_manage(action="undo", checkpoint_id="cp_...")` without dirtying Git history.
 
 ## 4. Sustain Long-Horizon Work Without Any Local Coding CLI (`mission_control`, `manage_task`)
 You (the Web AI) are the sole reasoning brain — never spawn or depend on local coding CLIs (`claude`, `codex`, `gemini` CLI), which may be unavailable or out of quota. Drive long-horizon tasks through three pure Web + deterministic Python mechanisms:

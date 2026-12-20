@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import difflib
+import io
 import json
+from pathlib import Path
 import struct
 from typing import Any
 
+from .config import LIMITS
 from .exceptions import HarnessError
 from .patcher import apply_adaptive_hunk, closest_line_hint
 
@@ -17,7 +20,7 @@ IMAGE_MIME_BY_EXT: dict[str, str] = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
-MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB inline multimodal cap
+MAX_INLINE_IMAGE_BYTES = LIMITS.max_inline_image_bytes
 
 
 def parse_image_dimensions(raw: bytes, mime_type: str) -> tuple[int, int] | None:
@@ -71,6 +74,54 @@ def parse_image_dimensions(raw: bytes, mime_type: str) -> tuple[int, int] | None
                     h, w = struct.unpack(">HH", raw[idx + 3 : idx + 7])
                     return int(w), int(h)
                 idx += seg_len
+    except Exception:
+        return None
+    return None
+
+
+def downscale_oversized_image(
+    source: Path | bytes,
+    mime_type: str,
+    *,
+    max_edge: int = LIMITS.image_downscale_max_edge,
+    target_bytes: int = LIMITS.image_downscale_target_bytes,
+    max_source_bytes: int = 40 * 1024 * 1024,
+) -> tuple[bytes, str, tuple[int, int]] | None:
+    """Optionally downscale oversized images (>5 MB) via Pillow so Web LLMs can still inspect them visually.
+
+    Gracefully returns `None` when Pillow is not installed or the image cannot be decoded safely.
+    """
+    try:
+        from PIL import Image  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        if isinstance(source, Path):
+            if source.stat().st_size > max_source_bytes:
+                return None
+            img = Image.open(source)
+        else:
+            if len(source) > max_source_bytes:
+                return None
+            img = Image.open(io.BytesIO(source))
+        with img:
+            img.thumbnail((max_edge, max_edge))
+            new_dims = (int(img.width), int(img.height))
+            has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
+            # Prefer JPEG (universally supported by Web MCP clients) or PNG/WebP for alpha
+            if has_alpha:
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                rgba = img.convert("RGBA")
+                bg.paste(rgba, mask=rgba.split()[-1])
+                work = bg
+            else:
+                work = img.convert("RGB")
+            for quality in (82, 68, 52):
+                buf = io.BytesIO()
+                work.save(buf, format="JPEG", quality=quality, optimize=True)
+                out_bytes = buf.getvalue()
+                if len(out_bytes) <= min(target_bytes, MAX_INLINE_IMAGE_BYTES):
+                    return out_bytes, "image/jpeg", new_dims
     except Exception:
         return None
     return None

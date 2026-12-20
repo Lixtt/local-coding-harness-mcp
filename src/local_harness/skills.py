@@ -19,30 +19,23 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .config import (
+    GLOBAL_SKILL_SUBDIRS,
+    LIMITS,
+    TIMEOUTS,
+    WORKSPACE_SKILL_SUBDIRS,
+)
 from .exceptions import IS_WINDOWS, HarnessError
 from .platform_utils import format_posix_relpath, is_path_within, strip_windows_unc_prefix
 
-GLOBAL_SKILL_SUBDIRS: tuple[str, ...] = (
-    ".agents/skills",
-    ".claude/skills",
-    ".codex/skills",
-    ".gemini/skills",
-    ".cursor/skills",
-)
-
-WORKSPACE_SKILL_SUBDIRS: tuple[str, ...] = (
-    *GLOBAL_SKILL_SUBDIRS,
-    "skills",
-)
-
 _SKIP_WIN_USERS = {"public", "default", "default user", "all users", "wdagutilityaccount"}
-_MAX_FRONTMATTER_BYTES = 8192
+_MAX_FRONTMATTER_BYTES = LIMITS.max_frontmatter_bytes
 
 _CACHE_LOCK = threading.Lock()
 _WSL_WIN_ENV_CACHE: tuple[float, str, list[Path], list[Path]] | None = None
-_WSL_WIN_CACHE_TTL_SEC = 60.0
+_WSL_WIN_CACHE_TTL_SEC = TIMEOUTS.wsl_env_cache_ttl_sec
 _DISCOVERY_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
-_DISCOVERY_CACHE_TTL_SEC = 15.0
+_DISCOVERY_CACHE_TTL_SEC = TIMEOUTS.skill_cache_ttl_sec
 
 
 def invalidate_skill_cache() -> None:

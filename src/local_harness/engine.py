@@ -1,29 +1,27 @@
-"""Core multi-session Cross-Platform Coding Harness Engine (v0.6.0)."""
+"""Core multi-session Cross-Platform Local & Remote-SSH Coding Harness Engine."""
 
 from __future__ import annotations
 
 import difflib
-import errno
 import hashlib
 import json
 import os
 import platform
 import shutil
 import socket
-import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .checkpoints import CheckpointMixin
+from .config import LIMITS, NAMING, SENSITIVE_ENV_KEY_TOKENS, TIMEOUTS
 from .engine_files import FileOperationsMixin
 from .engine_remote import RemoteIdeAndCheckpointMixin
 from .engine_search_git import SearchAndGitMixin
 from .engine_terminal import TerminalAndTaskMixin
-from .mission import MissionAndTimerMixin
 from .exceptions import (
     HARNESS_VERSION,
     IGNORED_METADATA_FILES,
@@ -34,6 +32,8 @@ from .exceptions import (
     HarnessMode,
     is_ignored_dir_name,
 )
+from .fs_utils import atomic_write_bytes, parse_env_entries
+from .mission import MissionAndTimerMixin
 from .platform_utils import (
     detect_available_shells,
     detect_case_insensitive_fs,
@@ -47,6 +47,7 @@ from .platform_utils import (
     translate_cross_platform_path,
 )
 from .session import FileReadRecord, WorkspaceSession, discover_project_context
+from .session_store import SessionStore
 from .skills import discover_installed_skills, get_user_skill_roots, resolve_skill_virtual_path
 from .ssh_remote import SshRemoteClient, discover_ssh_host_aliases, parse_ssh_workspace_uri
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask
@@ -56,13 +57,14 @@ class CodingHarnessEngine(
     FileOperationsMixin,
     SearchAndGitMixin,
     TerminalAndTaskMixin,
+    CheckpointMixin,
     RemoteIdeAndCheckpointMixin,
     MissionAndTimerMixin,
 ):
     """
     Stateful Local + Remote-SSH (`ssh://`) coding agent IDE harness across Windows, WSL2, Linux,
     and macOS, with per-session isolation, 4-tier adaptive editing, dual-grammar atomic patching,
-    IDE diagnostics, Undo Checkpoints, `@skill:<name>` progressive discovery, and PTY terminals.
+    IDE diagnostics, disk-backed Undo Checkpoints, `@skill:<name>` progressive discovery, and PTY terminals.
     """
 
     def __init__(
@@ -75,14 +77,19 @@ class CodingHarnessEngine(
         default_shell: str | None = None,
         prefer_pipe_backend: bool = False,
         node_name: str | None = None,
-        max_retained_completed_tasks: int = 32,
-        completed_task_ttl_sec: float = 1800.0,
-        max_sessions: int = 32,
+        max_retained_completed_tasks: int = LIMITS.max_retained_completed_tasks,
+        completed_task_ttl_sec: float = LIMITS.completed_task_ttl_sec,
+        max_sessions: int = LIMITS.max_sessions,
         ssh_client: SshRemoteClient | None = None,
+        session_store_path: str | Path | None = None,
     ) -> None:
         enrich_service_path()
         self._state_lock = threading.RLock()
         self.ssh_client = ssh_client or SshRemoteClient()
+        self._session_store = SessionStore(
+            Path(session_store_path).expanduser() if session_store_path else None
+        )
+        self._persisted_sessions: dict[str, dict[str, Any]] = self._session_store.load_all()
         self.is_windows = IS_WINDOWS
         self.is_macos = IS_MACOS
         self.is_wsl, self.wsl_distro = detect_wsl2()
@@ -143,26 +150,56 @@ class CodingHarnessEngine(
                 )
 
         default_sess = WorkspaceSession(
-            session_id="default",
+            session_id=NAMING.default_session_id,
             workspace_root=resolved_ws,
             current_cwd=resolved_ws,
             mode=default_mode,
             case_insensitive_fs=detect_case_insensitive_fs(resolved_ws),
         )
-        self._sessions: dict[str, WorkspaceSession] = {"default": default_sess}
+        # Hydrate read locks & persistent env for default session ONLY if it points to the same workspace
+        saved_def = self._persisted_sessions.get(NAMING.default_session_id)
+        if saved_def and not initial_ssh_ep:
+            saved_ws_str = str(saved_def.get("workspace_root") or "")
+            if saved_ws_str and os.path.normcase(os.path.normpath(saved_ws_str)) == os.path.normcase(
+                os.path.normpath(str(resolved_ws))
+            ):
+                restored_def = SessionStore.hydrate_session(
+                    NAMING.default_session_id,
+                    saved_def,
+                    fallback_ws=resolved_ws,
+                    fallback_mode=default_mode,
+                    detect_ci_fn=detect_case_insensitive_fs,
+                )
+                if restored_def is not None and not restored_def.is_remote:
+                    default_sess.read_records = restored_def.read_records
+                    default_sess.persistent_env = restored_def.persistent_env
+
+        self._sessions: dict[str, WorkspaceSession] = {NAMING.default_session_id: default_sess}
 
         self._tasks: dict[str, BackgroundTask] = {}
         self._tasks_lock = threading.Lock()
         if initial_ssh_ep is not None:
-            self.switch_workspace(str(workspace_root), mode=default_mode, session_id="default")
+            self.switch_workspace(str(workspace_root), mode=default_mode, session_id=NAMING.default_session_id)
 
     # ------------------------------------------------------------------
     # Default-Session Compatibility Properties & Multi-Session Registry
     # ------------------------------------------------------------------
 
+    def _persist_sessions_locked(self) -> None:
+        if self._session_store.enabled:
+            self._session_store.save_all(self._sessions)
+
+    def _persist_sessions(self) -> None:
+        """Snapshot sessions briefly under `_state_lock`, then flush to disk without holding `_state_lock`."""
+        if not self._session_store.enabled:
+            return
+        with self._state_lock:
+            snapshot = self._session_store.serialize_all(self._sessions)
+        self._session_store.write_serialized(snapshot)
+
     def _normalize_session_id(self, session_id: str | None) -> str:
-        s = (session_id or "default").strip()
-        return s if s else "default"
+        s = (session_id or NAMING.default_session_id).strip()
+        return s if s else NAMING.default_session_id
 
     def _get_session(self, session_id: str | None = None) -> WorkspaceSession:
         sid = self._normalize_session_id(session_id)
@@ -171,24 +208,43 @@ class CodingHarnessEngine(
             if sess is None:
                 if len(self._sessions) >= self.max_sessions:
                     evict_candidates = [
-                        (k, v.last_accessed) for k, v in self._sessions.items() if k != "default"
+                        (k, v.last_accessed)
+                        for k, v in self._sessions.items()
+                        if k != NAMING.default_session_id
                     ]
                     if evict_candidates:
                         oldest_key = min(evict_candidates, key=lambda item: item[1])[0]
                         self._sessions.pop(oldest_key, None)
-                def_s = self._sessions["default"]
-                base_ws = def_s.workspace_root
-                sess = WorkspaceSession(
-                    session_id=sid,
-                    workspace_root=base_ws,
-                    current_cwd=base_ws,
-                    mode=self._default_mode_initial,
-                    case_insensitive_fs=detect_case_insensitive_fs(base_ws),
-                    ssh_endpoint=def_s.ssh_endpoint,
-                    remote_workspace_root=def_s.remote_workspace_root,
-                    remote_cwd=def_s.remote_cwd,
+                def_s = self._sessions[NAMING.default_session_id]
+                saved = self._persisted_sessions.get(sid)
+                restored = (
+                    SessionStore.hydrate_session(
+                        sid,
+                        saved,
+                        fallback_ws=def_s.workspace_root,
+                        fallback_mode=self._default_mode_initial,
+                        detect_ci_fn=detect_case_insensitive_fs,
+                    )
+                    if saved
+                    else None
                 )
+                if restored is not None:
+                    sess = restored
+                else:
+                    base_ws = def_s.workspace_root
+                    sess = WorkspaceSession(
+                        session_id=sid,
+                        workspace_root=base_ws,
+                        current_cwd=base_ws,
+                        mode=self._default_mode_initial,
+                        case_insensitive_fs=detect_case_insensitive_fs(base_ws),
+                        ssh_endpoint=def_s.ssh_endpoint,
+                        remote_workspace_root=def_s.remote_workspace_root,
+                        remote_cwd=def_s.remote_cwd,
+                    )
                 self._sessions[sid] = sess
+                if restored is None and sid != NAMING.default_session_id:
+                    self._persist_sessions_locked()
             sess.touch()
             return sess
 
@@ -512,6 +568,8 @@ class CodingHarnessEngine(
         path: Path,
         raw_bytes: bytes,
         session_id: str = "default",
+        *,
+        defer_persist: bool = False,
     ) -> FileReadRecord:
         sess = self._get_session(session_id)
         st = path.stat()
@@ -521,9 +579,15 @@ class CodingHarnessEngine(
             size=st.st_size,
             read_at=time.time(),
         )
-        sess.read_records[self._path_key(path, sess)] = rec
-        if st.st_ino and st.st_dev:
-            sess.inode_records[(st.st_dev, st.st_ino)] = rec
+        snapshot: dict[str, dict[str, Any]] | None = None
+        with self._state_lock:
+            sess.read_records[self._path_key(path, sess)] = rec
+            if st.st_ino and st.st_dev:
+                sess.inode_records[(st.st_dev, st.st_ino)] = rec
+            if not defer_persist and self._session_store.enabled:
+                snapshot = self._session_store.serialize_all(self._sessions)
+        if snapshot is not None:
+            self._session_store.write_serialized(snapshot)
         return rec
 
     def _has_valid_read_lock(self, path: Path, current_bytes: bytes, sess: WorkspaceSession) -> tuple[bool, str | None]:
@@ -550,7 +614,8 @@ class CodingHarnessEngine(
             if current_hash != rec.sha256:
                 return (
                     False,
-                    f"Stale file conflict: '{rel}' changed on disk since you last read it. "
+                    f"Stale file conflict: '{rel}' changed on disk since you last read it "
+                    f"(was {rec.size}B, now {len(current_bytes)}B). "
                     "Call view_file again to inspect the latest contents before editing.",
                 )
         return True, None
@@ -577,52 +642,18 @@ class CodingHarnessEngine(
         replace_fn: Callable[[Path, Path], None] = os.replace,
         max_retries: int = 6,
     ) -> None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        existing_mode: int | None = None
-        if target.exists() and not IS_WINDOWS:
-            existing_mode = stat.S_IMODE(target.stat().st_mode)
-
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        atomic_write_bytes(
+            target,
+            data,
+            replace_fn=replace_fn,
+            max_retries=max_retries,
         )
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            if existing_mode is not None:
-                os.chmod(tmp_path, existing_mode)
-
-            delay = 0.015
-            for attempt in range(max_retries):
-                try:
-                    replace_fn(tmp_path, target)
-                    break
-                except PermissionError:
-                    if attempt == max_retries - 1:
-                        raise
-                    time.sleep(delay)
-                    delay = min(delay * 2.0, 0.25)
-                except OSError as exc:
-                    if exc.errno in (errno.EACCES, errno.EBUSY) and attempt < max_retries - 1:
-                        time.sleep(delay)
-                        delay = min(delay * 2.0, 0.25)
-                        continue
-                    raise
-        except Exception:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
 
     # ------------------------------------------------------------------
     # 1. Workspace, Session & Project Context Initialization
     # ------------------------------------------------------------------
 
-    _SENSITIVE_ENV_KEY_RE = ("SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "PRIVATE_KEY")
+    _SENSITIVE_ENV_KEY_RE = SENSITIVE_ENV_KEY_TOKENS
 
     @classmethod
     def _mask_persistent_env(cls, env_map: dict[str, str]) -> dict[str, str]:
@@ -643,17 +674,27 @@ class CodingHarnessEngine(
         workspace: str | None = None,
         cwd: str | None = None,
         env: list[str] | dict[str, str | None] | None = None,
+        brief: bool | None = None,
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
+        is_state_only_update = (workspace is None) and any(
+            x is not None for x in (mode, allowed_write_subpaths, cwd, env)
+        )
+        eff_brief = bool(brief) if brief is not None else is_state_only_update
+        fresh_remote_probe: dict[str, Any] | None = None
+        state_mutated = False
         with self._state_lock:
             if workspace is not None:
-                self.switch_workspace(
+                sw_res = self.switch_workspace(
                     workspace=workspace,
                     mode=mode,
                     allowed_write_subpaths=allowed_write_subpaths,
                     session_id=sess.session_id,
+                    max_tree_entries=max_tree_entries,
                 )
+                if sw_res.get("is_remote") and sess.remote_probe_cache:
+                    fresh_remote_probe = sess.remote_probe_cache
             elif mode is not None:
                 self.switch_mode(
                     mode=mode,
@@ -668,6 +709,7 @@ class CodingHarnessEngine(
                 )
 
             if cwd is not None:
+                state_mutated = True
                 cleaned_cwd = cwd.strip()
                 if sess.is_remote and sess.ssh_endpoint is not None and sess.remote_workspace_root is not None:
                     if not cleaned_cwd or cleaned_cwd == ".":
@@ -716,38 +758,16 @@ class CodingHarnessEngine(
                     sess.current_cwd = cand_cwd
 
             if env is not None:
-                if isinstance(env, dict):
-                    for k_raw, v_raw in env.items():
-                        k_str = str(k_raw).strip()
-                        if not k_str:
-                            continue
-                        if v_raw is None:
-                            sess.persistent_env.pop(k_str, None)
-                        else:
-                            sess.persistent_env[k_str] = str(v_raw)
-                else:
-                    for entry in env:
-                        item = str(entry).strip()
-                        if not item:
-                            continue
-                        if item.startswith("!") and "=" not in item:
-                            k_unset = item[1:].strip()
-                            if k_unset:
-                                sess.persistent_env.pop(k_unset, None)
-                            continue
-                        if "=" not in item:
-                            raise HarnessError(
-                                f"Invalid env entry {item!r}; expected 'KEY=VALUE' or 'KEY=' to unset."
-                            )
-                        k_part, v_part = item.split("=", 1)
-                        k_str = k_part.strip()
-                        if not k_str:
-                            raise HarnessError(f"Invalid env entry {item!r}: empty variable name.")
-                        if v_part == "":
-                            sess.persistent_env.pop(k_str, None)
-                        else:
-                            sess.persistent_env[k_str] = v_part
+                state_mutated = True
+                env_sets, env_unsets = parse_env_entries(env)
+                for k_unset in env_unsets:
+                    sess.persistent_env.pop(k_unset, None)
+                sess.persistent_env.update(env_sets)
 
+            if state_mutated:
+                self._persist_sessions_locked()
+
+            self._hydrate_checkpoints_locked(sess)
             ws_root = sess.workspace_root
             cur_cwd = sess.current_cwd
             cur_mode = sess.mode
@@ -763,12 +783,53 @@ class CodingHarnessEngine(
             masked_env = self._mask_persistent_env(dict(sess.persistent_env))
             active_sessions = list(self._sessions.keys())
             cp_count = len(sess.checkpoints)
+            recent_cps = [
+                {
+                    "checkpoint_id": cp.checkpoint_id,
+                    "operation": cp.operation,
+                    "files": [f.rel_path for f in cp.entries[:4]],
+                }
+                for cp in sess.checkpoints[-3:][::-1]
+            ]
 
         with self._tasks_lock:
             running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
 
+        if eff_brief:
+            brief_ws = (
+                r_ep.format_uri(r_ws)
+                if (is_remote_sess and r_ep is not None and r_ws is not None)
+                else str(ws_root)
+            )
+            brief_cwd = (
+                r_ep.format_uri(r_cwd or r_ws)
+                if (is_remote_sess and r_ep is not None and r_ws is not None)
+                else str(cur_cwd)
+            )
+            brief_res: dict[str, Any] = {
+                "brief": True,
+                "version": HARNESS_VERSION,
+                "node_name": self.node_name,
+                "is_remote": is_remote_sess,
+                "session_id": sess.session_id,
+                "active_sessions": active_sessions,
+                "active_background_tasks": running_bg,
+                "checkpoints_count": cp_count,
+                "recent_checkpoints": recent_cps,
+                "workspace_root": brief_ws,
+                "current_cwd": brief_cwd,
+                "persistent_env": masked_env,
+                "mode": cur_mode,
+                "allowed_write_subpaths": allowed_subs,
+                "active_mission": self.get_mission_brief(session_id=sess.session_id),
+            }
+            if is_remote_sess and r_ep is not None:
+                brief_res["ssh_target"] = r_ep.authority
+            self._audit("harness_init", {"mode": cur_mode, "brief": True}, session_id=sess.session_id)
+            return brief_res
+
         if is_remote_sess and r_ep is not None and r_ws is not None:
-            probe = self.ssh_client.rpc(
+            probe = fresh_remote_probe or self.ssh_client.rpc(
                 r_ep,
                 {
                     "op": "probe_workspace",
@@ -794,6 +855,7 @@ class CodingHarnessEngine(
                 "active_sessions": active_sessions,
                 "active_background_tasks": running_bg,
                 "checkpoints_count": cp_count,
+                "recent_checkpoints": recent_cps,
                 "workspace_root": r_ep.format_uri(r_ws),
                 "current_cwd": r_ep.format_uri(r_cwd or r_ws),
                 "persistent_env": masked_env,
@@ -826,7 +888,7 @@ class CodingHarnessEngine(
 
         from collections import deque
 
-        max_tree_entries = max(10, min(int(max_tree_entries), 600))
+        max_tree_entries = max(10, min(int(max_tree_entries), LIMITS.max_tree_entries_cap))
         tree_entries: list[str] = []
         truncated = False
         bfs_queue: deque[Path] = deque([ws_root])
@@ -902,6 +964,7 @@ class CodingHarnessEngine(
             "active_sessions": active_sessions,
             "active_background_tasks": running_bg,
             "checkpoints_count": cp_count,
+            "recent_checkpoints": recent_cps,
             "workspace_root": str(ws_root),
             "current_cwd": str(cur_cwd),
             "persistent_env": masked_env,
@@ -950,6 +1013,7 @@ class CodingHarnessEngine(
                 sess.mode = mode
                 sess.allowed_write_subpaths = resolved_subs
                 rel_subs = [self._rel(p, session_id=sess.session_id) for p in resolved_subs]
+            self._persist_sessions_locked()
         self._audit(
             "switch_mode",
             {"new_mode": mode, "allowed_write_subpaths": rel_subs},
@@ -968,6 +1032,7 @@ class CodingHarnessEngine(
         mode: HarnessMode | None = None,
         allowed_write_subpaths: list[str] | None = None,
         session_id: str = "default",
+        max_tree_entries: int = 120,
     ) -> dict[str, Any]:
         if not workspace or not workspace.strip():
             raise HarnessError("`workspace` cannot be empty.")
@@ -979,7 +1044,11 @@ class CodingHarnessEngine(
         if ssh_ep is not None:
             probe = self.ssh_client.rpc(
                 ssh_ep,
-                {"op": "probe_workspace", "remote_path": ssh_ep.remote_path, "max_tree_entries": 40},
+                {
+                    "op": "probe_workspace",
+                    "remote_path": ssh_ep.remote_path,
+                    "max_tree_entries": max(10, min(int(max_tree_entries), LIMITS.max_tree_entries_cap)),
+                },
             )
             real_rws = probe["workspace_root"]
             with self._state_lock:
@@ -988,6 +1057,8 @@ class CodingHarnessEngine(
                 sess.remote_workspace_root = real_rws
                 sess.remote_cwd = real_rws
                 sess.remote_probe_cache = probe
+                sess.checkpoints = []
+                sess.checkpoints_hydrated = False
                 sess.cached_mission = None
                 sess.cached_mission_mtime_ns = -1
                 sess.calls_since_progress = 0
@@ -999,6 +1070,7 @@ class CodingHarnessEngine(
                 ]
                 cur_mode = sess.mode
                 rel_subs = list(sess.remote_allowed_write_subpaths)
+                self._persist_sessions_locked()
             self._audit(
                 "switch_workspace",
                 {
@@ -1045,11 +1117,15 @@ class CodingHarnessEngine(
                 raise HarnessError(f"Workspace path is not a directory: {resolved}")
 
             previous_workspace = sess.display_workspace
+            ws_changed = sess.is_remote or (self._path_key(resolved, sess) != self._path_key(sess.workspace_root, sess))
             sess.ssh_endpoint = None
             sess.remote_workspace_root = None
             sess.remote_cwd = None
             sess.remote_allowed_write_subpaths = []
             sess.remote_probe_cache = {}
+            if ws_changed:
+                sess.checkpoints = []
+                sess.checkpoints_hydrated = False
             sess.cached_mission = None
             sess.cached_mission_mtime_ns = -1
             sess.calls_since_progress = 0
@@ -1075,6 +1151,7 @@ class CodingHarnessEngine(
 
             cur_mode = sess.mode
             rel_subs = [self._rel(s, session_id=sess.session_id) for s in sess.allowed_write_subpaths]
+            self._persist_sessions_locked()
 
         self._audit(
             "switch_workspace",
@@ -1132,7 +1209,7 @@ class CodingHarnessEngine(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=4,
+                timeout=TIMEOUTS.git_quick_timeout_sec,
             )
             if proc.returncode != 0:
                 return {"is_repo": False}

@@ -12,9 +12,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from .config import LIMITS, NAMING, TIMEOUTS
 from .encoding import decode_text_bytes
 from .exceptions import IGNORED_METADATA_FILES, HarnessError, is_ignored_dir_name
+from .fs_utils import compute_line_window
 from .platform_utils import format_posix_relpath, parse_windows_wsl_unc_path, strip_windows_unc_prefix
+
+_SAFE_GIT_REV_RE = re.compile(r"^[A-Za-z0-9._/@^~:{}-]+$")
 
 
 def _compile_smart_glob(pat: str, *, case_insensitive: bool = False) -> tuple[re.Pattern[str], bool]:
@@ -100,16 +104,19 @@ class SearchAndGitMixin:
         path: str = ".",
         is_regex: bool = True,
         case_sensitive: bool = True,
+        word_match: bool = False,
         include_glob: str | None = None,
         exclude_glob: str | None = None,
         context_lines: int = 0,
         files_only: bool = False,
         max_results: int = 80,
+        offset: int = 0,
         session_id: str = "default",
     ) -> dict[str, Any]:
         if not query:
             raise HarnessError("`query` cannot be empty.")
         sess = self._get_session(session_id)
+        eff_offset = max(0, min(int(offset or 0), 10_000))
         if sess.is_remote and not path.strip().startswith("@skill:"):
             return self._remote_grep_search(
                 sess,
@@ -122,12 +129,15 @@ class SearchAndGitMixin:
                 context_lines,
                 files_only,
                 max_results,
+                word_match=word_match,
+                offset=eff_offset,
             )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
         if not search_root.exists():
             raise HarnessError(f"Search path does not exist: {self._rel(search_root, session_id=session_id)}")
-        max_results = max(1, min(int(max_results), 300))
-        ctx = 0 if files_only else max(0, min(int(context_lines or 0), 10))
+        max_results = max(1, min(int(max_results), LIMITS.max_grep_results_cap))
+        target_cap = eff_offset + max_results
+        ctx = 0 if files_only else max(0, min(int(context_lines or 0), LIMITS.max_grep_context_lines))
 
         rg_bin = shutil.which("rg")
         matches: list[dict[str, Any]] = []
@@ -135,10 +145,17 @@ class SearchAndGitMixin:
         truncated = False
 
         if rg_bin is not None:
-            cmd = [rg_bin, "--json", "--line-number", "--color=never"]
+            cmd = [rg_bin, "--json", "--line-number", "--color=never", "--hidden"]
             if not is_regex:
                 cmd.append("--fixed-strings")
-            cmd.extend(["--max-filesize", "4M"])
+            if word_match:
+                cmd.append("--word-regexp")
+            cmd.extend(["--max-filesize", "4M", "--glob", "!.git/**"])
+            # Exclude internal harness metadata dir unless the user explicitly searched inside it
+            rel_search = self._rel(search_root, session_id=session_id)
+            harness_dir = NAMING.harness_dirname
+            if rel_search != harness_dir and not rel_search.startswith(f"{harness_dir}/"):
+                cmd.extend(["--glob", f"!{harness_dir}/**"])
             if not case_sensitive:
                 cmd.append("--ignore-case")
             if ctx > 0:
@@ -150,46 +167,51 @@ class SearchAndGitMixin:
                 cmd.extend(["--glob", f"!{excl}"])
             cmd.extend(["--", query, str(search_root)])
 
-            proc = subprocess.run(
+            per_file_lines: dict[str, dict[int, str]] = {}
+            raw_hits: list[tuple[str, int, str]] = []
+            stopped_early = False
+            deadline = time.monotonic() + TIMEOUTS.grep_rg_timeout_sec
+            stderr_text = ""
+            rc = 0
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=15,
             )
-            if proc.returncode not in (0, 1):
-                detail = (proc.stderr or proc.stdout or "").strip()
-                if not detail:
-                    detail = f"ripgrep exited with status {proc.returncode}"
-                raise HarnessError(f"grep_search failed (rg exit code {proc.returncode}): {detail}")
-
-            if proc.returncode == 0:
-                if files_only:
-                    for raw_line in proc.stdout.splitlines():
-                        try:
-                            evt = json.loads(raw_line)
-                        except json.JSONDecodeError:
-                            continue
-                        if evt.get("type") != "match":
+            try:
+                assert proc.stdout is not None
+                pending_after_file: str | None = None
+                pending_after_max_line = 0
+                for raw_line in proc.stdout:
+                    if time.monotonic() >= deadline:
+                        truncated = True
+                        stopped_early = True
+                        break
+                    try:
+                        evt = json.loads(raw_line)
+                    except json.JSONDecodeError:
+                        continue
+                    etype = evt.get("type")
+                    if files_only:
+                        if etype != "match":
                             continue
                         fpath = Path(evt["data"]["path"]["text"]).resolve()
                         if self.is_windows:
                             fpath = Path(strip_windows_unc_prefix(str(fpath)))
                         rel_p = self._rel(fpath, session_id=session_id)
-                        if rel_p not in file_counts and len(file_counts) >= max_results:
+                        if rel_p not in file_counts and len(file_counts) >= target_cap:
                             truncated = True
+                            stopped_early = True
                             break
                         file_counts[rel_p] = file_counts.get(rel_p, 0) + 1
-                else:
-                    per_file_lines: dict[str, dict[int, str]] = {}
-                    raw_hits: list[tuple[str, int, str]] = []
-                    for raw_line in proc.stdout.splitlines():
-                        try:
-                            evt = json.loads(raw_line)
-                        except json.JSONDecodeError:
+                    else:
+                        if etype == "end":
+                            if pending_after_file is not None:
+                                pending_after_file = None
                             continue
-                        etype = evt.get("type")
                         if etype not in ("match", "context"):
                             continue
                         data = evt["data"]
@@ -198,35 +220,83 @@ class SearchAndGitMixin:
                             fpath = Path(strip_windows_unc_prefix(str(fpath)))
                         rel_p = self._rel(fpath, session_id=session_id)
                         lno = int(data["line_number"])
-                        ltxt = data["lines"]["text"].rstrip("\r\n")[:300]
-                        if ctx > 0:
-                            per_file_lines.setdefault(rel_p, {})[lno] = ltxt
-                        if etype == "match":
-                            if len(raw_hits) >= max_results:
+                        ltxt = data["lines"]["text"].rstrip("\r\n")[: LIMITS.max_grep_line_chars]
+                        if pending_after_file is not None:
+                            if etype == "context" and rel_p == pending_after_file and lno <= pending_after_max_line:
+                                per_file_lines.setdefault(rel_p, {})[lno] = ltxt
+                                continue
+                            pending_after_file = None
+                            if etype == "match":
                                 truncated = True
-                            else:
-                                raw_hits.append((rel_p, lno, ltxt))
+                                stopped_early = True
+                                break
+                            continue
+                        if etype == "match":
+                            if len(raw_hits) >= target_cap:
+                                truncated = True
+                                stopped_early = True
+                                break
+                            if ctx > 0:
+                                per_file_lines.setdefault(rel_p, {})[lno] = ltxt
+                            raw_hits.append((rel_p, lno, ltxt))
+                            if len(raw_hits) >= target_cap and ctx > 0:
+                                pending_after_file = rel_p
+                                pending_after_max_line = lno + ctx
+                        elif ctx > 0 and len(raw_hits) < target_cap:
+                            per_file_lines.setdefault(rel_p, {})[lno] = ltxt
+                if stopped_early:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+                else:
+                    if proc.stderr is not None:
+                        stderr_text = proc.stderr.read()
+                    rc = proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    pass
+                truncated = True
+                stopped_early = True
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
 
-                    for rel_p, lno, ltxt in raw_hits:
-                        entry: dict[str, Any] = {"path": rel_p, "line": lno, "text": ltxt}
-                        if ctx > 0:
-                            fmap = per_file_lines.get(rel_p, {})
-                            entry["before"] = [
-                                {"line": k, "text": fmap[k]}
-                                for k in range(lno - ctx, lno)
-                                if k in fmap
-                            ]
-                            entry["after"] = [
-                                {"line": k, "text": fmap[k]}
-                                for k in range(lno + 1, lno + ctx + 1)
-                                if k in fmap
-                            ]
-                        matches.append(entry)
+            if not stopped_early and rc not in (0, 1):
+                detail = stderr_text.strip() or f"ripgrep exited with status {rc}"
+                raise HarnessError(f"grep_search failed (rg exit code {rc}): {detail}")
+
+            if not files_only:
+                for rel_p, lno, ltxt in raw_hits[eff_offset : eff_offset + max_results]:
+                    entry: dict[str, Any] = {"path": rel_p, "line": lno, "text": ltxt}
+                    if ctx > 0:
+                        fmap = per_file_lines.get(rel_p, {})
+                        entry["before"] = [
+                            {"line": k, "text": fmap[k]}
+                            for k in range(lno - ctx, lno)
+                            if k in fmap
+                        ]
+                        entry["after"] = [
+                            {"line": k, "text": fmap[k]}
+                            for k in range(lno + 1, lno + ctx + 1)
+                            if k in fmap
+                        ]
+                    matches.append(entry)
             engine_used = "ripgrep"
         else:
             flags = 0 if case_sensitive else re.IGNORECASE
+            pat_body = query if is_regex else re.escape(query)
+            if word_match:
+                pat_body = rf"\b(?:{pat_body})\b"
             try:
-                pattern = re.compile(query if is_regex else re.escape(query), flags)
+                pattern = re.compile(pat_body, flags)
             except re.error as exc:
                 raise HarnessError(
                     f"Invalid regular expression {query!r}: {exc} (Tip: set is_regex=False for literal search)."
@@ -241,13 +311,14 @@ class SearchAndGitMixin:
                     session_id=session_id,
                 )
             )
-            grep_deadline = time.monotonic() + 5.0
+            grep_deadline = time.monotonic() + TIMEOUTS.grep_fallback_budget_sec
+            seen_matches = 0
             for f_idx, fpath in enumerate(files_to_scan):
                 if f_idx > 0 and f_idx % 20 == 0 and time.monotonic() >= grep_deadline:
                     truncated = True
                     break
                 try:
-                    if fpath.stat().st_size > 2 * 1024 * 1024:
+                    if fpath.stat().st_size > LIMITS.max_scan_source_bytes:
                         continue
                     raw = fpath.read_bytes()
                     dec = decode_text_bytes(raw)
@@ -260,45 +331,60 @@ class SearchAndGitMixin:
                 for idx, line in enumerate(all_lines, start=1):
                     if pattern.search(line):
                         if files_only:
-                            if rel_p not in file_counts and len(file_counts) >= max_results:
+                            if rel_p not in file_counts and len(file_counts) >= target_cap:
                                 truncated = True
                                 break
                             file_counts[rel_p] = file_counts.get(rel_p, 0) + 1
                         else:
-                            entry = {"path": rel_p, "line": idx, "text": line[:300]}
+                            if seen_matches < eff_offset:
+                                seen_matches += 1
+                                continue
+                            if len(matches) >= max_results:
+                                truncated = True
+                                break
+                            seen_matches += 1
+                            entry = {
+                                "path": rel_p,
+                                "line": idx,
+                                "text": line[: LIMITS.max_grep_line_chars],
+                            }
                             if ctx > 0:
                                 b_start = max(0, idx - 1 - ctx)
                                 entry["before"] = [
-                                    {"line": k + 1, "text": all_lines[k][:300]}
+                                    {"line": k + 1, "text": all_lines[k][: LIMITS.max_grep_line_chars]}
                                     for k in range(b_start, idx - 1)
                                 ]
                                 a_end = min(len(all_lines), idx + ctx)
                                 entry["after"] = [
-                                    {"line": k + 1, "text": all_lines[k][:300]}
+                                    {"line": k + 1, "text": all_lines[k][: LIMITS.max_grep_line_chars]}
                                     for k in range(idx, a_end)
                                 ]
                             matches.append(entry)
-                            if len(matches) >= max_results:
-                                truncated = True
-                                break
                 if truncated:
                     break
             engine_used = "python-re"
 
         if files_only:
-            files_summary = [
+            all_files_summary = [
                 {"path": p, "matches": cnt}
                 for p, cnt in sorted(file_counts.items(), key=lambda kv: (-kv[1], kv[0]))
             ]
+            files_summary = all_files_summary[eff_offset : eff_offset + max_results]
+            if len(all_files_summary) > eff_offset + max_results:
+                truncated = True
             self._audit(
                 "grep_search",
-                {"query": query, "files_only": True, "files": len(files_summary)},
+                {"query": query, "files_only": True, "files": len(files_summary), "offset": eff_offset},
                 session_id=session_id,
             )
             return {
                 "query": query,
                 "engine": engine_used,
                 "files_only": True,
+                "is_regex": is_regex,
+                "case_sensitive": case_sensitive,
+                "word_match": word_match,
+                "offset": eff_offset,
                 "count": len(files_summary),
                 "truncated": truncated,
                 "files": files_summary,
@@ -306,14 +392,18 @@ class SearchAndGitMixin:
 
         self._audit(
             "grep_search",
-            {"query": query, "matches": len(matches), "context_lines": ctx},
+            {"query": query, "matches": len(matches), "context_lines": ctx, "offset": eff_offset},
             session_id=session_id,
         )
         return {
             "query": query,
             "engine": engine_used,
             "files_only": False,
+            "is_regex": is_regex,
+            "case_sensitive": case_sensitive,
+            "word_match": word_match,
             "context_lines": ctx,
+            "offset": eff_offset,
             "count": len(matches),
             "truncated": truncated,
             "matches": matches,
@@ -335,8 +425,8 @@ class SearchAndGitMixin:
                 sess, pattern, path, exclude_pattern, sort_by, max_results, respect_gitignore
             )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
-        max_results = max(1, min(int(max_results), 1000))
-        scan_limit = 5000 if sort_by == "mtime" else (max_results + 1)
+        max_results = max(1, min(int(max_results), LIMITS.max_find_files_cap))
+        scan_limit = LIMITS.max_find_scan_limit if sort_by == "mtime" else (max_results + 1)
         files = self._walk_workspace_files(
             search_root,
             glob_pattern=pattern,
@@ -521,6 +611,7 @@ class SearchAndGitMixin:
             "status", "diff", "staged_diff", "log", "show", "branches", "blame", "stash"
         ] = "status",
         target: str | None = None,
+        stat_only: bool = False,
         start_line: int | None = None,
         end_line: int | None = None,
         max_lines: int = 300,
@@ -528,7 +619,9 @@ class SearchAndGitMixin:
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
         if sess.is_remote:
-            return self._remote_git_inspect(sess, subcommand, target, start_line, end_line, max_lines)
+            return self._remote_git_inspect(
+                sess, subcommand, target, start_line, end_line, max_lines, stat_only=stat_only
+            )
         with self._state_lock:
             ws_root = sess.workspace_root
 
@@ -541,33 +634,90 @@ class SearchAndGitMixin:
         if not use_wsl_git and shutil.which("git") is None:
             raise HarnessError("`git` binary is not installed on this machine.")
 
+        def _is_git_rev_or_range(raw_target: str) -> bool:
+            t_clean = raw_target.strip()
+            if not t_clean or t_clean.startswith("-"):
+                return False
+            if not _SAFE_GIT_REV_RE.match(t_clean):
+                return False
+            # If an actual path exists on disk inside the workspace, prefer pathspec
+            try:
+                cand_p = self.resolve_path(t_clean, for_write=False, session_id=session_id)
+                if cand_p.exists():
+                    return False
+            except HarnessError:
+                pass
+            if ".." in t_clean:
+                return True
+            if t_clean == "HEAD" or t_clean.startswith(("HEAD~", "HEAD^")):
+                return True
+            if use_wsl_git:
+                return False
+            try:
+                chk = subprocess.run(
+                    ["git", "-c", "core.quotepath=false", "rev-parse", "--verify", "--quiet", f"{t_clean}^{{commit}}"],
+                    cwd=str(ws_root),
+                    capture_output=True,
+                    text=True,
+                    timeout=TIMEOUTS.git_quick_timeout_sec,
+                )
+                return chk.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                return False
+
         git_args = ["git", "-c", "core.quotepath=false"]
         if subcommand == "status":
             git_args.extend(["status", "-sb"])
         elif subcommand == "diff":
             git_args.append("diff")
+            if stat_only:
+                git_args.append("--stat")
             if target:
-                resolved = self.resolve_path(target, for_write=False, session_id=session_id)
-                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                git_args.extend(["--", rel_t])
+                t_str = target.strip()
+                if t_str.startswith("-"):
+                    raise HarnessError("Invalid git diff target.")
+                if _is_git_rev_or_range(t_str):
+                    git_args.append(t_str)
+                else:
+                    resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
+                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                    git_args.extend(["--", rel_t])
         elif subcommand == "staged_diff":
             git_args.extend(["diff", "--staged"])
+            if stat_only:
+                git_args.append("--stat")
             if target:
-                resolved = self.resolve_path(target, for_write=False, session_id=session_id)
-                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                git_args.extend(["--", rel_t])
+                t_str = target.strip()
+                if t_str.startswith("-"):
+                    raise HarnessError("Invalid git staged_diff target.")
+                if _is_git_rev_or_range(t_str):
+                    git_args.append(t_str)
+                else:
+                    resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
+                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                    git_args.extend(["--", rel_t])
         elif subcommand == "log":
-            git_args.extend(["log", "-n", "25", "--oneline", "--decorate"])
+            git_args.extend(["log", "-n", "40", "--oneline", "--decorate"])
+            if stat_only:
+                git_args.append("--stat")
             if target:
-                resolved = self.resolve_path(target, for_write=False, session_id=session_id)
-                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                git_args.extend(["--", rel_t])
+                t_str = target.strip()
+                if t_str.startswith("-"):
+                    raise HarnessError("Invalid git log target.")
+                if _is_git_rev_or_range(t_str):
+                    git_args.append(t_str)
+                else:
+                    resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
+                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                    git_args.extend(["--", rel_t])
         elif subcommand == "show":
             ref = target or "HEAD"
             if ref.startswith("-"):
                 raise HarnessError("Invalid git ref.")
             if ":" in ref:
                 git_args.extend(["show", ref])
+            elif stat_only:
+                git_args.extend(["show", "--stat", ref])
             else:
                 git_args.extend(["show", "--stat", "--patch", ref])
         elif subcommand == "branches":
@@ -613,7 +763,7 @@ class SearchAndGitMixin:
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=12,
+            timeout=TIMEOUTS.git_cmd_timeout_sec,
         )
         lines = (proc.stdout or proc.stderr).splitlines()
         if subcommand == "diff" and not target and proc.returncode == 0 and not use_wsl_git:
@@ -625,7 +775,7 @@ class SearchAndGitMixin:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=4,
+                    timeout=TIMEOUTS.git_quick_timeout_sec,
                 )
                 if untracked_proc.returncode == 0:
                     untracked = [u.strip() for u in untracked_proc.stdout.splitlines() if u.strip()]
@@ -635,11 +785,32 @@ class SearchAndGitMixin:
                         lines.append(f"[Untracked files not shown in diff ({len(untracked)}): {preview_u}{more_u}]")
             except Exception:
                 pass
-        max_lines = max(20, min(int(max_lines), 1000))
-        truncated = len(lines) > max_lines
+
+        max_lines_cap = max(20, min(int(max_lines), LIMITS.max_git_lines_cap))
+        total_lines = len(lines)
+        if subcommand == "blame":
+            s_out = 1 if total_lines > 0 else 0
+            e_out = min(total_lines, max_lines_cap)
+            sliced = lines[:max_lines_cap]
+            truncated = total_lines > max_lines_cap
+        else:
+            s_out, e_out = compute_line_window(
+                total_lines,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines_cap,
+                max_cap=LIMITS.max_git_lines_cap,
+            )
+            sliced = lines[s_out - 1 : e_out] if total_lines > 0 else []
+            truncated = (e_out < total_lines) or (s_out > 1 and total_lines > 0)
+
         return {
             "subcommand": subcommand,
             "exit_code": proc.returncode,
+            "total_lines": total_lines,
+            "shown_start_line": s_out,
+            "shown_end_line": e_out,
+            "has_more_after": total_lines > 0 and e_out < total_lines,
             "truncated": truncated,
-            "output": "\n".join(lines[:max_lines]),
+            "output": "\n".join(sliced),
         }

@@ -149,7 +149,7 @@ function Stop-TunnelProcesses {
         if (-not $Cmd) { return $false }
 
         if ($_.Name -in @('python.exe', 'pythonw.exe') -and (Test-CommandMatchesProject -CommandLine $Cmd)) {
-            if ($Cmd -match 'tunnel_runner\.py|relay_runner\.py|ngrok_runner\.py') { return $true }
+            if ($Cmd -match 'tunnel_runner\.py|relay_runner\.py|ngrok_runner\.py|ws_tunnel_client\.py') { return $true }
         }
         if ($_.Name -in @('ngrok.exe', 'cloudflared.exe') -and (Test-CommandMatchesProject -CommandLine $Cmd)) {
             return $true

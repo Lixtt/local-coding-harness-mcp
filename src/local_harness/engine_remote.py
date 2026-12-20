@@ -1,4 +1,4 @@
-"""Remote-SSH (`ssh://`) IDE operations, cross-host upload/download, `code_diagnostics`, and session Undo Checkpoints."""
+"""Remote-SSH (`ssh://`) IDE operations, cross-host upload/download, and `code_diagnostics`."""
 
 from __future__ import annotations
 
@@ -12,12 +12,19 @@ import re
 import time
 from typing import Any, Literal
 
+from .checkpoints import (
+    MAX_CHECKPOINTS_PER_SESSION,
+    MAX_SESSION_CHECKPOINT_BYTES,
+    MAX_SINGLE_CHECKPOINT_BYTES,
+)
+from .config import LIMITS, TIMEOUTS
 from .diagnostics import SUPPORTED_LINTERS, check_buffer_syntax, run_local_diagnostics
-from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view
+from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view, split_doc_unit_selector
 from .encoding import decode_text_bytes, encode_text_bytes
 from .engine_files import _split_inline_line_slice
 from .engine_search_git import _compile_smart_glob
 from .exceptions import HarnessError
+from .fs_utils import slice_numbered_lines
 from .notebook import (
     IMAGE_MIME_BY_EXT,
     MAX_INLINE_IMAGE_BYTES,
@@ -29,190 +36,19 @@ from .notebook import (
 from .outline import EXT_LANGUAGE_MAP, extract_file_outline, flatten_matching_symbols
 from .patcher import PatchOperation, apply_adaptive_hunk, parse_structured_operations, parse_v4a_patch
 from .platform_utils import format_posix_relpath, is_path_within, strip_windows_unc_prefix, translate_cross_platform_path
-from .session import CheckpointFileEntry, EditCheckpoint, FileReadRecord, WorkspaceSession
+from .session import CheckpointFileEntry, FileReadRecord, WorkspaceSession
 from .ssh_remote import SshEndpoint, format_remote_relpath, join_remote_posix_path, parse_ssh_workspace_uri
-
-MAX_CHECKPOINTS_PER_SESSION = 20
-MAX_SINGLE_CHECKPOINT_BYTES = 2 * 1024 * 1024
-MAX_SESSION_CHECKPOINT_BYTES = 4 * 1024 * 1024
 
 
 class RemoteIdeAndCheckpointMixin:
-    """Remote-SSH workspace delegates, cross-host file transfer, IDE diagnostics, and Checkpoint/Undo."""
+    """Remote-SSH workspace delegates, cross-host file transfer, and IDE diagnostics.
+
+    (Checkpoint/Undo logic now lives in `checkpoints.CheckpointMixin`, while constants remain
+    re-exported from this module for backwards compatibility.)
+    """
 
     # ------------------------------------------------------------------
-    # 1. IDE Edit Checkpoints & One-Click Rewind (`checkpoints` / `undo`)
-    # ------------------------------------------------------------------
-
-    def _record_session_checkpoint(
-        self,
-        sess: WorkspaceSession,
-        operation: str,
-        entries: list[CheckpointFileEntry],
-    ) -> str | None:
-        if not entries:
-            return None
-        entry_bytes = sum(len(e.bytes_before) for e in entries if e.bytes_before is not None)
-        if entry_bytes > MAX_SINGLE_CHECKPOINT_BYTES:
-            return None
-
-        with self._state_lock:
-            sess.checkpoint_seq += 1
-            cp_id = f"cp_{sess.checkpoint_seq:04d}"
-            ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            cp = EditCheckpoint(
-                checkpoint_id=cp_id,
-                ts=ts,
-                operation=operation,
-                entries=entries,
-                total_bytes=entry_bytes,
-            )
-            sess.checkpoints.append(cp)
-            while len(sess.checkpoints) > MAX_CHECKPOINTS_PER_SESSION:
-                sess.checkpoints.pop(0)
-            while (
-                len(sess.checkpoints) > 1
-                and sum(c.total_bytes for c in sess.checkpoints) > MAX_SESSION_CHECKPOINT_BYTES
-            ):
-                sess.checkpoints.pop(0)
-        return cp_id
-
-    def list_checkpoints(self, session_id: str = "default") -> dict[str, Any]:
-        sess = self._get_session(session_id)
-        with self._state_lock:
-            items = [
-                {
-                    "checkpoint_id": cp.checkpoint_id,
-                    "ts": cp.ts,
-                    "operation": cp.operation,
-                    "files": [e.rel_path for e in cp.entries],
-                    "snapshot_bytes": cp.total_bytes,
-                }
-                for cp in reversed(sess.checkpoints)
-            ]
-        return {
-            "action": "checkpoints",
-            "session_id": sess.session_id,
-            "workspace": sess.display_workspace,
-            "count": len(items),
-            "checkpoints": items,
-        }
-
-    def undo_checkpoint(
-        self,
-        target_checkpoint_id: str | None = None,
-        session_id: str = "default",
-    ) -> dict[str, Any]:
-        sess = self._get_session(session_id)
-        if sess.mode == "architect":
-            raise HarnessError("Undo denied in 'architect' (read-only) mode.")
-
-        cleaned_target = (target_checkpoint_id or "").strip()
-        if cleaned_target in ("", ".", "last", "latest"):
-            cleaned_target = ""
-
-        with self._state_lock:
-            if not sess.checkpoints:
-                raise HarnessError(f"No edit checkpoints recorded in session '{sess.session_id}'.")
-            if not cleaned_target:
-                to_apply = [sess.checkpoints.pop()]
-            else:
-                idx = next(
-                    (i for i, c in enumerate(sess.checkpoints) if c.checkpoint_id == cleaned_target),
-                    None,
-                )
-                if idx is None:
-                    avail = ", ".join(c.checkpoint_id for c in reversed(sess.checkpoints))
-                    raise HarnessError(
-                        f"Checkpoint '{cleaned_target}' not found in session '{sess.session_id}'. Available: {avail}"
-                    )
-                popped = sess.checkpoints[idx:]
-                del sess.checkpoints[idx:]
-                to_apply = list(reversed(popped))
-
-        restored_files: list[str] = []
-        removed_created_files: list[str] = []
-        rewound_ids: list[str] = []
-
-        for cp in to_apply:
-            rewound_ids.append(cp.checkpoint_id)
-            if sess.is_remote:
-                ep = sess.ssh_endpoint
-                assert ep is not None and sess.remote_workspace_root is not None
-                actions: list[dict[str, Any]] = []
-                for ent in reversed(cp.entries):
-                    if ent.existed_before and ent.bytes_before is not None:
-                        actions.append(
-                            {
-                                "kind": "write",
-                                "path": ent.target_path,
-                                "data_b64": base64.b64encode(ent.bytes_before).decode("ascii"),
-                            }
-                        )
-                    elif not ent.existed_before:
-                        actions.append({"kind": "unlink_file", "path": ent.target_path})
-                tx_res = self.ssh_client.rpc(
-                    ep,
-                    {
-                        "op": "write_atomic_tx",
-                        "workspace_root": sess.remote_workspace_root,
-                        "cwd": sess.remote_cwd or sess.remote_workspace_root,
-                        "allow_outside": self.allow_outside_workspace,
-                        "allowed_write_subpaths": sess.remote_allowed_write_subpaths,
-                        "actions": actions,
-                    },
-                )
-                meta_map = tx_res.get("meta") or {}
-                for ent in cp.entries:
-                    rkey = self._remote_record_key(sess, ent.target_path)
-                    if ent.existed_before and ent.bytes_before is not None:
-                        m = meta_map.get(ent.rel_path) or {}
-                        sess.read_records[rkey] = FileReadRecord(
-                            sha256=m.get("sha256") or self._sha256_bytes(ent.bytes_before),
-                            mtime_ns=int(m.get("mtime_ns") or 0),
-                            size=len(ent.bytes_before),
-                            read_at=time.time(),
-                        )
-                        if ent.rel_path not in restored_files:
-                            restored_files.append(ent.rel_path)
-                    else:
-                        sess.read_records.pop(rkey, None)
-                        if ent.rel_path not in removed_created_files:
-                            removed_created_files.append(ent.rel_path)
-            else:
-                for ent in reversed(cp.entries):
-                    p_local = self.resolve_path(str(ent.target_path), for_write=True, session_id=sess.session_id)
-                    if ent.existed_before and ent.bytes_before is not None:
-                        self._atomic_write_bytes(p_local, ent.bytes_before)
-                        self._record_read(p_local, ent.bytes_before, session_id=sess.session_id)
-                        if ent.rel_path not in restored_files:
-                            restored_files.append(ent.rel_path)
-                    elif not ent.existed_before:
-                        if p_local.exists() and not p_local.is_dir():
-                            p_local.unlink(missing_ok=True)
-                        self._forget_read_records_under(p_local, recursive=False, session_id=sess.session_id)
-                        if ent.rel_path not in removed_created_files:
-                            removed_created_files.append(ent.rel_path)
-
-        self._audit(
-            "undo_checkpoint",
-            {
-                "rewound": rewound_ids,
-                "restored": restored_files,
-                "removed": removed_created_files,
-            },
-            session_id=sess.session_id,
-        )
-        return {
-            "action": "undo",
-            "rewound_checkpoints": rewound_ids,
-            "restored_files": restored_files,
-            "removed_files": removed_created_files,
-            "remaining_checkpoints": len(sess.checkpoints),
-        }
-
-    # ------------------------------------------------------------------
-    # 2. IDE Problems Panel (`code_diagnostics`, Local & Remote-SSH)
+    # 1. IDE Problems Panel (`code_diagnostics`, Local & Remote-SSH)
     # ------------------------------------------------------------------
 
     def code_diagnostics(
@@ -241,11 +77,17 @@ class RemoteIdeAndCheckpointMixin:
                     "path": path,
                     "linter": choice,
                     "max_diagnostics": max_diagnostics,
+                    "timeout_sec": TIMEOUTS.diagnostics_budget_sec,
                 },
             )
             self._audit(
                 "code_diagnostics",
-                {"path": res.get("path"), "errors": res.get("error_count"), "remote": ep.authority},
+                {
+                    "path": res.get("path"),
+                    "errors": res.get("error_count"),
+                    "warnings": len(res.get("checker_warnings") or []),
+                    "remote": ep.authority,
+                },
                 session_id=session_id,
             )
             return res
@@ -262,7 +104,12 @@ class RemoteIdeAndCheckpointMixin:
         )
         self._audit(
             "code_diagnostics",
-            {"path": res["path"], "checkers": res["checkers_run"], "errors": res["error_count"]},
+            {
+                "path": res["path"],
+                "checkers": res["checkers_run"],
+                "errors": res["error_count"],
+                "warnings": len(res.get("checker_warnings") or []),
+            },
             session_id=session_id,
         )
         return res
@@ -618,7 +465,7 @@ class RemoteIdeAndCheckpointMixin:
     @staticmethod
     def _remote_record_key(sess: WorkspaceSession, resolved_remote_path: str) -> str:
         ep = sess.ssh_endpoint
-        auth = ep.authority if ep else (sess.ssh_target or "remote")
+        auth = ep.authority if ep is not None else "remote"
         return f"ssh://{auth}{posixpath.normpath(resolved_remote_path)}"
 
     def _record_remote_read(
@@ -635,8 +482,30 @@ class RemoteIdeAndCheckpointMixin:
             size=size,
             read_at=time.time(),
         )
-        sess.read_records[self._remote_record_key(sess, resolved_remote_path)] = rec
+        with self._state_lock:
+            sess.read_records[self._remote_record_key(sess, resolved_remote_path)] = rec
+            self._persist_sessions_locked()
         return rec
+
+    def _forget_remote_read_records(
+        self,
+        sess: WorkspaceSession,
+        resolved_remote_path: str,
+        *,
+        recursive: bool = False,
+    ) -> None:
+        base_key = self._remote_record_key(sess, resolved_remote_path)
+        prefix = base_key.rstrip("/") + "/"
+        with self._state_lock:
+            to_del = [
+                k
+                for k in sess.read_records
+                if k == base_key or (recursive and k.startswith(prefix))
+            ]
+            for k in to_del:
+                sess.read_records.pop(k, None)
+            if to_del:
+                self._persist_sessions_locked()
 
     def _check_remote_read_lock(
         self,
@@ -671,6 +540,7 @@ class RemoteIdeAndCheckpointMixin:
         end_line: int | None,
         max_lines: int,
         allow_image_b64: bool = True,
+        unit_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ext_low = Path(rel).suffix.lower()
         sha16 = sha256_full[:16]
@@ -695,22 +565,12 @@ class RemoteIdeAndCheckpointMixin:
             return img_res
 
         def _slice_lines(all_lines: list[str]) -> tuple[str, int, int, int, bool]:
-            total = len(all_lines)
-            s = max(1, start_line or 1)
-            cap = max(1, min(max_lines, 800))
-            if end_line is not None:
-                e = min(total, max(s, end_line))
-                if e - s + 1 > cap:
-                    e = s + cap - 1
-            else:
-                e = min(total, s + cap - 1)
-            if total == 0:
-                return "", 0, 0, 0, False
-            s = min(s, total)
-            e = max(s, e)
-            from .engine_files import _format_numbered_lines_bounded
-            numbered, e_actual, hit_cap = _format_numbered_lines_bounded(all_lines[s - 1 : e], s)
-            return numbered, total, s, e_actual, (e_actual < total or hit_cap)
+            return slice_numbered_lines(
+                all_lines,
+                start_line=start_line,
+                end_line=end_line,
+                max_lines=max_lines,
+            )
 
         if ext_low == ".ipynb":
             nb = parse_ipynb_bytes(raw)
@@ -733,7 +593,19 @@ class RemoteIdeAndCheckpointMixin:
                 }
 
         if ext_low in ALL_DOCUMENT_EXTENSIONS:
-            doc_view = render_document_view(raw, ext_low, sha16)
+            eff_start = start_line if start_line is not None else 1
+            target_end_hint = (
+                end_line
+                if end_line is not None
+                else (eff_start + min(max_lines, LIMITS.max_view_lines_cap) - 1 if eff_start > 0 else None)
+            )
+            doc_view = render_document_view(
+                raw,
+                ext_low,
+                sha16,
+                unit_spec=unit_spec,
+                target_end_line=target_end_hint,
+            )
             if doc_view is not None:
                 numbered, total, s, e, more = _slice_lines(doc_view["lines"])
                 return {
@@ -786,8 +658,16 @@ class RemoteIdeAndCheckpointMixin:
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
-        inline_base, inline_s, inline_e = _split_inline_line_slice(path)
-        query_paths = [path] if (inline_s is None or stat_only) else [path, inline_base]
+        unit_spec: dict[str, Any] | None = None
+        doc_base, parsed_unit, doc_ls, doc_le = split_doc_unit_selector(path)
+        if parsed_unit is not None and not stat_only:
+            inline_base, inline_s, inline_e = doc_base, doc_ls, doc_le
+            unit_spec = parsed_unit
+            query_paths = [path, doc_base]
+        else:
+            inline_base, inline_s, inline_e = _split_inline_line_slice(path)
+            query_paths = [path] if (inline_s is None or stat_only) else [path, inline_base]
+
         items = self.ssh_client.rpc(
             ep,
             {
@@ -797,6 +677,8 @@ class RemoteIdeAndCheckpointMixin:
                 "allow_outside": self.allow_outside_workspace,
                 "stat_only": stat_only,
                 "stream_large": not stat_only,
+                "suggest_missing": not stat_only,
+                "inline_cap_bytes": LIMITS.remote_inline_cap_bytes,
                 "start_line": start_line if start_line is not None else inline_s,
                 "end_line": end_line if end_line is not None else inline_e,
                 "max_lines": max_lines,
@@ -811,6 +693,8 @@ class RemoteIdeAndCheckpointMixin:
                 start_line = inline_s
             if end_line is None and inline_e is not None:
                 end_line = inline_e
+        else:
+            unit_spec = None
 
         if chosen.get("ok") is False:
             raise HarnessError(str(chosen.get("error")))
@@ -833,6 +717,10 @@ class RemoteIdeAndCheckpointMixin:
             return st_out
 
         if not chosen.get("exists"):
+            hints = chosen.get("suggestions") or []
+            if hints:
+                hint_str = ", ".join(f"'{h}'" for h in hints[:3])
+                raise HarnessError(f"Remote file not found: {rel}. Did you mean: {hint_str}?")
             raise HarnessError(f"Remote file not found: {rel}")
         if chosen.get("kind") == "directory":
             return {"path": rel, "is_directory": True, "entries": chosen.get("entries") or []}
@@ -851,6 +739,7 @@ class RemoteIdeAndCheckpointMixin:
             end_line=end_line,
             max_lines=max_lines,
             allow_image_b64=True,
+            unit_spec=unit_spec,
         )
         self._audit("view_file", {"path": rel, "remote": ep.authority}, session_id=sess.session_id)
         return res
@@ -864,16 +753,29 @@ class RemoteIdeAndCheckpointMixin:
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
-        cap_lines = max(1, min(int(max_lines_per_file), 800))
-        s_base = max(1, int(start_line or 1))
+        cap_lines = max(1, min(int(max_lines_per_file), LIMITS.max_view_lines_cap))
+        s_raw = int(start_line) if start_line is not None else 1
+        s_base = s_raw if s_raw < 0 else max(1, s_raw)
 
-        parsed_specs: list[tuple[str, str, int | None, int | None]] = []
+        parsed_specs: list[tuple[str, str, int | None, int | None, dict[str, Any] | None]] = []
         rpc_paths: list[str] = []
+        path_slices: list[dict[str, Any]] = []
         for raw_p in paths:
             s_p = str(raw_p).strip()
-            base_p, in_s, in_e = _split_inline_line_slice(s_p)
-            parsed_specs.append((s_p, base_p, in_s, in_e))
-            rpc_paths.append(base_p if in_s is not None else s_p)
+            doc_base, parsed_unit, doc_ls, doc_le = split_doc_unit_selector(s_p)
+            if parsed_unit is not None:
+                base_p, in_s, in_e, u_spec = doc_base, doc_ls, doc_le, parsed_unit
+            else:
+                base_p, in_s, in_e = _split_inline_line_slice(s_p)
+                u_spec = None
+            parsed_specs.append((s_p, base_p, in_s, in_e, u_spec))
+            rpc_paths.append(base_p if (in_s is not None or u_spec is not None) else s_p)
+            path_slices.append(
+                {
+                    "start_line": in_s if in_s is not None else s_base,
+                    "end_line": in_e,
+                }
+            )
 
         items = self.ssh_client.rpc(
             ep,
@@ -883,16 +785,18 @@ class RemoteIdeAndCheckpointMixin:
                 "cwd": sess.remote_cwd or sess.remote_workspace_root,
                 "allow_outside": self.allow_outside_workspace,
                 "stream_large": True,
+                "inline_cap_bytes": LIMITS.remote_inline_cap_bytes,
                 "start_line": s_base,
                 "max_lines": cap_lines,
                 "paths": rpc_paths,
+                "path_slices": path_slices,
             },
         )["items"]
 
         results: list[dict[str, Any]] = []
         succeeded = 0
         failed = 0
-        for (orig_p, _, in_s, in_e), item in zip(parsed_specs, items):
+        for (orig_p, _, in_s, in_e, u_spec), item in zip(parsed_specs, items):
             if not orig_p:
                 failed += 1
                 results.append({"path": orig_p, "ok": False, "error": "Empty path."})
@@ -928,6 +832,7 @@ class RemoteIdeAndCheckpointMixin:
                 end_line=in_e,
                 max_lines=cap_lines,
                 allow_image_b64=False,
+                unit_spec=u_spec,
             )
             proj["ok"] = True
             succeeded += 1
@@ -1532,7 +1437,15 @@ class RemoteIdeAndCheckpointMixin:
                 work_lf = orig_lf
                 strats: list[str] = []
                 for h_i, h in enumerate(pop.hunks, start=1):
-                    work_lf, _, st_u = apply_adaptive_hunk(work_lf, h.old_text, h.new_text, replace_all=False, anchor=h.anchor, hunk_index=h_i, rel_path=rel_p)
+                    work_lf, _, st_u = apply_adaptive_hunk(
+                        work_lf,
+                        h.old_text,
+                        h.new_text,
+                        replace_all=bool(h.replace_all),
+                        anchor=h.anchor,
+                        hunk_index=h_i,
+                        rel_path=rel_p,
+                    )
                     if st_u not in strats:
                         strats.append(st_u)
                 new_b = encode_text_bytes(work_lf, encoding=dec.encoding, has_utf8_bom=dec.has_utf8_bom, uses_crlf=dec.uses_crlf)
@@ -1570,7 +1483,13 @@ class RemoteIdeAndCheckpointMixin:
             elif pop.op == "move":
                 assert pop.dst is not None
                 d_info = disk_map[pop.dst]
-                tx_actions.append({"kind": "move", "src": res_p, "dst": d_info["resolved"], "overwrite": pop.overwrite})
+                d_res = d_info["resolved"]
+                if d_res != res_p:
+                    if vfs_bytes.get(d_res) is not None and not pop.overwrite:
+                        raise HarnessError(f"Patch op #{idx} (move to '{d_info['rel_path']}'): destination exists.")
+                    vfs_bytes[d_res] = vfs_bytes.get(res_p)
+                    vfs_bytes[res_p] = None
+                tx_actions.append({"kind": "move", "src": res_p, "dst": d_res, "overwrite": pop.overwrite})
                 moved_list.append(f"{rel_p} -> {d_info['rel_path']}")
                 op_summaries.append({"op": "move", "src": rel_p, "dst": d_info["rel_path"]})
 
@@ -1710,8 +1629,12 @@ class RemoteIdeAndCheckpointMixin:
             )
             meta = tx.get("meta") or {}
             rel_k = next(iter(meta.keys()), path)
-            kind = (meta.get(rel_k) or {}).get("deleted_kind", "file")
+            m_del = meta.get(rel_k) or {}
+            kind = m_del.get("deleted_kind", "file")
+            if m_del.get("resolved"):
+                self._forget_remote_read_records(sess, str(m_del["resolved"]), recursive=(kind == "directory"))
             cp_id = self._record_session_checkpoint(sess, f"delete ({rel_k})", snap_entry) if snap_entry else None
+            self._audit("fs_delete", {"path": rel_k, "kind": kind, "recursive": recursive, "remote": ep.authority}, session_id=sess.session_id)
             res_del: dict[str, Any] = {"action": "delete", "path": rel_k, "deleted": True, "kind": kind, "recursive": recursive}
             if cp_id:
                 res_del["checkpoint_id"] = cp_id
@@ -1738,6 +1661,7 @@ class RemoteIdeAndCheckpointMixin:
             rel_dst = next(iter(meta.keys()), dst)
             m = meta.get(rel_dst) or {}
             if action == "copy":
+                self._audit("fs_copy", {"src": path, "dst": rel_dst, "remote": ep.authority}, session_id=sess.session_id)
                 return {
                     "action": "copy",
                     "src": path,
@@ -1746,6 +1670,15 @@ class RemoteIdeAndCheckpointMixin:
                     "kind": m.get("copied_kind", "file"),
                     "overwritten": bool(m.get("overwritten", False)),
                 }
+            if m.get("src_resolved"):
+                src_key = self._remote_record_key(sess, str(m["src_resolved"]))
+                dst_res = m.get("resolved")
+                with self._state_lock:
+                    old_rec = sess.read_records.pop(src_key, None)
+                    if old_rec is not None and dst_res:
+                        sess.read_records[self._remote_record_key(sess, str(dst_res))] = old_rec
+                    self._persist_sessions_locked()
+            self._audit("fs_move", {"src": path, "dst": rel_dst, "remote": ep.authority}, session_id=sess.session_id)
             return {
                 "action": "move",
                 "src": path,
@@ -1768,6 +1701,9 @@ class RemoteIdeAndCheckpointMixin:
         context_lines: int,
         files_only: bool,
         max_results: int,
+        *,
+        word_match: bool = False,
+        offset: int = 0,
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
@@ -1782,11 +1718,13 @@ class RemoteIdeAndCheckpointMixin:
                 "path": path,
                 "is_regex": is_regex,
                 "case_sensitive": case_sensitive,
+                "word_match": word_match,
                 "include_glob": include_glob,
                 "exclude_glob": exclude_glob,
                 "context_lines": max(0, min(int(context_lines or 0), 10)),
                 "files_only": files_only,
-                "max_results": max(1, min(int(max_results), 300)),
+                "max_results": max(1, min(int(max_results), LIMITS.max_grep_results_cap)),
+                "offset": max(0, min(int(offset or 0), 10_000)),
             },
         )
         self._audit("grep_search", {"query": query, "count": res["count"], "remote": ep.authority}, session_id=sess.session_id)
@@ -1804,7 +1742,7 @@ class RemoteIdeAndCheckpointMixin:
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
-        max_results = max(1, min(int(max_results), 1000))
+        max_results = max(1, min(int(max_results), LIMITS.max_find_files_cap))
         walked = self.ssh_client.rpc(
             ep,
             {
@@ -1872,6 +1810,8 @@ class RemoteIdeAndCheckpointMixin:
         start_line: int | None,
         end_line: int | None,
         max_lines: int,
+        *,
+        stat_only: bool = False,
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
@@ -1884,6 +1824,7 @@ class RemoteIdeAndCheckpointMixin:
                 "allow_outside": self.allow_outside_workspace,
                 "subcommand": subcommand,
                 "target": target,
+                "stat_only": stat_only,
                 "start_line": start_line,
                 "end_line": end_line,
                 "max_lines": max_lines,

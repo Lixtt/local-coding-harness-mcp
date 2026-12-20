@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from .config import LIMITS, NAMING
 from .exceptions import IS_WINDOWS
 from .platform_utils import strip_ansi_sequences
 
@@ -48,14 +49,18 @@ class BackgroundTask:
     winpty_proc: Any | None = None
     ended_at: float | None = None
     exit_code: int | None = None
-    max_buffer_bytes: int = 1_048_576  # 1 MiB ring buffer
-    session_id: str = "default"
+    max_buffer_bytes: int = LIMITS.task_ring_buffer_bytes
+    session_id: str = NAMING.default_session_id
     exit_notified: bool = False
+    spill_log_path: str | None = None
     _chunks: bytearray = field(default_factory=bytearray)
     _read_cursor: int = 0
+    _regex_cursor_chars: int = 0
     _truncated_head_bytes: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: threading.Thread | None = None
+    _output_event: threading.Event = field(default_factory=threading.Event)
+    _done_event: threading.Event = field(default_factory=threading.Event)
 
     def append_output(self, data: bytes) -> None:
         if not data:
@@ -67,6 +72,40 @@ class BackgroundTask:
                 del self._chunks[:overflow]
                 self._truncated_head_bytes += overflow
                 self._read_cursor = max(0, self._read_cursor - overflow)
+                self._regex_cursor_chars = max(0, self._regex_cursor_chars - overflow)
+        self._output_event.set()
+
+    def mark_exited(self) -> None:
+        """Signal waiters immediately once the reader thread has drained EOF and exited."""
+        self._output_event.set()
+        self._done_event.set()
+
+    def wait_done(self, timeout: float) -> bool:
+        if self._done_event.is_set() or self.poll() is not None:
+            return True
+        return self._done_event.wait(timeout=max(0.0, timeout))
+
+    def wait_output_or_done(self, timeout: float) -> bool:
+        if self._done_event.is_set():
+            return True
+        if self._output_event.is_set():
+            self._output_event.clear()
+            return True
+        woke = self._output_event.wait(timeout=max(0.0, timeout))
+        if woke and not self._done_event.is_set():
+            self._output_event.clear()
+        return woke
+
+    def read_unmatched_for_regex(self, *, strip_ansi: bool = False) -> tuple[str, int]:
+        """Return `(tail_text_since_last_regex_match, base_char_offset)` for non-repeating regex waits."""
+        text, _ = self.get_full_decoded_output(strip_ansi=strip_ansi)
+        with self._lock:
+            cursor = min(self._regex_cursor_chars, len(text))
+        return text[cursor:], cursor
+
+    def advance_regex_cursor(self, new_offset: int) -> None:
+        with self._lock:
+            self._regex_cursor_chars = max(self._regex_cursor_chars, new_offset)
 
     def read_new_output(self, *, strip_ansi: bool = False) -> str:
         with self._lock:
@@ -126,4 +165,5 @@ class BackgroundTask:
                 self.exit_code = rc
                 if self.ended_at is None:
                     self.ended_at = time.time()
+                self._done_event.set()
         return self.exit_code

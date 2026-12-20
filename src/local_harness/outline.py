@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 from typing import Any
 
+from .config import LIMITS
 from .encoding import decode_text_bytes
 from .notebook import parse_ipynb_bytes, render_ipynb_view
 
@@ -20,10 +22,13 @@ EXT_LANGUAGE_MAP: dict[str, str] = {
     ".jsx": "javascript",
     ".mjs": "javascript",
     ".cjs": "javascript",
+    ".vue": "vue",
+    ".svelte": "svelte",
     ".go": "go",
     ".rs": "rust",
     ".java": "java",
     ".kt": "kotlin",
+    ".scala": "scala",
     ".cs": "csharp",
     ".c": "c",
     ".h": "c-header",
@@ -31,6 +36,11 @@ EXT_LANGUAGE_MAP: dict[str, str] = {
     ".cpp": "cpp",
     ".cxx": "cpp",
     ".hpp": "cpp-header",
+    ".rb": "ruby",
+    ".php": "php",
+    ".swift": "swift",
+    ".dart": "dart",
+    ".sql": "sql",
     ".ps1": "powershell",
     ".psm1": "powershell",
     ".sh": "shell",
@@ -39,27 +49,78 @@ EXT_LANGUAGE_MAP: dict[str, str] = {
     ".md": "markdown",
 }
 
+# Config/data formats supported for single-file outlines and explicit `include_glob`
+# (kept separate from `EXT_LANGUAGE_MAP` so directory RepoMaps stay focused on code).
+EXT_CONFIG_LANGUAGE_MAP: dict[str, str] = {
+    ".json": "json",
+    ".toml": "toml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+}
+
+_CONTROL_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "catch",
+        "return",
+        "sizeof",
+        "alignof",
+        "decltype",
+        "static_assert",
+        "delete",
+        "new",
+        "case",
+        "do",
+        "typeof",
+        "with",
+        "try",
+        "finally",
+        "throw",
+        "yield",
+        "await",
+    }
+)
+_NON_FUNC_LINE_PREFIXES: frozenset[str] = frozenset(
+    {"return", "else", "case", "throw", "yield", "await", "if", "for", "while", "switch", "catch", "typedef", "using", "new", "delete", "goto"}
+)
+
 REGEX_SYMBOL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     "typescript": [
         ("class", re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)")),
         ("interface", re.compile(r"^\s*(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)")),
-        ("type", re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*=")),
+        ("type", re.compile(r"^\s*(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=")),
         ("enum", re.compile(r"^\s*(?:export\s+)?(?:const\s+)?enum\s+([A-Za-z_$][\w$]*)")),
         (
             "function",
-            re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*\("),
+            re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\("),
         ),
         (
             "const-fn",
             re.compile(
-                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+                r"^\s*(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:<[^>]*>\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>"
+            ),
+        ),
+        (
+            "method",
+            re.compile(
+                r"^\s*(?:(?:public|private|protected|static|readonly|override|abstract|async)\s+)+(?:get\s+|set\s+|\*\s*)?([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::[^{;]+)?\{\s*$"
+            ),
+        ),
+        (
+            "method",
+            re.compile(
+                r"^(?: {2,}|\t+)(?:async\s+)?(?:get\s+|set\s+|\*\s*)?([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?::[^{;]+)?\{\s*$"
             ),
         ),
     ],
     "go": [
         ("type", re.compile(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b")),
         ("method", re.compile(r"^\s*func\s*\(([^)]+)\)\s*([A-Za-z_]\w*)\s*\(")),
-        ("func", re.compile(r"^\s*func\s+([A-Za-z_]\w*)\s*\(")),
+        ("func", re.compile(r"^\s*func\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*\(")),
     ],
     "rust": [
         ("struct", re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_]\w*)")),
@@ -75,7 +136,7 @@ REGEX_SYMBOL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
         (
             "func",
             re.compile(
-                r"^(?:[A-Za-z_][\w:<>,\s*&~]+)\s+([A-Za-z_~][\w:]*)\s*\([^;]*\)\s*(?:const\s*)?(?:noexcept\s*)?\{?\s*$"
+                r"^(?:\s*)(?:[A-Za-z_][\w:<>,\s*&~]+)\s+([A-Za-z_~][\w:]*)\s*\([^;]*\)\s*(?:const\s*)?(?:override\s*)?(?:final\s*)?(?:noexcept\s*)?\{?\s*$"
             ),
         ),
     ],
@@ -83,13 +144,43 @@ REGEX_SYMBOL_PATTERNS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
         (
             "class",
             re.compile(
-                r"^\s*(?:public|protected|private|abstract|final|static|\s)*\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"
+                r"^\s*(?:public|protected|private|abstract|final|static|sealed|\s)*\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)"
             ),
         ),
         (
             "method",
             re.compile(
                 r"^\s*(?:public|protected|private|static|final|synchronized|abstract|\s)+[\w<>\[\], ?]+\s+([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:throws\s+[\w,\s]+)?\{?\s*$"
+            ),
+        ),
+    ],
+    "ruby": [
+        ("module", re.compile(r"^\s*module\s+([A-Za-z_][\w:]*)")),
+        ("class", re.compile(r"^\s*class\s+([A-Za-z_][\w:]*)")),
+        ("def", re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)")),
+    ],
+    "php": [
+        ("class", re.compile(r"^\s*(?:abstract\s+|final\s+|readonly\s+)*(?:class|interface|trait|enum)\s+([A-Za-z_]\w*)")),
+        ("function", re.compile(r"^\s*(?:(?:public|protected|private|static|final|abstract)\s+)*function\s+&?\s*([A-Za-z_]\w*)\s*\(")),
+    ],
+    "swift": [
+        ("class", re.compile(r"^\s*(?:(?:public|private|internal|fileprivate|open|final)\s+)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)")),
+        ("func", re.compile(r"^\s*(?:(?:public|private|internal|fileprivate|open|static|class|override|mutating)\s+)*func\s+([A-Za-z_]\w*)")),
+    ],
+    "dart": [
+        ("class", re.compile(r"^\s*(?:abstract\s+|base\s+|sealed\s+|final\s+)?(?:class|mixin|enum|extension)\s+([A-Za-z_]\w*)")),
+        ("func", re.compile(r"^\s*(?:static\s+)?(?:Future<[^>]+>|Stream<[^>]+>|[A-Za-z_][\w<>?]*)\s+([A-Za-z_]\w*)\s*\([^;]*\)\s*(?:async\s*)?\{")),
+    ],
+    "scala": [
+        ("class", re.compile(r"^\s*(?:sealed\s+|abstract\s+|final\s+|case\s+)*(?:class|trait|object|enum)\s+([A-Za-z_]\w*)")),
+        ("def", re.compile(r"^\s*(?:override\s+|private\s+|protected\s+|inline\s+)*def\s+([A-Za-z_]\w*)")),
+    ],
+    "sql": [
+        (
+            "ddl",
+            re.compile(
+                r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMP(?:ORARY)?\s+)?(?:TABLE|VIEW|MATERIALIZED\s+VIEW|FUNCTION|PROCEDURE|TRIGGER|INDEX)\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_\"`][\w.\"`]*)",
+                re.IGNORECASE,
             ),
         ),
     ],
@@ -309,14 +400,20 @@ def _extract_regex_symbols(
     items: list[dict[str, Any]] = []
     for idx, raw_line in enumerate(text_lf.splitlines(), start=1):
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith(("//", "#", "/*", "*")):
+        if not stripped or stripped.startswith(("//", "#", "/*", "*", "--")):
             continue
+        first_tok = stripped.split("(", 1)[0].split()[0] if stripped.split() else ""
         for kind, pat in patterns:
             m = pat.match(raw_line)
             if not m:
                 continue
             groups = [g for g in m.groups() if g is not None]
             name = groups[-1].strip() if groups else stripped[:40]
+            # Guard against control-flow false positives (e.g. `else if (...) {`, `return foo(...)`)
+            if kind in ("func", "method"):
+                leaf_name = name.split("::")[-1].lstrip("~")
+                if leaf_name in _CONTROL_KEYWORDS or first_tok in _NON_FUNC_LINE_PREFIXES:
+                    continue
             if not include_private and name.startswith("_"):
                 break
             sig = stripped.rstrip("{").strip()
@@ -335,6 +432,150 @@ def _extract_regex_symbols(
             )
             break
     return items
+
+
+def _extract_sfc_script_symbols(
+    text_lf: str,
+    *,
+    include_private: bool = True,
+) -> list[dict[str, Any]]:
+    """Extract TypeScript/JS symbols from `<script>` blocks inside Vue/Svelte single-file components."""
+    items: list[dict[str, Any]] = []
+    for m in re.finditer(r"<script\b[^>]*>(.*?)</script>", text_lf, re.DOTALL | re.IGNORECASE):
+        body = m.group(1)
+        start_offset = text_lf[: m.start(1)].count("\n")
+        syms = _extract_regex_symbols(body, "typescript", include_private=include_private)
+        _offset_symbol_lines(syms, start_offset)
+        items.extend(syms)
+    return items
+
+
+def _extract_toml_outline(text_lf: str, max_depth: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    sec_re = re.compile(r"^\s*(\[\[?[^\]]+\]\]?)\s*(?:#.*)?$")
+    key_re = re.compile(r"^\s*([A-Za-z0-9_.\"-]+)\s*=")
+    in_section = False
+    for idx, line in enumerate(text_lf.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        sm = sec_re.match(line)
+        if sm:
+            in_section = True
+            header = sm.group(1).strip()
+            name = header.strip("[]").strip()
+            items.append(
+                {
+                    "kind": "section",
+                    "name": name,
+                    "signature": header[:120],
+                    "line": idx,
+                    "end_line": idx,
+                    "doc": None,
+                    "children": [],
+                }
+            )
+        elif not in_section or max_depth >= 3:
+            km = key_re.match(line)
+            if km:
+                kname = km.group(1).strip('"')
+                items.append(
+                    {
+                        "kind": "key",
+                        "name": kname,
+                        "signature": stripped[:120],
+                        "line": idx,
+                        "end_line": idx,
+                        "doc": None,
+                        "children": [],
+                    }
+                )
+    return items[:200]
+
+
+def _extract_json_outline(text_lf: str) -> list[dict[str, Any]]:
+    try:
+        parsed = json.loads(text_lf)
+    except ValueError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    lines = text_lf.splitlines()
+    # Estimate top-level key indentation (first line with `"key":`)
+    top_indent: int | None = None
+    key_line_map: dict[str, int] = {}
+    key_pat = re.compile(r'^(\s*)"((?:[^"\\]|\\.)+)"\s*:')
+    for idx, ln in enumerate(lines, start=1):
+        m = key_pat.match(ln)
+        if not m:
+            continue
+        ind = len(m.group(1))
+        if top_indent is None:
+            top_indent = ind
+        if ind == top_indent:
+            k_raw = m.group(2)
+            key_line_map.setdefault(k_raw, idx)
+    items: list[dict[str, Any]] = []
+    for k, val in list(parsed.items())[:200]:
+        ln = key_line_map.get(str(k), 1)
+        if isinstance(val, dict):
+            v_desc = f"object ({len(val)} keys)"
+        elif isinstance(val, list):
+            v_desc = f"array ({len(val)} items)"
+        else:
+            v_desc = type(val).__name__
+        items.append(
+            {
+                "kind": "key",
+                "name": str(k),
+                "signature": f'"{k}": {v_desc}',
+                "line": ln,
+                "end_line": ln,
+                "doc": None,
+                "children": [],
+            }
+        )
+    return items
+
+
+def _extract_yaml_outline(text_lf: str, max_depth: int) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    key_re = re.compile(r"^(\s*)([A-Za-z0-9_.\"/$-]+)\s*:(?:\s+(.*))?$")
+    for idx, line in enumerate(text_lf.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+            continue
+        m = key_re.match(line)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        if indent == 0:
+            k = m.group(2).strip('"')
+            items.append(
+                {
+                    "kind": "key",
+                    "name": k,
+                    "signature": stripped[:120],
+                    "line": idx,
+                    "end_line": idx,
+                    "doc": None,
+                    "children": [],
+                }
+            )
+        elif max_depth >= 2 and indent == 2 and items:
+            k = m.group(2).strip('"')
+            items[-1]["children"].append(
+                {
+                    "kind": "key",
+                    "name": k,
+                    "signature": stripped[:120],
+                    "line": idx,
+                    "end_line": idx,
+                    "doc": None,
+                    "children": [],
+                }
+            )
+    return items[:200]
 
 
 def count_symbols(symbols: list[dict[str, Any]]) -> int:
@@ -436,7 +677,7 @@ def extract_file_outline(
     max_depth: int = 2,
     include_private: bool = True,
     raw_bytes: bytes | None = None,
-    max_file_bytes: int = 2 * 1024 * 1024,
+    max_file_bytes: int = LIMITS.max_scan_source_bytes,
 ) -> dict[str, Any]:
     if raw_bytes is None:
         st_size = path.stat().st_size
@@ -509,7 +750,7 @@ def extract_file_outline(
     text_lf = dec.text.replace("\r\n", "\n")
     text_lines = text_lf.splitlines()
     total_lines = len(text_lines)
-    lang = EXT_LANGUAGE_MAP.get(ext, "text")
+    lang = EXT_LANGUAGE_MAP.get(ext) or EXT_CONFIG_LANGUAGE_MAP.get(ext, "text")
     warning: str | None = None
 
     if lang == "python":
@@ -520,6 +761,14 @@ def extract_file_outline(
         )
     elif lang == "markdown":
         symbols = _extract_markdown_headings(text_lf, max_depth=max_depth)
+    elif lang in ("vue", "svelte"):
+        symbols = _extract_sfc_script_symbols(text_lf, include_private=include_private)
+    elif lang == "toml":
+        symbols = _extract_toml_outline(text_lf, max_depth=max_depth)
+    elif lang == "json":
+        symbols = _extract_json_outline(text_lf)
+    elif lang == "yaml":
+        symbols = _extract_yaml_outline(text_lf, max_depth=max_depth)
     elif lang in REGEX_SYMBOL_PATTERNS:
         symbols = _extract_regex_symbols(text_lf, lang, include_private=include_private)
     else:

@@ -63,8 +63,16 @@ def _format_tool_result_core(tool_name: str, res: dict[str, Any]) -> str:
     if tool_name == "mission_control":
         return _fmt_mission_control(res)
     if tool_name == "git_inspect":
+        span_tag = ""
+        tot_l = res.get("total_lines")
+        if tot_l is not None and (
+            (res.get("shown_start_line") or 1) > 1 or res.get("has_more_after")
+        ):
+            span_tag = (
+                f" | lines {res.get('shown_start_line')}-{res.get('shown_end_line')} of {tot_l}"
+            )
         hdr = (
-            f"[GIT {res.get('subcommand')} | exit_code={res.get('exit_code')} | "
+            f"[GIT {res.get('subcommand')} | exit_code={res.get('exit_code')}{span_tag} | "
             f"truncated={str(res.get('truncated', False)).lower()}]"
         )
         out = res.get("output") or ""
@@ -74,18 +82,42 @@ def _format_tool_result_core(tool_name: str, res: dict[str, Any]) -> str:
 
 
 def _fmt_harness_init(res: dict[str, Any]) -> str:
+    subs = res.get("allowed_write_subpaths") or []
+    subs_str = ", ".join(subs) if subs else "*"
+    sessions = ", ".join(res.get("active_sessions") or ["default"])
+
+    if res.get("brief"):
+        lines = [
+            f"[HARNESS STATE v{res.get('version')} | node={res.get('node_name')} | session={res.get('session_id', 'default')} | mode={res.get('mode')} (write={subs_str})]",
+            f"workspace : {res.get('workspace_root')} (cwd={res.get('current_cwd')})",
+            f"sessions  : [{sessions}] | bg_tasks={res.get('active_background_tasks', 0)} | checkpoints={res.get('checkpoints_count', 0)}",
+        ]
+        penv = res.get("persistent_env") or {}
+        if penv:
+            env_pairs = ", ".join(f"{k}={v}" for k, v in sorted(penv.items()))
+            lines.append(f"session_env: {env_pairs}")
+        recent_cps = res.get("recent_checkpoints") or []
+        if recent_cps:
+            cp_brief = ", ".join(f"{c['checkpoint_id']}({c['operation']})" for c in recent_cps)
+            lines.append(f"checkpoints: {cp_brief}")
+        msn = res.get("active_mission")
+        if isinstance(msn, dict) and msn.get("mission_id"):
+            lines.append(
+                f"mission   : {msn.get('mission_id')} [{str(msn.get('status', 'active')).upper()} | "
+                f"{msn.get('completed_milestones', 0)}/{msn.get('total_milestones', 0)}] {msn.get('goal')}"
+            )
+        lines.append("(brief state update; pass brief=False to inspect full workspace tree & project instructions)")
+        return "\n".join(lines)
+
     git = res.get("git") or {}
     git_str = (
         f"{git.get('branch', 'n/a')} ({git.get('changed_entries', 0)} changed)"
         if git.get("is_repo")
         else "not a git repo"
     )
-    subs = res.get("allowed_write_subpaths") or []
-    subs_str = ", ".join(subs) if subs else "*"
     shells = ", ".join(res.get("available_shells") or [])
     pctx = res.get("project_context") or {}
     stack = ", ".join(pctx.get("detected_stack") or []) or "generic"
-    sessions = ", ".join(res.get("active_sessions") or ["default"])
 
     lines = [
         f"[HARNESS v{res.get('version')} | node={res.get('node_name')} | session={res.get('session_id', 'default')} | mode={res.get('mode')} (write={subs_str})]",
@@ -98,6 +130,10 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
     if penv:
         env_pairs = ", ".join(f"{k}={v}" for k, v in sorted(penv.items()))
         lines.append(f"session_env: {env_pairs}")
+    recent_cps = res.get("recent_checkpoints") or []
+    if recent_cps:
+        cp_brief = ", ".join(f"{c['checkpoint_id']}({c['operation']})" for c in recent_cps)
+        lines.append(f"recent_cp : {cp_brief}")
     ssh_hosts = pctx.get("ssh_hosts") or []
     if ssh_hosts:
         lines.append(
@@ -216,8 +252,9 @@ def _fmt_view_file(res: dict[str, Any]) -> str:
 
 
 def _fmt_read_files(res: dict[str, Any]) -> str:
+    def_tag = f" | deferred={res['budget_deferred']}" if res.get("budget_deferred") else ""
     parts = [
-        f"[BATCH READ: {res.get('count')} requested | {res.get('succeeded')} ok | {res.get('failed')} failed]"
+        f"[BATCH READ: {res.get('count')} requested | {res.get('succeeded')} ok | {res.get('failed')} failed{def_tag}]"
     ]
     for item in res.get("files") or []:
         p = item.get("path", "")
@@ -226,13 +263,30 @@ def _fmt_read_files(res: dict[str, Any]) -> str:
         elif item.get("is_directory"):
             entries = item.get("entries") or []
             parts.append(f"=== {p} [DIR: {len(entries)} entries] ===\n" + "\n".join(entries))
+        elif item.get("is_image"):
+            dims = (
+                f" {item['width']}x{item['height']}"
+                if (item.get("width") and item.get("height"))
+                else ""
+            )
+            i_note = f" | {item['note']}" if item.get("note") else ""
+            parts.append(
+                f"=== {p} [IMAGE: {item.get('mime_type')}{dims} | {item.get('size_bytes')} bytes | "
+                f"sha256:{str(item.get('sha256', ''))[:16]}{i_note}] ==="
+            )
         elif item.get("is_binary"):
             b_note = f" | {item['note']}" if item.get("note") else ""
             parts.append(f"=== {p} [BINARY: {item.get('size_bytes')} bytes | sha256:{item.get('sha256')}{b_note}] ===")
         else:
+            if item.get("is_notebook"):
+                kind_tag = f"notebook ({item.get('cell_count')} cells, {item.get('kernel_language')})"
+            elif item.get("is_document"):
+                kind_tag = f"document:{item.get('doc_format')} ({item.get('unit_label')})"
+            else:
+                kind_tag = f"{item.get('encoding')} {item.get('line_ending')}"
             meta = (
                 f"lines {item.get('shown_start_line')}-{item.get('shown_end_line')} of {item.get('total_lines')} | "
-                f"{item.get('encoding')} {item.get('line_ending')} | sha256:{item.get('sha256')} | "
+                f"{kind_tag} | sha256:{item.get('sha256')} | "
                 f"more_below={str(item.get('has_more_after', False)).lower()}"
             )
             note_ln = f"[NOTE] {item['note']}\n" if item.get("note") else ""
@@ -293,27 +347,56 @@ def _fmt_code_outline(res: dict[str, Any]) -> str:
     return f"{hdr}\n{rendered}"
 
 
+def _grep_zero_match_hint(res: dict[str, Any]) -> str:
+    tips: list[str] = []
+    q = str(res.get("query") or "")
+    if int(res.get("offset") or 0) > 0:
+        tips.append("offset>0 skipped earlier matches; retry with offset=0")
+    if res.get("is_regex", True) and any(ch in q for ch in "()[]{}.$*+?\\"):
+        tips.append("query has regex metacharacters; try is_regex=False for literal search")
+    if res.get("case_sensitive", True) and any(ch.isalpha() for ch in q):
+        tips.append("try case_sensitive=False")
+    if res.get("word_match"):
+        tips.append("try word_match=False")
+    return f"[HINT] No matches ({'; '.join(tips)})." if tips else ""
+
+
 def _fmt_grep_search(res: dict[str, Any]) -> str:
+    off = int(res.get("offset") or 0)
+    off_tag = f" | offset={off}" if off > 0 else ""
+    word_tag = " | word=true" if res.get("word_match") else ""
+    next_hint = (
+        f"[HINT] More results exist; pass offset={off + int(res.get('count') or 0)} for next page."
+        if res.get("truncated") and int(res.get("count") or 0) > 0
+        else ""
+    )
+
     if res.get("files_only"):
         hdr = (
             f"[GREP FILES: query={res.get('query')!r} | engine={res.get('engine')} | "
-            f"{res.get('count')} files | truncated={str(res.get('truncated', False)).lower()}]"
+            f"{res.get('count')} files{off_tag}{word_tag} | truncated={str(res.get('truncated', False)).lower()}]"
         )
         rows = [f"{item['matches']:>5}  {item['path']}" for item in res.get("files") or []]
-        return f"{hdr}\n" + "\n".join(rows) if rows else hdr
+        if not rows:
+            zh = _grep_zero_match_hint(res)
+            return f"{hdr}\n{zh}" if zh else hdr
+        body = "\n".join(rows)
+        return f"{hdr}\n{body}\n{next_hint}" if next_hint else f"{hdr}\n{body}"
 
     ctx = res.get("context_lines", 0)
     hdr = (
         f"[GREP: query={res.get('query')!r} | engine={res.get('engine')} | "
-        f"{res.get('count')} matches | context={ctx} | truncated={str(res.get('truncated', False)).lower()}]"
+        f"{res.get('count')} matches | context={ctx}{off_tag}{word_tag} | truncated={str(res.get('truncated', False)).lower()}]"
     )
     matches = res.get("matches") or []
     if not matches:
-        return hdr
+        zh = _grep_zero_match_hint(res)
+        return f"{hdr}\n{zh}" if zh else hdr
 
     if not ctx:
         rows = [f"{m['path']}:{m['line']}: {m['text']}" for m in matches]
-        return f"{hdr}\n" + "\n".join(rows)
+        body = "\n".join(rows)
+        return f"{hdr}\n{body}\n{next_hint}" if next_hint else f"{hdr}\n{body}"
 
     blocks = [hdr]
     for m in matches:
@@ -323,6 +406,8 @@ def _fmt_grep_search(res: dict[str, Any]) -> str:
         blocks.append(f"> {m['line']:>5} | {m['text']}")
         for a in m.get("after") or []:
             blocks.append(f"  {a['line']:>5} | {a['text']}")
+    if next_hint:
+        blocks.append(next_hint)
     return "\n".join(blocks)
 
 
@@ -362,9 +447,12 @@ def _fmt_code_diagnostics(res: dict[str, Any]) -> str:
         f"clean={str(res.get('clean', True)).lower()} | truncated={str(res.get('truncated', False)).lower()}]"
     )
     items = res.get("diagnostics") or []
-    if not items:
+    checker_warns = res.get("checker_warnings") or []
+    if not items and not checker_warns:
         return hdr
     rows = [hdr]
+    for cw in checker_warns:
+        rows.append(f"[CHECKER WARNING] {cw}")
     for d in items:
         sev = "ERROR" if d.get("severity") == "error" else "WARN"
         code_str = f":{d['code']}" if d.get("code") else ""
@@ -444,13 +532,16 @@ def _fmt_execute_bash(res: dict[str, Any]) -> str:
 
 
 def _fmt_manage_task(res: dict[str, Any]) -> str:
-    if res.get("action") == "wait" or "wake_reason" in res:
+    act = res.get("action")
+    if act == "wait" or "wake_reason" in res:
+        spill_tag = f" | full_log={res['full_output_log']}" if res.get("full_output_log") else ""
         hdr = (
             f"[TASK WAIT: {res.get('task_id') or 'all'} | wake={res.get('wake_reason')} | "
             f"still_running={str(res.get('still_running', False)).lower()} | "
             f"waited={res.get('waited_ms', 0)}ms"
             + (f" | exit_code={res.get('exit_code')}" if res.get("exit_code") is not None else "")
             + (f" | matched={res.get('matched_text')!r}" if res.get("matched_text") else "")
+            + spill_tag
             + "]"
         )
         parts_w = [hdr]
@@ -460,41 +551,55 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
         if res.get("hint"):
             parts_w.append(f"[HINT] {res['hint']}")
         return "\n".join(parts_w)
-    if "new_output" in res and "recent_output" in res:
+
+    if act == "send_input" or "sent_bytes" in res:
+        out = res.get("output") if res.get("output") is not None else (res.get("new_output") or "")
+        hdr = (
+            f"[TASK INPUT SENT: {res.get('task_id')} | {res.get('sent_bytes', 0)} bytes | "
+            f"status={res.get('status')}]"
+        )
+        return f"{hdr}\n{out}" if out else hdr
+
+    if act == "kill" or res.get("killed") or res.get("status") == "killed":
+        hdr = f"[TASK KILLED: {res.get('task_id')} | exit_code={res.get('exit_code')}]"
+        fin = (res.get("final_output") or "").rstrip("\n")
+        return f"{hdr}\n{fin}" if fin else hdr
+
+    if act == "status" or ("new_output" in res and "recent_output" in res):
+        spill_tag = f" | full_log={res['full_output_log']}" if res.get("full_output_log") else ""
         hdr = (
             f"[TASK {res.get('task_id')} | status={res.get('status')} | "
-            f"exit_code={res.get('exit_code')} | shell={res.get('shell')} ({res.get('backend')})]"
+            f"exit_code={res.get('exit_code')} | shell={res.get('shell')} ({res.get('backend')}){spill_tag}]"
         )
         new_out = res.get("new_output") or ""
         rec_out = res.get("recent_output") or ""
         if new_out:
             return f"{hdr}\n{new_out}"
         return f"{hdr}\n{rec_out}" if rec_out else hdr
-    if "tasks" in res and isinstance(res["tasks"], list):
+
+    if act == "list" or ("tasks" in res and isinstance(res["tasks"], list)):
         tasks = res["tasks"]
         if not tasks:
             return "[TASKS: 0 active or retained]"
         rows = [f"[TASKS: {len(tasks)} total]"]
         for t in tasks:
+            sid_tag = (
+                f", session={t['session_id']}"
+                if t.get("session_id") and t.get("session_id") != "default"
+                else ""
+            )
             rows.append(
                 f"  - {t.get('task_id')} | {t.get('status')} (pid={t.get('pid')}, exit={t.get('exit_code')}, "
-                f"shell={t.get('shell')}) | {str(t.get('command', ''))[:80]}"
+                f"shell={t.get('shell')}{sid_tag}) | {str(t.get('command', ''))[:80]}"
             )
         return "\n".join(rows)
-    if "pruned_count" in res:
+
+    if act == "prune" or "pruned_count" in res:
         return (
             f"[TASKS PRUNED: {res.get('pruned_count')} removed | "
             f"remaining={res.get('remaining_tasks', 0)}]"
         )
-    if res.get("killed") or "exit_code" in res and "task_id" in res and "sent_bytes" not in res:
-        return f"[TASK KILLED: {res.get('task_id')} | exit_code={res.get('exit_code')}]"
-    if "sent_bytes" in res:
-        out = res.get("output") or ""
-        hdr = (
-            f"[TASK INPUT SENT: {res.get('task_id')} | {res.get('sent_bytes')} bytes | "
-            f"status={res.get('status')}]"
-        )
-        return f"{hdr}\n{out}" if out else hdr
+
     return json.dumps(res, ensure_ascii=False)
 
 

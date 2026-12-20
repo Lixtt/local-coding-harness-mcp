@@ -7,11 +7,18 @@ import re
 import sys
 from typing import Literal
 
+from .config import (
+    DEFAULT_IGNORED_DIRS,
+    HARNESS_VERSION,
+    IGNORED_METADATA_FILES,
+    LIMITS,
+    NAMING,
+)
+
 IS_WINDOWS = os.name == "nt"
 IS_MACOS = sys.platform == "darwin"
-HARNESS_VERSION = "0.8.2"
-MAX_AUDIT_LOG_BYTES = 5 * 1024 * 1024
-MAX_SPILL_LOG_FILES = 24
+MAX_AUDIT_LOG_BYTES = LIMITS.max_audit_log_bytes
+MAX_SPILL_LOG_FILES = LIMITS.max_spill_log_files
 
 HarnessMode = Literal["architect", "code_writer", "full"]
 ShellName = Literal["auto", "bash", "zsh", "sh", "pwsh", "powershell", "cmd", "wsl"]
@@ -24,55 +31,21 @@ class HarnessError(Exception):
     """Structured recoverable error returned cleanly to the LLM agent."""
 
 
-DEFAULT_IGNORED_DIRS = {
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    ".next",
-    "dist",
-    "build",
-    "target",
-    ".idea",
-    ".vscode",
-    "bin",
-    "obj",
-    "logs",
-    ".tox",
-    ".nox",
-    "htmlcov",
-    ".cache",
-    "coverage",
-    ".eggs",
-    ".gradle",
-    ".terraform",
-}
-
-IGNORED_METADATA_FILES = {
-    ".DS_Store",
-    "Thumbs.db",
-    "desktop.ini",
-}
-
-
 def is_ignored_dir_name(name: str) -> bool:
     """Return True if a directory name is a transient/build/cache artifact excluded from default walks."""
     return (
         name in DEFAULT_IGNORED_DIRS
-        or name.startswith(".harness")
+        or name.startswith(NAMING.harness_dirname)
         or name.endswith(".egg-info")
     )
 
 CATASTROPHIC_PATTERNS = [
-    # Unix / Linux / WSL2 catastrophic patterns
-    re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+/(?:\s|\*|$)"),
-    re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+/(?:\s|\*|$)"),
+    # Unix / Linux / WSL2 catastrophic patterns (combined or split flags, root or entire home wipe)
+    re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:/(?:\s|\*|$)|(?:~|\$HOME|\$\{HOME\})(?:/?\s|/\*|$))"),
+    re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(?:/(?:\s|\*|$)|(?:~|\$HOME|\$\{HOME\})(?:/?\s|/\*|$))"),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?=.*(?:-[a-zA-Z]*r|--recursive)\b)(?=.*(?:-[a-zA-Z]*f|--force)\b).*\s+(?:/(?:\s|\*|$)|(?:~|\$HOME|\$\{HOME\})(?:/?\s|/\*|$))"
+    ),
     re.compile(r"(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\s+/dev/", re.IGNORECASE),
     re.compile(
         r"(?:^|[;&|]\s*)(?:sudo\s+)?dd\s+.*of=/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|disk\d+)",

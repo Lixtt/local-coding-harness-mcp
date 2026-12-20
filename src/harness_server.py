@@ -9,8 +9,8 @@
 # ]
 # ///
 """
-Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade (v0.8.2)
-=================================================================================
+Local Coding Harness MCP Server Entrypoint & Public Compatibility Façade
+========================================================================
 Modular implementation resides in `src/local_harness/`. This entrypoint preserves
 100% CLI, service-runner (`src/harness_server.py`), and `from harness_server import ...`
 compatibility across Windows, WSL2, Linux, and macOS.
@@ -39,14 +39,18 @@ from local_harness import (  # noqa: E402, F401
     IGNORED_METADATA_FILES,
     IS_MACOS,
     IS_WINDOWS,
+    LIMITS,
     MAX_AUDIT_LOG_BYTES,
     MAX_SPILL_LOG_FILES,
     MCP_SERVER_DESCRIPTION,
     MCP_SERVER_INSTRUCTIONS,
+    NAMING,
     SUPPORTED_LINTERS,
+    TIMEOUTS,
     AnnotationProfile,
     BackgroundTask,
     CheckpointFileEntry,
+    CheckpointMixin,
     CodingHarnessEngine,
     DecodedTextFile,
     EditCheckpoint,
@@ -57,6 +61,7 @@ from local_harness import (  # noqa: E402, F401
     OutputFormat,
     PatchOperation,
     SecretRedactingLogFilter,
+    SessionStore,
     ShellName,
     SshEndpoint,
     SshRemoteClient,
@@ -70,6 +75,7 @@ from local_harness import (  # noqa: E402, F401
     copy_uvicorn_log_config_with_redaction,
     create_http_asgi_app,
     decode_text_bytes,
+    default_session_store_path,
     detect_available_shells,
     detect_case_insensitive_fs,
     detect_wsl2,

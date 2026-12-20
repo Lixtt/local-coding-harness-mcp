@@ -8,6 +8,7 @@ import re
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import threading
 import time
@@ -15,7 +16,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Literal
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows)
+    fcntl = None  # type: ignore[assignment]
+
+from .config import LIMITS, NAMING, TIMEOUTS
 from .exceptions import CATASTROPHIC_PATTERNS, CONTROL_SEQUENCES, MAX_SPILL_LOG_FILES, HarnessError, ShellName
+from .fs_utils import parse_env_entries
 from .platform_utils import build_shell_invocation, format_posix_relpath
 from .session import WorkspaceSession
 from .ssh_remote import SshEndpoint, join_remote_posix_path, parse_ssh_workspace_uri, validate_ssh_target
@@ -50,17 +58,34 @@ class TerminalAndTaskMixin:
         except OSError:
             return None
 
+    def _ensure_task_spill_log(
+        self,
+        task: BackgroundTask,
+        sess: WorkspaceSession,
+        *,
+        strip_ansi: bool,
+        min_chars: int,
+    ) -> str | None:
+        full_text, _ = task.get_full_decoded_output(strip_ansi=strip_ansi)
+        if len(full_text) <= min_chars:
+            return task.spill_log_path
+        spill_rel = self._save_spill_log(sess, task.task_id, full_text)
+        if spill_rel:
+            task.spill_log_path = spill_rel
+        return spill_rel
+
     def execute_bash(
         self,
         command: str,
         cwd: str | None = None,
-        wait_ms_before_async: int = 5000,
+        wait_ms_before_async: int = TIMEOUTS.default_sync_exec_wait_ms,
         shell: ShellName = "auto",
+        env: list[str] | None = None,
         env_overrides: dict[str, str] | None = None,
         strip_ansi: bool = True,
-        max_output_chars: int = 24_000,
+        max_output_chars: int = LIMITS.default_terminal_output_chars,
         ssh_target: str | None = None,
-        session_id: str = "default",
+        session_id: str = NAMING.default_session_id,
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
         if sess.mode == "architect":
@@ -77,11 +102,21 @@ class TerminalAndTaskMixin:
                     f"Blocked potentially catastrophic command matching safety filter: {pat.pattern}"
                 )
 
-        wait_ms = max(100, min(int(wait_ms_before_async), 30_000))
-        cap_chars = max(2000, min(int(max_output_chars), 120_000))
+        # Keep synchronous execute_bash safely below ~20s MCP client timeouts
+        wait_ms = max(100, min(int(wait_ms_before_async), TIMEOUTS.max_sync_exec_wait_ms))
+        cap_chars = max(
+            LIMITS.min_terminal_output_chars,
+            min(int(max_output_chars), LIMITS.max_terminal_output_chars),
+        )
         remote_env_overrides: dict[str, str] = {}
+        unset_keys: list[str] = []
         for k, v in sess.persistent_env.items():
             remote_env_overrides[str(k)] = str(v)
+        if env:
+            set_map, unset_keys = parse_env_entries(env)
+            remote_env_overrides.update(set_map)
+            for uk in unset_keys:
+                remote_env_overrides.pop(uk, None)
         if env_overrides:
             for k, v in env_overrides.items():
                 remote_env_overrides[str(k)] = str(v)
@@ -138,13 +173,15 @@ class TerminalAndTaskMixin:
                 prefer_default_shell=self._explicit_default_shell,
             )
 
-        env = os.environ.copy()
-        env.setdefault("TERM", "xterm-256color")
-        env.setdefault("PAGER", "cat")
-        env.setdefault("GIT_PAGER", "cat")
-        env.setdefault("PYTHONUTF8", "1")
-        env.setdefault("PYTHONIOENCODING", "utf-8")
-        env.update(remote_env_overrides)
+        proc_env = os.environ.copy()
+        proc_env.setdefault("TERM", "xterm-256color")
+        proc_env.setdefault("PAGER", "cat")
+        proc_env.setdefault("GIT_PAGER", "cat")
+        proc_env.setdefault("PYTHONUTF8", "1")
+        proc_env.setdefault("PYTHONIOENCODING", "utf-8")
+        for uk in unset_keys:
+            proc_env.pop(uk, None)
+        proc_env.update(remote_env_overrides)
 
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         bg_task = self._spawn_backend_task(
@@ -154,7 +191,7 @@ class TerminalAndTaskMixin:
             shell_label=shell_label,
             run_cwd=run_cwd,
             rel_cwd=rel_cwd,
-            env=env,
+            env=proc_env,
         )
         bg_task.session_id = sess.session_id
 
@@ -168,7 +205,7 @@ class TerminalAndTaskMixin:
         reader.start()
 
         deadline = time.monotonic() + (wait_ms / 1000.0)
-        while time.monotonic() < deadline:
+        while True:
             if bg_task.poll() is not None:
                 reader.join(timeout=0.5)
                 self._cleanup_task_handles(bg_task)
@@ -178,11 +215,12 @@ class TerminalAndTaskMixin:
                 spill_rel: str | None = None
                 if len(full_text) > cap_chars:
                     spill_rel = self._save_spill_log(sess, task_id, full_text)
+                    bg_task.spill_log_path = spill_rel
 
                 output = bg_task.read_all_output(
                     max_chars=cap_chars,
                     strip_ansi=strip_ansi,
-                    head_ratio=0.2,
+                    head_ratio=LIMITS.terminal_head_ratio,
                 )
                 if spill_rel:
                     output += (
@@ -215,7 +253,11 @@ class TerminalAndTaskMixin:
                 if spill_rel:
                     res_dict["full_output_log"] = spill_rel
                 return res_dict
-            time.sleep(0.03)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # Event-driven wakeup (zero busy-wait latency on fast commands; small cap handles PTY exit edge)
+            bg_task.wait_done(min(remaining, 0.15))
 
         with self._tasks_lock:
             self._gc_completed_tasks_locked()
@@ -293,6 +335,14 @@ class TerminalAndTaskMixin:
                     termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
                 except Exception:
                     pass
+                if fcntl is not None and hasattr(termios, "TIOCSWINSZ"):
+                    try:
+                        winsize = struct.pack(
+                            "HHHH", LIMITS.pty_default_rows, LIMITS.pty_default_cols, 0, 0
+                        )
+                        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsize)
+                    except Exception:
+                        pass
             proc = subprocess.Popen(
                 argv,
                 cwd=spawn_cwd,
@@ -361,6 +411,7 @@ class TerminalAndTaskMixin:
                         break
                     time.sleep(0.05)
             task.poll()
+            task.mark_exited()
             return
 
         if task.master_fd is not None:
@@ -394,6 +445,7 @@ class TerminalAndTaskMixin:
                         pass
                     break
             task.poll()
+            task.mark_exited()
             return
 
         if task.process is not None and task.process.stdout is not None:
@@ -407,9 +459,19 @@ class TerminalAndTaskMixin:
                 except OSError:
                     break
         task.poll()
+        task.mark_exited()
 
     @staticmethod
     def _cleanup_task_handles(task: BackgroundTask) -> None:
+        # Join reader thread briefly before closing master_fd so final output drains cleanly
+        reader = task._reader_thread
+        if (
+            reader is not None
+            and task.exit_code is not None
+            and reader is not threading.current_thread()
+            and reader.is_alive()
+        ):
+            reader.join(timeout=0.35)
         if task.master_fd is not None:
             fd = task.master_fd
             task.master_fd = None
@@ -484,6 +546,7 @@ class TerminalAndTaskMixin:
         *,
         force_all: bool = False,
         exclude_task_id: str | None = None,
+        session_id: str | None = None,
     ) -> list[str]:
         now = time.time()
         completed: list[tuple[str, BackgroundTask]] = []
@@ -494,7 +557,8 @@ class TerminalAndTaskMixin:
                     t.ended_at = now
                 self._cleanup_task_handles(t)
                 if tid != exclude_task_id:
-                    completed.append((tid, t))
+                    if session_id is None or t.session_id == session_id:
+                        completed.append((tid, t))
 
         completed.sort(key=lambda pair: (pair[1].ended_at or pair[1].started_at, pair[1].started_at))
         pruned: list[str] = []
@@ -534,15 +598,22 @@ class TerminalAndTaskMixin:
         strip_ansi: bool = True,
         timeout_ms: int = 10_000,
         until_regex: str | None = None,
-        session_id: str = "default",
+        max_output_chars: int | None = None,
+        session_id: str = NAMING.default_session_id,
     ) -> dict[str, Any]:
+        sess = self._get_session(session_id)
+        scope_sid: str | None = None if session_id.strip() == "*" else sess.session_id
+
         with self._tasks_lock:
             if action == "prune":
-                pruned = self._gc_completed_tasks_locked(force_all=True)
-                remaining = len(self._tasks)
+                pruned = self._gc_completed_tasks_locked(force_all=True, session_id=scope_sid)
+                remaining = sum(
+                    1 for t in self._tasks.values() if scope_sid is None or t.session_id == scope_sid
+                )
                 self._audit(
                     "manage_task_prune",
                     {"pruned_count": len(pruned), "remaining_tasks": remaining},
+                    session_id=sess.session_id,
                 )
                 return {
                     "action": "prune",
@@ -555,10 +626,13 @@ class TerminalAndTaskMixin:
                 self._gc_completed_tasks_locked()
                 items = []
                 for tid, t in self._tasks.items():
+                    if scope_sid is not None and t.session_id != scope_sid:
+                        continue
                     t.poll()
                     items.append(
                         {
                             "task_id": tid,
+                            "session_id": t.session_id,
                             "command": t.command,
                             "shell": t.shell,
                             "backend": t.backend,
@@ -571,7 +645,7 @@ class TerminalAndTaskMixin:
                             ),
                         }
                     )
-                return {"tasks": items}
+                return {"action": "list", "session_id": sess.session_id, "tasks": items}
 
             if action == "wait":
                 compiled_re: re.Pattern[str] | None = None
@@ -591,7 +665,11 @@ class TerminalAndTaskMixin:
                     watched_tasks = [self._tasks[x] for x in wanted_ids]
                 else:
                     self._gc_completed_tasks_locked()
-                    watched_tasks = [t for t in self._tasks.values() if t.poll() is None]
+                    watched_tasks = [
+                        t
+                        for t in self._tasks.values()
+                        if t.poll() is None and (scope_sid is None or t.session_id == scope_sid)
+                    ]
                     if not watched_tasks:
                         return {
                             "action": "wait",
@@ -603,8 +681,8 @@ class TerminalAndTaskMixin:
                         }
 
         if action == "wait":
-            # Hard-cap wait window at 12,000 ms so it NEVER triggers ~20s MCP client timeouts (`MCPError code=4`)!
-            bounded_ms = max(100, min(int(timeout_ms), 12_000))
+            # Hard-cap wait window at TIMEOUTS.max_task_wait_ms (<=12s) so it NEVER triggers ~20s MCP client timeouts!
+            bounded_ms = max(100, min(int(timeout_ms), TIMEOUTS.max_task_wait_ms))
             t_start = time.monotonic()
             deadline = t_start + (bounded_ms / 1000.0)
             acc_by_id: dict[str, list[str]] = {t.task_id: [] for t in watched_tasks}
@@ -618,35 +696,48 @@ class TerminalAndTaskMixin:
                     if chunk:
                         acc_by_id[t.task_id].append(chunk)
                     if compiled_re is not None:
-                        joined_so_far = "".join(acc_by_id[t.task_id])
-                        probe_text = joined_so_far if joined_so_far else t.read_all_output(
-                            max_chars=8000, strip_ansi=strip_ansi
-                        )
-                        m = compiled_re.search(probe_text)
+                        unmatched_text, base_off = t.read_unmatched_for_regex(strip_ansi=strip_ansi)
+                        m = compiled_re.search(unmatched_text)
                         if m:
+                            t.advance_regex_cursor(base_off + m.end())
                             wake_reason = "regex_matched"
                             matched_tid = t.task_id
                             matched_text = m.group(0)[:200]
                             break
                     rc = t.poll()
                     if rc is not None:
+                        self._cleanup_task_handles(t)
                         final_tail = t.read_new_output(strip_ansi=strip_ansi)
                         if final_tail:
                             acc_by_id[t.task_id].append(final_tail)
                         t.exit_notified = True
-                        self._cleanup_task_handles(t)
                         wake_reason = "task_exited"
                         matched_tid = t.task_id
                         break
 
                 if wake_reason != "timeout_chunk_elapsed" or time.monotonic() >= deadline:
                     break
-                time.sleep(0.035)
+                rem_wait = deadline - time.monotonic()
+                if rem_wait <= 0:
+                    break
+                if len(watched_tasks) == 1:
+                    watched_tasks[0].wait_output_or_done(min(rem_wait, 0.15))
+                else:
+                    watched_tasks[0].wait_output_or_done(min(rem_wait, 0.04))
 
             waited_ms = int((time.monotonic() - t_start) * 1000)
             still_running = any(t.poll() is None for t in watched_tasks)
+            wait_cap = (
+                max(
+                    LIMITS.min_terminal_output_chars,
+                    min(int(max_output_chars), LIMITS.max_terminal_output_chars),
+                )
+                if max_output_chars is not None
+                else LIMITS.wait_output_cap_chars
+            )
             task_summaries: list[dict[str, Any]] = []
             combined_chunks: list[str] = []
+            primary_spill: str | None = None
             for t in watched_tasks:
                 rc = t.poll()
                 out_piece = "".join(acc_by_id[t.task_id])
@@ -654,6 +745,14 @@ class TerminalAndTaskMixin:
                     combined_chunks.append(f"=== {t.task_id} ===\n{out_piece}")
                 elif out_piece:
                     combined_chunks.append(out_piece)
+                t_spill = self._ensure_task_spill_log(
+                    t,
+                    sess,
+                    strip_ansi=strip_ansi,
+                    min_chars=wait_cap,
+                )
+                if primary_spill is None and t_spill:
+                    primary_spill = t_spill
                 task_summaries.append(
                     {
                         "task_id": t.task_id,
@@ -665,8 +764,13 @@ class TerminalAndTaskMixin:
 
             primary = watched_tasks[0]
             combined_out = "\n".join(combined_chunks)
-            if len(combined_out) > 16_000:
-                combined_out = "... [wait chunk head omitted] ...\n" + combined_out[-16_000:]
+            if len(combined_out) > wait_cap:
+                if primary_spill is None:
+                    primary_spill = self._save_spill_log(sess, primary.task_id, combined_out)
+                    primary.spill_log_path = primary_spill
+                combined_out = "... [wait chunk head omitted] ...\n" + combined_out[-wait_cap:]
+                if primary_spill:
+                    combined_out += f"\n[Full log saved to '{primary_spill}' — inspect with view_file('{primary_spill}', start_line=-80).]"
 
             res_wait: dict[str, Any] = {
                 "action": "wait",
@@ -680,6 +784,8 @@ class TerminalAndTaskMixin:
                 "tasks": task_summaries,
                 "output": combined_out,
             }
+            if primary_spill:
+                res_wait["full_output_log"] = primary_spill
             if still_running and wake_reason == "timeout_chunk_elapsed":
                 res_wait["hint"] = (
                     f"Task still running after {waited_ms}ms safe wait chunk; "
@@ -700,17 +806,46 @@ class TerminalAndTaskMixin:
             rc = task.poll()
             if rc is not None:
                 self._cleanup_task_handles(task)
-            return {
+            status_cap = (
+                max(
+                    LIMITS.min_terminal_output_chars,
+                    min(int(max_output_chars), LIMITS.max_terminal_output_chars),
+                )
+                if max_output_chars is not None
+                else LIMITS.status_recent_output_chars
+            )
+            spill_rel = self._ensure_task_spill_log(
+                task,
+                sess,
+                strip_ansi=strip_ansi,
+                min_chars=status_cap,
+            )
+            raw_new_out = task.read_new_output(strip_ansi=strip_ansi)
+            if len(raw_new_out) > status_cap:
+                if spill_rel is None:
+                    spill_rel = self._save_spill_log(sess, task.task_id, raw_new_out)
+                    task.spill_log_path = spill_rel
+                omitted_n = len(raw_new_out) - status_cap
+                raw_new_out = f"... [omitted {omitted_n} older new-output chars] ...\n" + raw_new_out[-status_cap:]
+                if spill_rel:
+                    raw_new_out += f"\n[Full log saved to '{spill_rel}' — inspect with view_file('{spill_rel}', start_line=-80).]"
+            st_out: dict[str, Any] = {
+                "action": "status",
                 "task_id": task.task_id,
                 "shell": task.shell,
                 "backend": task.backend,
                 "status": "running" if rc is None else "completed",
                 "exit_code": rc,
-                "new_output": task.read_new_output(strip_ansi=strip_ansi),
+                "new_output": raw_new_out,
                 "recent_output": task.read_all_output(
-                    max_chars=8000, strip_ansi=strip_ansi, head_ratio=0.2
+                    max_chars=status_cap,
+                    strip_ansi=strip_ansi,
+                    head_ratio=LIMITS.terminal_head_ratio,
                 ),
             }
+            if spill_rel:
+                st_out["full_output_log"] = spill_rel
+            return st_out
 
         if action == "send_input":
             if task.poll() is not None:
@@ -750,24 +885,33 @@ class TerminalAndTaskMixin:
 
             time.sleep(0.25)
             rc = task.poll()
+            new_out = task.read_new_output(strip_ansi=strip_ansi)
             self._audit(
                 "manage_task_input",
                 {"task_id": task_id, "control_key": control_key, "bytes": len(payload)},
+                session_id=sess.session_id,
             )
             return {
+                "action": "send_input",
                 "task_id": task_id,
+                "sent_bytes": len(payload),
                 "status": "running" if rc is None else "completed",
                 "exit_code": rc,
-                "new_output": task.read_new_output(strip_ansi=strip_ansi),
+                "new_output": new_out,
+                "output": new_out,
             }
 
         if action == "kill":
             self._terminate_process_tree(task)
             self._cleanup_task_handles(task)
             self._audit(
-                "manage_task_kill", {"task_id": task_id, "exit_code": task.exit_code}
+                "manage_task_kill",
+                {"task_id": task_id, "exit_code": task.exit_code},
+                session_id=sess.session_id,
             )
             return {
+                "action": "kill",
+                "killed": True,
                 "task_id": task_id,
                 "status": "killed",
                 "exit_code": task.exit_code,

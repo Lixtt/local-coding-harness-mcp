@@ -7,7 +7,9 @@ Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py set-workspace <path|auto|ssh://host/path> [--no-restart]
     python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-macos|workbuddy|cursor|claude-desktop] [--reveal]
     python3 remote-access/harness_ctl.py install-local-launcher [--output-dir ~/.local/bin] [--workspace auto|env|/path] [--write-gemini-config]
-    python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ssh [--proxy http://127.0.0.1:7897]
+    python3 remote-access/harness_ctl.py use-tunnel --provider none|cloudflare-quick|ngrok|cloudflare-named|tailscale|vps-ws|vps-ssh [--proxy http://127.0.0.1:7897]
+    python3 remote-access/harness_ctl.py deploy-relay --ssh-target <alias-or-user@vps> [--domain <domain>] [--relay-port 18760]
+    python3 remote-access/harness_ctl.py relay-token issue|list|revoke --ssh-target <alias-or-user@vps> [--node <slug>] [--reveal]
     python3 remote-access/harness_ctl.py provision-vps --ssh-target <alias-or-user@vps> [--domain <domain>] [--remote-port <auto|port>]
     python3 remote-access/harness_ctl.py fleet [--ssh-target <alias-or-user@vps>]
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -51,6 +54,20 @@ def _remote_py_b64_cmd(src: str) -> str:
     return f"python3 -c \"import base64;exec(base64.b64decode('{b64}').decode('utf-8'))\""
 DEFAULT_LOG_DIR = RUN_DIR / "logs"
 
+
+def _read_package_version() -> str:
+    ver_file = PROJECT_ROOT / "src" / "local_harness" / "_version.py"
+    try:
+        m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', ver_file.read_text(encoding="utf-8"))
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    return "0.0.0"
+
+
+HARNESS_VERSION = _read_package_version()
+
 MODES = ("architect", "code_writer", "full")
 ANNOTATION_PROFILES = ("standard", "trusted")
 TUNNEL_PROVIDERS = (
@@ -60,8 +77,10 @@ TUNNEL_PROVIDERS = (
     "ngrok",
     "tailscale",
     "tailscale-funnel",
+    "vps-ws",
     "vps-ssh",
 )
+DEFAULT_WS_RELAY_PORT = 18760
 CLIENT_TARGETS = (
     "all",
     "web",
@@ -110,6 +129,7 @@ def _collect_known_secrets(env: dict[str, str]) -> list[str]:
     keys = (
         "HARNESS_URL_SECRET",
         "HARNESS_AUTH_TOKEN",
+        "HARNESS_RELAY_TOKEN",
         "CLOUDFLARE_TUNNEL_TOKEN",
         "NGROK_AUTHTOKEN",
     )
@@ -120,6 +140,8 @@ def _normalize_tunnel_provider(raw: str) -> str:
     cleaned = (raw or "").strip().lower()
     if cleaned == "tailscale":
         return "tailscale-funnel"
+    if cleaned in ("ws", "wss", "relay-ws"):
+        return "vps-ws"
     return cleaned
 
 
@@ -414,6 +436,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("Tunnel Mode     : local-only (stdio / 127.0.0.1 — no VPS or public tunnel configured)")
     elif tcfg.get("provider") == "invalid":
         print(f"Tunnel Mode     : invalid {tcfg.get('_source')} ({tcfg.get('_error')})")
+    elif tcfg.get("provider") == "vps-ws":
+        print(
+            f"Tunnel Mode     : vps-ws ({tcfg.get('relay_url', '')} -> "
+            f"/n/{tcfg.get('node_slug', '')} | zero-SSH scoped token relay)"
+        )
     elif tcfg.get("provider") == "vps-ssh":
         print(
             f"Tunnel Mode     : vps-ssh ({tcfg.get('ssh_target')} -> "
@@ -504,11 +531,19 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
     if prov == "vps-ssh" and not (args.ssh_target and pub_base):
         print("Error: --provider vps-ssh requires both --ssh-target and --public-base-url.", file=sys.stderr)
         return 2
+    if prov == "vps-ws" and not (getattr(args, "relay_url", None) or "").strip():
+        print(
+            "Error: --provider vps-ws requires --relay-url (e.g. wss://your-domain/_relay/connect).",
+            file=sys.stderr,
+        )
+        return 2
 
     if args.cf_tunnel_token and args.cf_tunnel_token.strip():
         _upsert_single_env_key(env_path, "CLOUDFLARE_TUNNEL_TOKEN", args.cf_tunnel_token.strip())
     if args.ngrok_authtoken and args.ngrok_authtoken.strip():
         _upsert_single_env_key(env_path, "NGROK_AUTHTOKEN", args.ngrok_authtoken.strip())
+    if getattr(args, "relay_token", None) and str(args.relay_token).strip():
+        _upsert_single_env_key(env_path, "HARNESS_RELAY_TOKEN", str(args.relay_token).strip())
     if getattr(args, "proxy", None) is not None:
         p_val = str(args.proxy).strip()
         _upsert_single_env_key(env_path, "HARNESS_TUNNEL_PROXY", p_val)
@@ -524,7 +559,33 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         return 0
 
     tunnel_path.parent.mkdir(parents=True, exist_ok=True)
-    if prov == "vps-ssh":
+    if prov == "vps-ws":
+        raw_rurl = str(args.relay_url).strip()
+        if raw_rurl.startswith("https://"):
+            raw_rurl = "wss://" + raw_rurl[8:]
+        elif raw_rurl.startswith("http://"):
+            raw_rurl = "ws://" + raw_rurl[7:]
+        elif "://" not in raw_rurl:
+            raw_rurl = "wss://" + raw_rurl
+        pu = urllib.parse.urlsplit(raw_rurl)
+        r_path = pu.path or "/_relay/connect"
+        if r_path.rstrip("/") in ("", "/_relay"):
+            r_path = "/_relay/connect"
+        norm_rurl = urllib.parse.urlunsplit((pu.scheme, pu.netloc, r_path, "", ""))
+        env_cur = parse_env_file(env_path)
+        raw_slug = (getattr(args, "node_slug", None) or env_cur.get("HARNESS_NODE_NAME") or platform.node() or "node-1").strip()
+        node_slug = sanitize_relay_node_slug(raw_slug)
+        if not pub_base and pu.netloc:
+            http_scheme = "http" if pu.scheme == "ws" else "https"
+            pub_base = f"{http_scheme}://{pu.netloc}/n/{node_slug}"
+        tcfg = {
+            "provider": "vps-ws",
+            "relay_url": norm_rurl,
+            "node_slug": node_slug,
+            "public_base_url": pub_base,
+            "publish_url": True,
+        }
+    elif prov == "vps-ssh":
         rcfg = {
             "ssh_target": args.ssh_target.strip(),
             "bind_host": "127.0.0.1",
@@ -534,7 +595,7 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         }
         relay_path.write_text(json.dumps(rcfg, indent=2) + "\n", encoding="utf-8")
         _chmod_private(relay_path)
-        tcfg: dict[str, Any] = {"provider": "vps-ssh", **rcfg}
+        tcfg = {"provider": "vps-ssh", **rcfg}
     else:
         tcfg = {
             "provider": prov,
@@ -544,7 +605,13 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
     tunnel_path.write_text(json.dumps(tcfg, indent=2) + "\n", encoding="utf-8")
     _chmod_private(tunnel_path)
     url_path.unlink(missing_ok=True)
-    print(f"Configured tunnel provider '{prov}' in {tunnel_path}. Start with `python3 remote-access/tunnel_runner.py`.")
+    restarted = (
+        None
+        if (getattr(args, "no_restart", False) or tunnel_path != DEFAULT_TUNNEL_FILE.resolve())
+        else _restart_local_relay_service_if_installed()
+    )
+    extra_msg = f" ({restarted})" if restarted else ". Start with `python3 remote-access/tunnel_runner.py`."
+    print(f"Configured tunnel provider '{prov}' in {tunnel_path}{extra_msg}")
     return 0
 
 
@@ -582,20 +649,17 @@ def cmd_client_config(args: argparse.Namespace) -> int:
         if pub_base:
             remote_url = f"{pub_base}/{shown_secret}/mcp"
 
-    # Use `--workspace env` by default so stdio clients dynamically read `.env` (`HARNESS_WORKSPACE`)
-    # as a single source of truth — `harness_ctl.py set-workspace` updates all clients at once!
+    # Use `--env-file` + `--workspace env` so stdio clients dynamically track `.env`
+    # (`HARNESS_WORKSPACE`, `HARNESS_MODE`, `HARNESS_ANNOTATION_PROFILE`, `HARNESS_NODE_NAME`)
+    # as a single source of truth — `harness_ctl.py configure` / `set-workspace` updates all clients at once!
     stdio_args = [
         server_script,
         "--transport",
         "stdio",
+        "--env-file",
+        str(env_path),
         "--workspace",
         "env",
-        "--mode",
-        mode,
-        "--node-name",
-        node_name,
-        "--annotation-profile",
-        ann_profile,
     ]
     mcp_json_obj = {
         "mcpServers": {
@@ -687,12 +751,12 @@ def install_local_launcher(
     py_bin = os.path.abspath(str(venv_py if venv_py.exists() else Path(sys.executable)))
     server_script = str((PROJECT_ROOT / "src" / "harness_server.py").resolve())
 
+    env_resolved = str(env_path.expanduser().resolve())
     if os.name == "nt":
         launcher = target_dir / "local-coding-harness-mcp.cmd"
         body = (
             "@echo off\r\n"
-            f'"{py_bin}" "{server_script}" --transport stdio --workspace "{ws_arg}" '
-            f'--mode "{mode}" --node-name "{node_name}" --annotation-profile "{ann_profile}" %*\r\n'
+            f'"{py_bin}" "{server_script}" --transport stdio --env-file "{env_resolved}" --workspace "{ws_arg}" %*\r\n'
         )
         launcher.write_text(body, encoding="utf-8")
     else:
@@ -704,19 +768,16 @@ def install_local_launcher(
             server_script,
             "--transport",
             "stdio",
+            "--env-file",
+            env_resolved,
             "--workspace",
             ws_arg,
-            "--mode",
-            mode,
-            "--node-name",
-            node_name,
-            "--annotation-profile",
-            ann_profile,
         ]
         quoted = " ".join(shlex.quote(p) for p in cmd_parts)
         body = (
             "#!/bin/sh\n"
             "# Auto-generated by Local Coding Harness MCP for Gemini for macOS Local MCP & stdio clients\n"
+            "# Dynamically reads HARNESS_MODE, HARNESS_NODE_NAME, HARNESS_ANNOTATION_PROFILE from --env-file\n"
             f'exec {quoted} "$@"\n'
         )
         launcher.write_text(body, encoding="utf-8")
@@ -726,8 +787,10 @@ def install_local_launcher(
         "launcher_path": str(launcher),
         "python_bin": py_bin,
         "server_script": server_script,
+        "env_file": env_resolved,
         "workspace_mode": ws_arg,
         "node_name": node_name,
+        "annotation_profile": ann_profile,
     }
 
 
@@ -1152,6 +1215,22 @@ def cmd_configure(args: argparse.Namespace) -> int:
     _chmod_private(env_path)
     summary = ", ".join(f"{k}={v}" for k, v in updates.items())
     print(f"Updated {env_path} ({summary}). Existing secrets preserved.")
+
+    # Auto-upgrade any legacy installed `~/.local/bin/local-coding-harness-mcp` launcher for this repo
+    # that still had hardcoded `--annotation-profile` / `--mode` flags so `.env` remains the single source of truth.
+    if env_path == DEFAULT_ENV_FILE.resolve():
+        default_launcher = Path.home() / ".local" / "bin" / (
+            "local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp"
+        )
+        if default_launcher.is_file():
+            try:
+                ln_txt = default_launcher.read_text(encoding="utf-8", errors="replace")
+                if str((PROJECT_ROOT / "src" / "harness_server.py").resolve()) in ln_txt and "--env-file" not in ln_txt:
+                    ws_mode = "auto" if ("--workspace 'auto'" in ln_txt or '--workspace "auto"' in ln_txt or "--workspace auto" in ln_txt) else "env"
+                    install_local_launcher(default_launcher.parent, env_path=env_path, workspace_mode=ws_mode)
+                    print(f"Synced stdio launcher ({default_launcher}) to dynamically load {env_path}.")
+            except OSError:
+                pass
     return 0
 
 
@@ -1401,6 +1480,39 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             emit("FAIL", "3. Tunnel provider check", "Provider 'tailscale-funnel' requires `tailscale` installed.")
         else:
             emit("PASS", "3. Tunnel provider check", "Zero-VPS provider 'tailscale-funnel' ready (`tailscale` found)")
+    elif active_tcfg.get("provider") == "vps-ws":
+        r_url = str(active_tcfg.get("relay_url") or "").strip()
+        n_slug = str(active_tcfg.get("node_slug") or "").strip()
+        r_tok = (env.get("HARNESS_RELAY_TOKEN") or "").strip()
+        if not r_tok:
+            failures += 1
+            emit("FAIL", "3. Zero-SSH WSS relay check", "HARNESS_RELAY_TOKEN is missing from .env.")
+        elif not r_url or not n_slug:
+            failures += 1
+            emit("FAIL", "3. Zero-SSH WSS relay check", "tunnel.json is missing `relay_url` or `node_slug`.")
+        else:
+            pu = urllib.parse.urlsplit(r_url)
+            http_scheme = "http" if pu.scheme in ("ws", "http") else "https"
+            relay_hz = f"{http_scheme}://{pu.netloc}/_relay/healthz"
+            rh_code, rh_json, rh_err = fetch_json_or_status(
+                relay_hz,
+                bypass_proxy=False,
+                proxy_url=detected_proxy,
+                timeout=8.0,
+            )
+            if rh_code == 200 and isinstance(rh_json, dict) and rh_json.get("status") == "ok":
+                emit(
+                    "PASS",
+                    "3. Zero-SSH WSS relay check",
+                    f"{relay_hz} -> HTTP 200 (node_slug={n_slug}, token present in .env; zero SSH required)",
+                )
+            else:
+                failures += 1
+                emit(
+                    "FAIL",
+                    "3. Zero-SSH WSS relay check",
+                    f"{relay_hz} unreachable ({rh_err or f'HTTP {rh_code}'}). Verify VPS relay service & outbound HTTPS.",
+                )
     elif active_tcfg.get("provider") == "vps-ssh":
         ssh_target = str(active_tcfg.get("ssh_target") or "").strip()
         remote_port = active_tcfg.get("remote_port", 18765)
@@ -1592,7 +1704,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "params": {
                     "protocolVersion": "2025-06-18",
                     "capabilities": {},
-                    "clientInfo": {"name": "harness-doctor", "version": "0.8.0"},
+                    "clientInfo": {"name": "harness-doctor", "version": HARNESS_VERSION},
                 },
             }
         ).encode("utf-8")
@@ -1651,6 +1763,14 @@ def sanitize_node_slug(node_name: str) -> str:
     return raw or "node-1"
 
 
+def sanitize_relay_node_slug(node_name: str) -> str:
+    """Normalize a node slug to strictly match `vps_relay_server.NODE_SLUG_RE` (`^[a-z0-9][a-z0-9_-]{0,47}$`)."""
+    raw = re.sub(r"[^a-z0-9_-]+", "-", (node_name or "").strip().lower()).strip("-_")
+    if len(raw) > 48:
+        raw = raw[:48].rstrip("-_")
+    return raw or "node-1"
+
+
 def parse_caddy_routes(caddyfile_text: str) -> tuple[str | None, list[dict[str, Any]]]:
     """Parse primary site domain and `127.0.0.1:<port>` reverse_proxy routes from a Caddyfile."""
     domain: str | None = None
@@ -1677,7 +1797,7 @@ def parse_caddy_routes(caddyfile_text: str) -> tuple[str | None, list[dict[str, 
             seen_ports_routes.add(key)
             routes.append({"route": "/", "slug": "(root)", "port": p, "kind": "root"})
 
-    if not routes:
+    if not routes and "handle " not in (caddyfile_text or "") and "handle_path " not in (caddyfile_text or ""):
         for m_bp in _CADDY_BARE_PROXY_RE.finditer(caddyfile_text or ""):
             p = int(m_bp.group(2))
             routes.append({"route": "/", "slug": "(root)", "port": p, "kind": "bare_root"})
@@ -2071,7 +2191,11 @@ def cmd_provision_vps(args: argparse.Namespace) -> int:
         url_path.write_text(f"{public_base}/{secret}/mcp\n", encoding="utf-8")
         _chmod_private(url_path)
 
-    restarted_msg = None if args.no_restart else _restart_local_relay_service_if_installed()
+    restarted_msg = (
+        None
+        if (args.no_restart or tunnel_path != DEFAULT_TUNNEL_FILE.resolve())
+        else _restart_local_relay_service_if_installed()
+    )
     shown_url = f"{public_base}/{secret}/mcp" if (args.reveal and secret) else f"{public_base}/<secret>/mcp"
     if args.reveal:
         print(SECRET_CREDENTIAL_WARNING, file=sys.stderr)
@@ -2087,8 +2211,371 @@ def cmd_provision_vps(args: argparse.Namespace) -> int:
     return 0
 
 
+def upsert_caddy_ws_relay_routes(
+    caddyfile_text: str,
+    domain: str,
+    relay_port: int = DEFAULT_WS_RELAY_PORT,
+) -> str:
+    """Idempotently add `handle /_relay/*` and `handle /n/*` routes to `/etc/caddy/Caddyfile`."""
+    clean_domain = domain.strip()
+    text = (caddyfile_text or "").replace("\r\n", "\n")
+    ws_block = (
+        "\thandle /_relay/* {\n"
+        f"\t\treverse_proxy 127.0.0.1:{relay_port} {{\n"
+        "\t\t\tflush_interval -1\n"
+        "\t\t}\n"
+        "\t}\n"
+        "\thandle /n/* {\n"
+        f"\t\treverse_proxy 127.0.0.1:{relay_port} {{\n"
+        "\t\t\tflush_interval -1\n"
+        "\t\t}\n"
+        "\t}"
+    )
+
+    if re.search(r"handle\s+/_relay/\*\s*\{", text) and re.search(r"handle\s+/n/\*\s*\{", text):
+        # Update port in place if already configured
+        text = re.sub(
+            r"(handle\s+/(?:_relay|n)/\*\s*\{[\s\S]*?reverse_proxy\s+127\.0\.0\.1:)(\d+)",
+            rf"\g<1>{relay_port}",
+            text,
+        )
+        return text
+
+    dom_pat = re.compile(rf"^{re.escape(clean_domain)}\s*\{{", re.MULTILINE)
+    m_dom = dom_pat.search(text)
+    if m_dom:
+        brace_depth = 0
+        block_start = m_dom.end() - 1
+        block_end = -1
+        for idx in range(block_start, len(text)):
+            if text[idx] == "{":
+                brace_depth += 1
+            elif text[idx] == "}":
+                brace_depth -= 1
+                if brace_depth == 0:
+                    block_end = idx
+                    break
+        if block_end != -1:
+            inner = text[block_start + 1 : block_end]
+            # Upgrade bare single-node reverse_proxy into fallback `handle { ... }` if present
+            if "handle_path " not in inner and not re.search(r"\bhandle\s*\{", inner):
+                m_bare = _CADDY_BARE_PROXY_RE.search(inner)
+                if m_bare:
+                    bare_port = int(m_bare.group(2))
+                    wrapped_root = (
+                        "\thandle {\n"
+                        f"\t\treverse_proxy 127.0.0.1:{bare_port} {{\n"
+                        "\t\t\tflush_interval -1\n"
+                        "\t\t}\n"
+                        "\t}"
+                    )
+                    inner = inner[: m_bare.start()] + wrapped_root + inner[m_bare.end() :]
+            updated_inner = "\n" + ws_block + "\n" + inner.lstrip("\n")
+            return text[: block_start + 1] + updated_inner + text[block_end:]
+
+    stripped = text.strip()
+    if not stripped or (":80 {" in stripped and "/usr/share/caddy" in stripped and "reverse_proxy" not in stripped):
+        return (
+            "# Auto-managed by Local Coding Harness MCP (`harness_ctl.py deploy-relay`)\n"
+            f"{clean_domain} {{\n"
+            f"{ws_block}\n"
+            "}\n"
+        )
+    return text.rstrip() + f"\n\n{clean_domain} {{\n{ws_block}\n}}\n"
+
+
+def _resolve_admin_ssh_target(args: argparse.Namespace) -> str:
+    target = str(getattr(args, "ssh_target", None) or "").strip()
+    if target:
+        return target
+    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
+    relay_path = Path(args.relay_file).resolve()
+    active = resolve_active_tunnel_config(tunnel_path, relay_path) or {}
+    return str(active.get("ssh_target") or "").strip()
+
+
+def cmd_deploy_relay(args: argparse.Namespace) -> int:
+    """Admin-only one-time deployment of the unprivileged Zero-SSH WSS Relay onto a VPS."""
+    ssh_target = _resolve_admin_ssh_target(args)
+    if not ssh_target:
+        print("Error: Pass `--ssh-target <vps-alias-or-user@host>`.", file=sys.stderr)
+        return 2
+    ssh_bin = find_ssh_binary()
+    if not ssh_bin:
+        print("Error: OpenSSH client (`ssh`) not found on PATH.", file=sys.stderr)
+        return 2
+
+    proto_file = RUN_DIR / "ws_relay_proto.py"
+    server_file = RUN_DIR / "vps_relay_server.py"
+    if not proto_file.is_file() or not server_file.is_file():
+        print("Error: Missing remote-access/ws_relay_proto.py or vps_relay_server.py.", file=sys.stderr)
+        return 2
+
+    relay_port = int(getattr(args, "relay_port", DEFAULT_WS_RELAY_PORT) or DEFAULT_WS_RELAY_PORT)
+
+    # Step 1: Probe existing Caddyfile & VPS public IP
+    probe_py = (
+        "import json,subprocess,urllib.request\n"
+        "cf=''\n"
+        "for cmd in (['sudo','-n','cat','/etc/caddy/Caddyfile'],['cat','/etc/caddy/Caddyfile']):\n"
+        "  p=subprocess.run(cmd,capture_output=True,text=True)\n"
+        "  if p.returncode==0: cf=p.stdout; break\n"
+        "pub_ip=''\n"
+        "for u in ('https://api.ipify.org','https://ifconfig.me/ip'):\n"
+        "  try:\n"
+        "    with urllib.request.urlopen(u, timeout=4) as r:\n"
+        "      pub_ip=r.read().decode().strip()\n"
+        "      if pub_ip: break\n"
+        "  except Exception: pass\n"
+        "print(json.dumps({'caddyfile':cf,'pub_ip':pub_ip}))\n"
+    )
+    pr = subprocess.run(
+        [ssh_bin, "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, _remote_py_b64_cmd(probe_py)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=25,
+        check=False,
+    )
+    if pr.returncode != 0:
+        print(f"Error probing VPS {ssh_target!r}: {(pr.stderr or pr.stdout).strip()}", file=sys.stderr)
+        return 1
+    pinfo = json.loads([ln.strip() for ln in (pr.stdout or "").splitlines() if ln.strip()][-1])
+    existing_cf = str(pinfo.get("caddyfile") or "")
+    existing_dom, _ = parse_caddy_routes(existing_cf)
+    domain = (getattr(args, "domain", None) or "").strip() or existing_dom or (
+        f"{pinfo['pub_ip']}.sslip.io" if pinfo.get("pub_ip") else ""
+    )
+    if not domain:
+        print("Error: Could not detect VPS domain; pass `--domain <domain>`.", file=sys.stderr)
+        return 2
+
+    new_cf = upsert_caddy_ws_relay_routes(existing_cf, domain, relay_port=relay_port)
+    unit_text = (
+        "[Unit]\n"
+        "Description=Local Coding Harness Zero-SSH HTTPS/WSS Multi-Node Reverse Relay\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "User=harness-relay\n"
+        "Group=harness-relay\n"
+        "WorkingDirectory=/opt/local-harness-relay\n"
+        f"ExecStart=/usr/bin/python3 -u /opt/local-harness-relay/vps_relay_server.py --host 127.0.0.1 --port {relay_port} --tokens-file /etc/local-harness-relay/tokens.json\n"
+        "Restart=always\n"
+        "RestartSec=2\n"
+        "NoNewPrivileges=yes\n"
+        "PrivateTmp=yes\n"
+        "ProtectSystem=strict\n"
+        "ProtectHome=yes\n"
+        "ReadOnlyPaths=/etc/local-harness-relay\n"
+        "CapabilityBoundingSet=\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+    deploy_payload = {
+        "proto_b64": base64.b64encode(proto_file.read_bytes()).decode("ascii"),
+        "server_b64": base64.b64encode(server_file.read_bytes()).decode("ascii"),
+        "unit_b64": base64.b64encode(unit_text.encode("utf-8")).decode("ascii"),
+        "caddy_b64": base64.b64encode(new_cf.encode("utf-8")).decode("ascii"),
+        "relay_port": relay_port,
+    }
+    deploy_py = (
+        "import base64,json,os,subprocess,sys,tempfile,time,urllib.request\n"
+        "d=json.loads(sys.stdin.read())\n"
+        "def run_s(cmd, **kw):\n"
+        "  r=subprocess.run(cmd,capture_output=True,text=True,**kw)\n"
+        "  if r.returncode!=0: raise RuntimeError(f'{cmd}: {(r.stderr or r.stdout).strip()}')\n"
+        "  return r\n"
+        "if subprocess.run(['id','harness-relay'],capture_output=True).returncode!=0:\n"
+        "  run_s(['sudo','-n','useradd','--system','--no-create-home','--shell','/usr/sbin/nologin','harness-relay'])\n"
+        "run_s(['sudo','-n','mkdir','-p','/opt/local-harness-relay','/etc/local-harness-relay'])\n"
+        "def write_root(dst, raw, mode='0644', owner='root:root'):\n"
+        "  with tempfile.NamedTemporaryFile(delete=False) as tf:\n"
+        "    tf.write(raw); tmp=tf.name\n"
+        "  try:\n"
+        "    run_s(['sudo','-n','install','-m',mode,'-o',owner.split(':')[0],'-g',owner.split(':')[1],tmp,dst])\n"
+        "  finally:\n"
+        "    os.unlink(tmp)\n"
+        "write_root('/opt/local-harness-relay/ws_relay_proto.py', base64.b64decode(d['proto_b64']), '0644')\n"
+        "write_root('/opt/local-harness-relay/vps_relay_server.py', base64.b64decode(d['server_b64']), '0755')\n"
+        "if subprocess.run(['sudo','-n','test','-f','/etc/local-harness-relay/tokens.json']).returncode!=0:\n"
+        "  write_root('/etc/local-harness-relay/tokens.json', b'{\"nodes\": {}}\\n', '0600', 'harness-relay:harness-relay')\n"
+        "run_s(['sudo','-n','chown','harness-relay:harness-relay','/etc/local-harness-relay'])\n"
+        "run_s(['sudo','-n','chmod','0750','/etc/local-harness-relay'])\n"
+        "write_root('/etc/systemd/system/local-harness-ws-relay.service', base64.b64decode(d['unit_b64']), '0644')\n"
+        "run_s(['sudo','-n','systemctl','daemon-reload'])\n"
+        "run_s(['sudo','-n','systemctl','enable','--now','local-harness-ws-relay.service'])\n"
+        "run_s(['sudo','-n','systemctl','restart','local-harness-ws-relay.service'])\n"
+        "with tempfile.NamedTemporaryFile(delete=False) as ctf:\n"
+        "  ctf.write(base64.b64decode(d['caddy_b64'])); ctmp=ctf.name\n"
+        "try:\n"
+        "  run_s(['sudo','-n','caddy','validate','--config',ctmp,'--adapter','caddyfile'])\n"
+        "  run_s(['sudo','-n','install','-m','0644','-o','root','-g','root',ctmp,'/etc/caddy/Caddyfile'])\n"
+        "  run_s(['sudo','-n','systemctl','reload','caddy'])\n"
+        "finally:\n"
+        "  os.unlink(ctmp)\n"
+        "health=None\n"
+        "for _ in range(10):\n"
+        "  try:\n"
+        "    with urllib.request.urlopen(f'http://127.0.0.1:{d[\"relay_port\"]}/_relay/healthz', timeout=2.0) as r:\n"
+        "      health=json.loads(r.read().decode()); break\n"
+        "  except Exception: time.sleep(0.3)\n"
+        "print(json.dumps({'ok': bool(health and health.get('status')=='ok'), 'health': health}))\n"
+    )
+    dep = subprocess.run(
+        [ssh_bin, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, _remote_py_b64_cmd(deploy_py)],
+        input=json.dumps(deploy_payload),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=45,
+        check=False,
+    )
+    if dep.returncode != 0:
+        print(f"Error deploying Zero-SSH WSS relay on {ssh_target!r}: {(dep.stderr or dep.stdout).strip()}", file=sys.stderr)
+        return 1
+    d_out = json.loads([ln.strip() for ln in (dep.stdout or "").splitlines() if ln.strip()][-1])
+    if not d_out.get("ok"):
+        print(f"Warning: relay deployed but local healthz probe did not return ok: {d_out}", file=sys.stderr)
+        return 1
+
+    print("=== Zero-SSH HTTPS/WSS Relay Deployed ===")
+    print(f"  VPS Host      : {ssh_target}")
+    print(f"  Public Domain : https://{domain}")
+    print(f"  Relay WSS URL : wss://{domain}/_relay/connect")
+    print(f"  Service User  : harness-relay (nologin, ProtectSystem=strict, loopback 127.0.0.1:{relay_port})")
+    print(f"  Next Step     : python3 remote-access/harness_ctl.py relay-token issue --ssh-target {ssh_target} --node <machine-name> --reveal")
+    return 0
+
+
+def cmd_relay_token(args: argparse.Namespace) -> int:
+    """Admin-only management (`issue`, `list`, `revoke`) of scoped per-node Zero-SSH relay tokens on VPS."""
+    ssh_target = _resolve_admin_ssh_target(args)
+    if not ssh_target:
+        print("Error: Pass `--ssh-target <vps-alias-or-user@host>`.", file=sys.stderr)
+        return 2
+    ssh_bin = find_ssh_binary()
+    if not ssh_bin:
+        print("Error: OpenSSH client (`ssh`) not found on PATH.", file=sys.stderr)
+        return 2
+
+    action = str(args.token_action).strip().lower()
+    relay_port = int(getattr(args, "relay_port", DEFAULT_WS_RELAY_PORT) or DEFAULT_WS_RELAY_PORT)
+
+    if action == "list":
+        list_py = (
+            "import json,subprocess,urllib.request\n"
+            f"p={relay_port}\n"
+            "data=None\n"
+            "try:\n"
+            "  with urllib.request.urlopen(f'http://127.0.0.1:{p}/_relay/fleet', timeout=5.0) as r:\n"
+            "    data=json.loads(r.read().decode('utf-8','replace'))\n"
+            "except Exception as e:\n"
+            "  data={'error': str(e), 'nodes': []}\n"
+            "print(json.dumps(data))\n"
+        )
+        pr = subprocess.run(
+            [ssh_bin, "-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, _remote_py_b64_cmd(list_py)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        if pr.returncode != 0:
+            print(f"Error listing relay tokens on {ssh_target!r}: {(pr.stderr or pr.stdout).strip()}", file=sys.stderr)
+            return 1
+        res = json.loads([ln.strip() for ln in (pr.stdout or "").splitlines() if ln.strip()][-1])
+        nodes = res.get("nodes") or []
+        print(f"=== Zero-SSH WSS Relay Nodes ({len(nodes)} registered) ===")
+        print(f"{'NODE_SLUG':<22} {'ROUTE':<26} {'STATE':<10} {'PLATFORM':<10} {'VERSION'}")
+        for n in nodes:
+            st = "ONLINE" if n.get("online") else ("REVOKED" if not n.get("enabled", True) else "OFFLINE")
+            print(
+                f"{str(n.get('node_slug')):<22} {str(n.get('route')):<26} {st:<10} "
+                f"{str(n.get('platform') or '-'):<10} {str(n.get('version') or '-')}"
+            )
+        return 0
+
+    raw_node = str(getattr(args, "node", None) or "").strip()
+    if not raw_node:
+        print(f"Error: `--node <slug>` is required for `relay-token {action}`.", file=sys.stderr)
+        return 2
+    slug = sanitize_relay_node_slug(raw_node)
+
+    if action == "issue":
+        raw_token = f"hrly_{secrets.token_urlsafe(32)}"
+        tok_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        req_payload = {"action": "issue", "slug": slug, "token_sha256": tok_hash}
+    else:
+        raw_token = ""
+        req_payload = {"action": "revoke", "slug": slug}
+
+    mutate_py = (
+        "import datetime,json,os,subprocess,sys,tempfile\n"
+        "req=json.loads(sys.stdin.read())\n"
+        "tpath='/etc/local-harness-relay/tokens.json'\n"
+        "p=subprocess.run(['sudo','-n','cat',tpath],capture_output=True,text=True)\n"
+        "data=json.loads(p.stdout) if (p.returncode==0 and p.stdout.strip()) else {'nodes':{}}\n"
+        "nodes=data.setdefault('nodes',{})\n"
+        "slug=req['slug']\n"
+        "now=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')\n"
+        "if req['action']=='issue':\n"
+        "  nodes[slug]={'token_sha256':req['token_sha256'],'enabled':True,'created_at':now}\n"
+        "else:\n"
+        "  existed=slug in nodes\n"
+        "  nodes.pop(slug, None)\n"
+        "with tempfile.NamedTemporaryFile('w',delete=False,encoding='utf-8') as tf:\n"
+        "  json.dump(data, tf, indent=2); tf.write('\\n'); tmp=tf.name\n"
+        "try:\n"
+        "  r=subprocess.run(['sudo','-n','install','-m','0600','-o','harness-relay','-g','harness-relay',tmp,tpath],capture_output=True,text=True)\n"
+        "  if r.returncode!=0: raise RuntimeError(r.stderr or r.stdout)\n"
+        "finally:\n"
+        "  os.unlink(tmp)\n"
+        "cfp=subprocess.run(['sudo','-n','cat','/etc/caddy/Caddyfile'],capture_output=True,text=True)\n"
+        "print(json.dumps({'ok':True,'action':req['action'],'slug':slug,'caddyfile':cfp.stdout if cfp.returncode==0 else ''}))\n"
+    )
+    mr = subprocess.run(
+        [ssh_bin, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, _remote_py_b64_cmd(mutate_py)],
+        input=json.dumps(req_payload),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=25,
+        check=False,
+    )
+    if mr.returncode != 0:
+        print(f"Error updating relay tokens on {ssh_target!r}: {(mr.stderr or mr.stdout).strip()}", file=sys.stderr)
+        return 1
+    m_out = json.loads([ln.strip() for ln in (mr.stdout or "").splitlines() if ln.strip()][-1])
+    if action == "revoke":
+        print(f"Revoked Zero-SSH relay token for node '{slug}' (active tunnel disconnects within ~3s).")
+        return 0
+
+    domain, _ = parse_caddy_routes(str(m_out.get("caddyfile") or ""))
+    domain = (getattr(args, "domain", None) or "").strip() or domain or "<your-vps-domain>"
+    shown_tok = raw_token if getattr(args, "reveal", False) else "<relay_token_hidden_use_--reveal>"
+    if getattr(args, "reveal", False):
+        print(
+            "[SECURITY NOTICE] This token grants ONLY single-route HTTPS tunnel registration for "
+            f"`/n/{slug}/*` (zero VPS shell/SSH access). Store it privately in the target machine's `.env`.",
+            file=sys.stderr,
+        )
+    print(f"=== Issued Zero-SSH Relay Token for '{slug}' (SHA-256 stored on VPS) ===")
+    print(f"  Route Prefix : https://{domain}/n/{slug}/<HARNESS_URL_SECRET>/mcp")
+    print(f"  Relay Token  : {shown_tok}")
+    print("  Run on target machine (ZERO SSH keys required on target!):")
+    print(
+        f"    python3 remote-access/harness_ctl.py use-tunnel --provider vps-ws "
+        f"--relay-url wss://{domain}/_relay/connect --node-slug {slug} --relay-token {shown_tok}"
+    )
+    return 0
+
+
 def cmd_fleet(args: argparse.Namespace) -> int:
-    """Inspect all registered machines and live tunnel health across a shared VPS."""
+    """Inspect all registered machines and live tunnel health across a shared VPS (both vps-ws and vps-ssh)."""
     tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
     relay_path = Path(args.relay_file).resolve()
     ssh_target = str(args.ssh_target or "").strip()
@@ -2103,15 +2590,17 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         print("Error: OpenSSH client (`ssh`) not found on PATH.", file=sys.stderr)
         return 2
 
+    ws_port = int(getattr(args, "relay_port", DEFAULT_WS_RELAY_PORT) or DEFAULT_WS_RELAY_PORT)
     fleet_py = (
         "import json,re,subprocess,urllib.request\n"
+        f"ws_p={ws_port}\n"
         "cf=''\n"
         "for cmd in (['sudo','-n','cat','/etc/caddy/Caddyfile'],['cat','/etc/caddy/Caddyfile']):\n"
         "  p=subprocess.run(cmd,capture_output=True,text=True)\n"
         "  if p.returncode==0: cf=p.stdout; break\n"
         "ss=subprocess.run(['ss','-tln'],capture_output=True,text=True)\n"
-        "bound={int(m) for m in re.findall(r':(18[78]\\d\\d)\\b', ss.stdout or '')}\n"
-        "ports=sorted(bound | {int(m) for m in re.findall(r'127\\.0\\.0\\.1:(18[78]\\d\\d)\\b', cf)})\n"
+        "bound={int(m) for m in re.findall(r':(18[78]\\d\\d)\\b', ss.stdout or '') if int(m)!=ws_p}\n"
+        "ports=sorted(bound | {int(m) for m in re.findall(r'127\\.0\\.0\\.1:(18[78]\\d\\d)\\b', cf) if int(m)!=ws_p})\n"
         "health={}\n"
         "for p in ports:\n"
         "  try:\n"
@@ -2119,7 +2608,13 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         "      health[str(p)]=json.loads(r.read().decode('utf-8','replace'))\n"
         "  except Exception:\n"
         "    health[str(p)]=None\n"
-        "print(json.dumps({'caddyfile':cf,'bound':sorted(bound),'health':health}))\n"
+        "ws_fleet=None\n"
+        "try:\n"
+        "  with urllib.request.urlopen(f'http://127.0.0.1:{ws_p}/_relay/fleet', timeout=4.0) as r:\n"
+        "    ws_fleet=json.loads(r.read().decode('utf-8','replace'))\n"
+        "except Exception:\n"
+        "  ws_fleet=None\n"
+        "print(json.dumps({'caddyfile':cf,'bound':sorted(bound),'health':health,'ws_fleet':ws_fleet}))\n"
     )
     proc = subprocess.run(
         [
@@ -2149,11 +2644,20 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     domain, routes = parse_caddy_routes(str(data.get("caddyfile") or ""))
     bound_set = {int(x) for x in (data.get("bound") or [])}
     health_map: dict[str, Any] = data.get("health") or {}
-    route_by_port = {int(r["port"]): str(r["route"]) for r in routes}
+    route_by_port = {int(r["port"]): str(r["route"]) for r in routes if int(r["port"]) != ws_port}
     all_ports = sorted(set(route_by_port.keys()) | bound_set)
+    ws_nodes = ((data.get("ws_fleet") or {}).get("nodes") or []) if isinstance(data.get("ws_fleet"), dict) else []
 
-    print(f"=== VPS Multi-Node Relay Fleet (domain={domain or 'n/a'} | total_nodes={len(all_ports)}) ===")
-    print(f"{'PORT':<7} {'ROUTE':<24} {'STATE':<13} {'NODE_NAME':<22} {'PLATFORM':<10} {'VERSION'}")
+    total_nodes = len(all_ports) + len(ws_nodes)
+    print(f"=== VPS Multi-Node Relay Fleet (domain={domain or 'n/a'} | total_nodes={total_nodes}) ===")
+    print(f"{'MODE':<10} {'ROUTE':<26} {'STATE':<13} {'NODE_NAME':<22} {'PLATFORM':<10} {'VERSION'}")
+    for n in ws_nodes:
+        st = "ONLINE" if n.get("online") else "OFFLINE"
+        print(
+            f"{'vps-ws':<10} {str(n.get('route') or ''):<26} {st:<13} "
+            f"{str(n.get('node_name') or n.get('node_slug') or '-'):<22} "
+            f"{str(n.get('platform') or '-'):<10} {str(n.get('version') or '-')}"
+        )
     for p in all_ports:
         route_str = route_by_port.get(p, "(unrouted)")
         h = health_map.get(str(p))
@@ -2168,7 +2672,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         else:
             st = "TUNNEL_DOWN"
             n_name, plat, ver = "(offline)", "-", "-"
-        print(f"{p:<7} {route_str:<24} {st:<13} {n_name:<22} {plat:<10} {ver}")
+        print(f"{f'ssh:{p}':<10} {route_str:<26} {st:<13} {n_name:<22} {plat:<10} {ver}")
     return 0
 
 
@@ -2231,18 +2735,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_tun = sub.add_parser(
         "use-tunnel",
         parents=[common],
-        help="switch between local-only, zero-VPS (cloudflare-quick, ngrok, cloudflare-named, tailscale), or vps-ssh",
+        help="switch between local-only, zero-VPS (cloudflare-quick, ngrok, cloudflare-named, tailscale), vps-ws (zero-SSH), or vps-ssh",
     )
     p_tun.add_argument("--provider", required=True, choices=TUNNEL_PROVIDERS, help="tunnel provider to activate")
     p_tun.add_argument("--public-base-url", help="optional static public HTTPS origin (e.g. https://name.ngrok-free.app)")
+    p_tun.add_argument("--relay-url", help="VPS WSS relay URL when --provider vps-ws (e.g. wss://domain/_relay/connect)")
+    p_tun.add_argument("--node-slug", help="node slug when --provider vps-ws (e.g. win-dev)")
+    p_tun.add_argument("--relay-token", help="scoped per-node relay token for --provider vps-ws (saved privately to .env)")
     p_tun.add_argument("--ssh-target", help="SSH alias when --provider vps-ssh")
     p_tun.add_argument("--remote-port", type=int, default=18765, help="VPS loopback port when --provider vps-ssh")
     p_tun.add_argument("--cf-tunnel-token", help="Cloudflare Named Tunnel token (saved privately to .env)")
     p_tun.add_argument("--ngrok-authtoken", help="ngrok authtoken (saved privately to .env)")
     p_tun.add_argument(
         "--proxy",
-        help="outbound HTTP/SOCKS5 proxy URL for cloudflared/doctor (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1)",
+        help="outbound HTTP/SOCKS5 proxy URL for cloudflared/vps-ws/doctor (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1)",
     )
+    p_tun.add_argument("--no-restart", action="store_true", help="do not auto-restart local relay/tunnel service")
 
     p_cfg = sub.add_parser("configure", parents=[common], help="update .env settings while preserving secrets")
     p_cfg.add_argument("--workspace", help="new default HARNESS_WORKSPACE directory")
@@ -2276,6 +2784,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_ap.add_argument("--watch-pid", type=int, help="trigger check immediately when this OS PID exits")
     p_ap.add_argument("--watch-glob", help="trigger check immediately when matching workspace files change")
     p_ap.add_argument("--background", action="store_true", help="run `start` detached in background (.harness/autopilot.pid)")
+
+    p_dr = sub.add_parser(
+        "deploy-relay",
+        parents=[common],
+        help="admin one-time deployment of the unprivileged Zero-SSH HTTPS/WSS multi-node relay on your VPS",
+    )
+    p_dr.add_argument("--ssh-target", help="admin VPS SSH alias or user@host")
+    p_dr.add_argument("--domain", help="public HTTPS domain on VPS (auto-detected from Caddyfile if omitted)")
+    p_dr.add_argument("--relay-port", type=int, default=DEFAULT_WS_RELAY_PORT, help=f"VPS loopback port for relay daemon (default: {DEFAULT_WS_RELAY_PORT})")
+
+    p_rt = sub.add_parser(
+        "relay-token",
+        parents=[common],
+        help="admin management (issue/list/revoke) of scoped per-node Zero-SSH relay tokens on your VPS",
+    )
+    p_rt.add_argument("token_action", choices=("issue", "list", "revoke"), help="token action")
+    p_rt.add_argument("--ssh-target", help="admin VPS SSH alias or user@host")
+    p_rt.add_argument("--node", help="node slug to issue or revoke (e.g. win-dev)")
+    p_rt.add_argument("--domain", help="optional public domain override for printed onboarding command")
+    p_rt.add_argument("--relay-port", type=int, default=DEFAULT_WS_RELAY_PORT, help=argparse.SUPPRESS)
+    p_rt.add_argument("--reveal", action="store_true", help="reveal plaintext node relay token once for onboarding")
 
     p_vps = sub.add_parser(
         "provision-vps",
@@ -2324,6 +2853,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_configure(args)
     if cmd == "autopilot":
         return cmd_autopilot(args)
+    if cmd == "deploy-relay":
+        return cmd_deploy_relay(args)
+    if cmd == "relay-token":
+        return cmd_relay_token(args)
     if cmd == "provision-vps":
         return cmd_provision_vps(args)
     if cmd == "fleet":

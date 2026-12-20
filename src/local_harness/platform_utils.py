@@ -12,6 +12,7 @@ import shutil
 import uuid
 from pathlib import Path, PureWindowsPath
 
+from .config import SYSTEM_PATH_DIRS, USER_HOME_PATH_SUBDIRS
 from .exceptions import HARNESS_VERSION, IS_MACOS, IS_WINDOWS, HarnessError, ShellName
 
 ANSI_ESCAPE_RE = re.compile(
@@ -27,9 +28,28 @@ WSL_UNC_RE = re.compile(
 )
 
 
+def _collapse_cr_overwrites(text: str) -> str:
+    """Collapse in-place terminal progress-bar overwrites (`a\\rb\\rc\\n` -> `c\\n`) while preserving CRLF (`\\r\\n`)."""
+    if "\r" not in text:
+        return text
+    raw_lines = text.split("\n")
+    last_idx = len(raw_lines) - 1
+    out_lines: list[str] = []
+    for idx, line in enumerate(raw_lines):
+        # A trailing `\r` before `\n` (idx < last_idx) is part of a CRLF line ending — preserve it.
+        has_crlf = idx < last_idx and line.endswith("\r")
+        body = line[:-1] if has_crlf else line
+        if "\r" in body:
+            frames = body.split("\r")
+            non_empty = [f for f in frames if f]
+            body = non_empty[-1] if non_empty else ""
+        out_lines.append(f"{body}\r" if has_crlf else body)
+    return "\n".join(out_lines)
+
+
 def strip_ansi_sequences(text: str) -> str:
-    """Remove ANSI/VT100/ConPTY CSI & OSC terminal control sequences while preserving readable text."""
-    return ANSI_ESCAPE_RE.sub("", text)
+    """Remove ANSI/VT100/ConPTY CSI & OSC sequences and collapse `\\r` progress-bar spam while preserving CRLF."""
+    return _collapse_cr_overwrites(ANSI_ESCAPE_RE.sub("", text))
 
 
 def _semver_sort_key(version_dir_name: str) -> tuple[int, ...]:
@@ -82,34 +102,17 @@ def enrich_service_path() -> None:
         except OSError:
             pass
 
+    extra_user_dirs = [
+        str(Path(p.strip()).expanduser())
+        for p in os.environ.get("HARNESS_EXTRA_PATH_DIRS", "").split(os.pathsep)
+        if p.strip()
+    ]
     prepend_candidates = [
-        f"{home}/.local/bin",
-        f"{home}/bin",
+        *extra_user_dirs,
         *macos_user_py_bins,
         *nvm_bins,
-        f"{home}/.pyenv/shims",
-        f"{home}/.local/share/mise/shims",
-        f"{home}/.asdf/shims",
-        f"{home}/.volta/bin",
-        f"{home}/.fnm/current/bin",
-        f"{home}/.local/share/pnpm",
-        f"{home}/.bun/bin",
-        f"{home}/.npm-global/bin",
-        f"{home}/.yarn/bin",
-        f"{home}/.cargo/bin",
-        f"{home}/go/bin",
-        f"{home}/.orbstack/bin",
-        f"{home}/.rd/bin",
-        f"{home}/.kimi-code/bin",
-        f"{home}/miniconda3/bin",
-        f"{home}/miniconda3/condabin",
-        f"{home}/anaconda3/bin",
-        "/opt/homebrew/bin",
-        "/opt/homebrew/sbin",
-        "/home/linuxbrew/.linuxbrew/bin",
-        "/usr/local/bin",
-        "/usr/local/sbin",
-        "/opt/local/bin",
+        *(f"{home}/{sub}" for sub in USER_HOME_PATH_SUBDIRS),
+        *SYSTEM_PATH_DIRS,
     ]
     current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
     seen = set(current)

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Comprehensive unit tests for v0.4.0 architecture, security, lifecycle, and remote-access tooling."""
+"""Core filesystem, search, terminal task supervision, and HTTP security tests."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import io
 import json
@@ -17,13 +18,16 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SRC_DIR = REPO_ROOT / "src"
-REMOTE_ACCESS_DIR = REPO_ROOT / "remote-access"
-sys.path.insert(0, str(SRC_DIR))
-
-from harness_server import (  # noqa: E402
+from tests._helpers import (
+    REMOTE_ACCESS_DIR,
+    REPO_ROOT,
+    SRC_DIR,
+    DualWorkspaceTestCase,
+    load_script_module,
+)
+from harness_server import (
     HARNESS_VERSION,
+    MCP_SERVER_INSTRUCTIONS,
     BackgroundTask,
     CodingHarnessEngine,
     HarnessError,
@@ -33,24 +37,19 @@ from harness_server import (  # noqa: E402
     build_shell_invocation,
     copy_uvicorn_log_config_with_redaction,
     create_http_asgi_app,
+    format_tool_result,
     parse_args,
     parse_windows_wsl_unc_path,
     strip_ansi_sequences,
     translate_cross_platform_path,
 )
 
-
-def _load_module_from_path(module_name: str, file_path: Path):
-    spec = importlib.util.spec_from_file_location(module_name, str(file_path))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+_load_module_from_path = lambda module_name, file_path: load_script_module(file_path, module_name)
 
 
-class V040CoreAndToolingTests(unittest.TestCase):
+class CoreFsTerminalAndSecurityTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix="harness_v040_")
+        self.tmp = tempfile.TemporaryDirectory(prefix="harness_core_")
         self.base = Path(self.tmp.name).resolve()
         self.ws = self.base / "workspace"
         self.outside = self.base / "outside_vault"
@@ -71,7 +70,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_01_read_files_batch_and_edit_lock_registration(self) -> None:
+    def test_read_files_batch_and_edit_lock_registration(self) -> None:
         batch = self.engine.read_files(
             ["src/one.py", "src/two.py", "src/missing.py"],
             max_lines_per_file=1,
@@ -98,7 +97,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         with self.assertRaises(HarnessError):
             self.engine.read_files(["../outside_vault/important.txt"])
 
-    def test_02_delete_path_files_dirs_symlinks_and_boundaries(self) -> None:
+    def test_delete_path_files_dirs_symlinks_and_boundaries(self) -> None:
         # 1. Refuse deleting workspace root itself
         with self.assertRaises(HarnessError):
             self.engine.delete_path(".")
@@ -163,7 +162,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
             self.assertTrue(ext_dir.is_dir())
             self.assertEqual(ext_secret.read_text(encoding="utf-8"), "precious_external_data")
 
-    def test_03_move_path_and_dual_write_boundary_checks(self) -> None:
+    def test_move_path_and_dual_write_boundary_checks(self) -> None:
         # Move/rename inside allowed write subpath
         self.engine.switch_mode("code_writer", allowed_write_subpaths=["docs"])
         (self.ws / "docs" / "draft.md").write_text("v1", encoding="utf-8")
@@ -190,7 +189,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         self.assertTrue(over["overwritten"])
         self.assertEqual((self.ws / "docs" / "published" / "final.md").read_text(encoding="utf-8"), "v2")
 
-    def test_04_ansi_stripping_and_terminal_flag(self) -> None:
+    def test_ansi_stripping_and_terminal_flag(self) -> None:
         noisy = (
             "\x1b[1t\x1b[c\x1b[?1004h\x1b[?9001h"
             "\x1b[32mPASS\x1b[0m: 42 tests\r\n"
@@ -208,7 +207,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         res_raw = self.engine.execute_bash(cmd, strip_ansi=False)
         self.assertIn("\x1b[31mRED_ALERT", res_raw["output"])
 
-    def test_05_background_task_ttl_max_retained_gc_and_prune(self) -> None:
+    def test_background_task_ttl_max_retained_gc_and_prune(self) -> None:
         eng = CodingHarnessEngine(
             workspace_root=self.ws,
             default_mode="code_writer",
@@ -270,7 +269,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         self.assertEqual(pruned["pruned_task_ids"], ["done_manual"])
         self.assertEqual(pruned["remaining_tasks"], 1)
 
-    def test_06_grep_search_invalid_regex_raises_in_both_backends(self) -> None:
+    def test_grep_search_invalid_regex_raises_in_both_backends(self) -> None:
         # 1. Default backend (ripgrep if installed)
         with self.assertRaises(HarnessError):
             self.engine.grep_search("[unclosed_group", is_regex=True)
@@ -280,7 +279,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
             with self.assertRaises(HarnessError):
                 self.engine.grep_search("[unclosed_group", is_regex=True)
 
-    def test_07_mcp_tool_annotations_and_run_safe_exception_shield(self) -> None:
+    def test_mcp_tool_annotations_and_run_safe_exception_shield(self) -> None:
         eng = CodingHarnessEngine(
             workspace_root=self.ws,
             default_mode="code_writer",
@@ -340,7 +339,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
                 self.assertFalse(payload["ok"])
                 self.assertTrue(len(payload["error"]) > 0)
 
-    def test_08_healthz_loopback_vs_public_fingerprint_minimization(self) -> None:
+    def test_healthz_loopback_vs_public_fingerprint_minimization(self) -> None:
         async def dummy_app(scope, receive, send):
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"{}"})
@@ -392,7 +391,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         )
         self.assertEqual(pub_proxied, {"status": "ok"})
 
-    def test_09_cli_node_name_and_wsl_unc_workspace_routing(self) -> None:
+    def test_cli_node_name_and_wsl_unc_workspace_routing(self) -> None:
         args = parse_args(["--node-name", "gpu-rig-02", "--port", "8777"])
         self.assertEqual(args.node_name, "gpu-rig-02")
         self.assertEqual(args.port, 8777)
@@ -420,7 +419,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
             [r"C:\Windows\System32\wsl.exe", "-d", "Ubuntu-24.04", "--cd", "/home/alice/project", "--"],
         )
 
-    def test_10_bootstrap_and_harness_ctl_multi_node_and_redaction(self) -> None:
+    def test_bootstrap_and_harness_ctl_multi_node_and_redaction(self) -> None:
         bootstrap = _load_module_from_path("ra_bootstrap", REMOTE_ACCESS_DIR / "bootstrap.py")
         harness_ctl = _load_module_from_path("ra_harness_ctl", REMOTE_ACCESS_DIR / "harness_ctl.py")
 
@@ -533,7 +532,7 @@ class V040CoreAndToolingTests(unittest.TestCase):
         self.assertNotIn(secret, doc_err.getvalue())
         self.assertIn("[PASS] 1. .env & secret integrity", doc_out.getvalue())
 
-    def test_11_stateless_http_resilience_log_redaction_and_wsl_shell_polish(self) -> None:
+    def test_stateless_http_resilience_log_redaction_and_wsl_shell_polish(self) -> None:
         import logging
 
         # 1. `write_file(append=True)` returns accurate cumulative total_lines
@@ -650,6 +649,299 @@ class V040CoreAndToolingTests(unittest.TestCase):
         code, body_text = asyncio.run(post_tool_with_stale_session())
         self.assertEqual(code, 200)
         self.assertIn("src/one.py", body_text)
+
+
+class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
+    def test_fs_manage_stat_mkdir_copy_move_delete(self) -> None:
+        mk = self.engine.fs_manage("mkdir", "assets/templates")
+        self.assertTrue(mk["created"])
+
+        cp = self.engine.fs_manage("copy", "src/service.py", dst="assets/templates/service_copy.py")
+        self.assertTrue(cp["copied"])
+
+        st = self.engine.fs_manage("stat", "assets/templates/service_copy.py")
+        self.assertTrue(st["exists"])
+        self.assertEqual(st["kind"], "file")
+        self.assertGreater(st["total_lines"], 5)
+
+        mv = self.engine.fs_manage(
+            "move",
+            "assets/templates/service_copy.py",
+            dst="assets/templates/service_renamed.py",
+        )
+        self.assertTrue(mv["moved"])
+
+        dl = self.engine.fs_manage("delete", "assets", recursive=True)
+        self.assertTrue(dl["deleted"])
+        self.assertFalse(self.engine.fs_manage("stat", "assets")["exists"])
+
+    def test_grep_context_lines_files_only_and_find_files_mtime(self) -> None:
+        # 1. Context lines in default engine (ripgrep if available)
+        g_ctx = self.engine.grep_search("self.running = True", context_lines=2)
+        self.assertEqual(g_ctx["count"], 1)
+        hit = g_ctx["matches"][0]
+        self.assertTrue(len(hit["before"]) >= 1)
+        self.assertTrue(len(hit["after"]) >= 1)
+
+        # 2. Context lines & files_only in Python fallback
+        with mock.patch("harness_server.shutil.which", return_value=None):
+            g_py = self.engine.grep_search("self.running = True", context_lines=1)
+            self.assertEqual(g_py["engine"], "python-re")
+            self.assertEqual(len(g_py["matches"][0]["before"]), 1)
+
+            g_files = self.engine.grep_search("self.", is_regex=False, files_only=True)
+            self.assertTrue(g_files["files_only"])
+            self.assertGreaterEqual(g_files["files"][0]["matches"], 2)
+
+        # 3. `find_files(sort_by='mtime')`
+        time.sleep(0.02)
+        newest = self.ws_a / "src" / "newest_mod.py"
+        newest.write_text("NEW = 1\n", encoding="utf-8")
+        ff = self.engine.find_files(pattern="*.py", sort_by="mtime")
+        self.assertEqual(ff["files"][0], "src/newest_mod.py")
+
+    def test_terminal_tail_priority_spillover_git_blame_and_compact_formatter(self) -> None:
+        # 1. Long terminal output preserves bottom 80% tail AND spills full log to `.harness/tmp/cmd_*.log`
+        py_exe = f'& "{sys.executable}"' if self.engine.is_windows else f'"{sys.executable}"'
+        res_exec = self.engine.execute_bash(
+            f'{py_exe} -c "for i in range(600): print(f\'LINE_{{i:04d}}_PAYLOAD_DATA\')"',
+            max_output_chars=2500,
+        )
+        self.assertEqual(res_exec["status"], "completed")
+        self.assertIn("LINE_0000_PAYLOAD_DATA", res_exec["output"])
+        self.assertIn("LINE_0599_PAYLOAD_DATA", res_exec["output"])
+        self.assertIn("full_output_log", res_exec)
+        spill_file = self.ws_a / res_exec["full_output_log"]
+        self.assertTrue(spill_file.is_file())
+        self.assertIn("LINE_0300_PAYLOAD_DATA", spill_file.read_text(encoding="utf-8"))
+
+        # 2. Enhanced `git_inspect` (`branches`, `blame`, `stash`)
+        br = self.engine.git_inspect("branches")
+        self.assertEqual(br["exit_code"], 0)
+        bl = self.engine.git_inspect("blame", target="src/service.py", start_line=1, end_line=8)
+        self.assertEqual(bl["exit_code"], 0)
+        self.assertIn("WorkerPool", bl["output"])
+
+        # 3. Compact output formatter & FastMCP operational playbook instructions
+        vf_raw = self.engine.view_file("src/service.py", start_line=1, end_line=5)
+        compact_str = format_tool_result("view_file", vf_raw, output_format="compact")
+        json_str = format_tool_result("view_file", vf_raw, output_format="json")
+        self.assertTrue(compact_str.startswith("[FILE: src/service.py"))
+        self.assertLess(len(compact_str), len(json_str))
+
+        mcp = build_mcp_server(self.engine, output_format="compact")
+        self.assertIn("apply_patch", MCP_SERVER_INSTRUCTIONS)
+        mcp_out = asyncio.run(mcp.call_tool("code_outline", {"path": "src/service.py"}))
+        blocks = mcp_out.content if hasattr(mcp_out, "content") else mcp_out
+        self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
+
+        # 4. Strictly 15 orthogonal core IDE MCP tools with zero legacy alias bloat
+        listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
+        self.assertEqual(len(listed_names), 15)
+        self.assertIn("code_diagnostics", listed_names)
+        self.assertIn("mission_control", listed_names)
+        self.assertNotIn("switch_mode", listed_names)
+        self.assertNotIn("delete_path", listed_names)
+        self.assertNotIn("task_tracker", listed_names)
+        with self.assertRaises(Exception):
+            asyncio.run(mcp.call_tool("task_tracker", {"action": "read"}))
+
+    def test_mcp_ergonomics_is_error_schemas_brief_init_batch_budget_cr_collapse_and_search_git(self) -> None:
+        from local_harness._remote_agent import handle_req as remote_handle_req
+        from local_harness.config import LIMITS
+
+        # 1. Native MCP `isError=True`, 100% parameter descriptions, and typed nested schemas
+        mcp = build_mcp_server(self.engine, output_format="compact")
+        tools = asyncio.run(mcp.list_tools())
+        self.assertEqual(len(tools), 15)
+        for t in tools:
+            mt = t.to_mcp_tool()
+            schema = mt.model_dump(exclude_none=True, by_alias=True)["inputSchema"]
+            props = schema.get("properties") or {}
+            for pname, pdef in props.items():
+                self.assertIn("description", pdef, f"Missing schema description on {mt.name}.{pname}")
+            if mt.name == "edit_file":
+                edits_schema = json.dumps(props["edits"])
+                self.assertIn("old_text", edits_schema)
+                self.assertIn("anchor", edits_schema)
+            if mt.name == "apply_patch":
+                ops_schema = json.dumps(props["operations"])
+                self.assertIn("move_to", ops_schema)
+            if mt.name == "mission_control":
+                ms_schema = json.dumps(props["milestones"])
+                self.assertIn("verify_cmd", ms_schema)
+                self.assertIn('"type": "string"', ms_schema)
+            if mt.name == "fs_manage":
+                self.assertIn("checkpoint_id", props)
+
+        err_res = asyncio.run(mcp.call_tool("view_file", {"path": "does_not_exist_abc.py"}))
+        wire_err = err_res.to_mcp_result().model_dump(by_alias=True, exclude_none=True)
+        self.assertTrue(wire_err.get("isError"), f"Expected MCP isError=True on failure, got {wire_err}")
+        err_payload = json.loads(err_res.content[0].text)
+        self.assertFalse(err_payload["ok"])
+
+        # Plain-string milestones remain accepted by `mission_control` via MCP
+        ms_res = asyncio.run(
+            mcp.call_tool(
+                "mission_control",
+                {"action": "init", "goal": "Check string milestones", "milestones": ["Step A", "Step B"]},
+            )
+        )
+        self.assertFalse(bool(ms_res.is_error))
+        self.assertIn("Step A", ms_res.content[0].text)
+        self.engine.mission_control(action="clear")
+
+        # 2. Progress-bar `\r` collapsing while preserving standard CRLF
+        self.assertEqual(strip_ansi_sequences("10% |#|\r50% |###|\r100% |#####|\n"), "100% |#####|\n")
+        self.assertEqual(strip_ansi_sequences("Epoch 1\rEpoch 2\r\nDone\r\n"), "Epoch 2\r\nDone\r\n")
+        self.assertEqual(strip_ansi_sequences("line1\r\nline2\r\n"), "line1\r\nline2\r\n")
+
+        # 3. `manage_task(action="status")` bounds huge `new_output` bursts (anti-context-bomb)
+        py_exe = f'& "{sys.executable}"' if self.engine.is_windows else f'"{sys.executable}"'
+        bg = self.engine.execute_bash(
+            f'{py_exe} -c "import time; time.sleep(0.3); print(\'X\' * 15000); time.sleep(1.5)"',
+            wait_ms_before_async=100,
+        )
+        self.assertEqual(bg["status"], "running")
+        tid = bg["task_id"]
+        try:
+            time.sleep(0.7)
+            st = self.engine.manage_task("status", task_id=tid, max_output_chars=2400)
+            self.assertLess(len(st["new_output"]), 3200)
+            self.assertIn("omitted", st["new_output"])
+            self.assertTrue(st.get("full_output_log"))
+        finally:
+            self.engine.manage_task("kill", task_id=tid)
+
+        # 4. `read_files` single batched session persist, global total-char cap, and image formatting
+        store_file = self.base / "batch_sessions.json"
+        eng_batch = CodingHarnessEngine(
+            workspace_root=self.ws_a,
+            default_mode="code_writer",
+            prefer_pipe_backend=True,
+            session_store_path=store_file,
+        )
+        for i in range(6):
+            (self.ws_a / f"batch_{i}.txt").write_text(f"file_{i}_" + ("A" * 1800) + "\n", encoding="utf-8")
+        # Minimal valid 1x1 PNG
+        png_bytes = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00\x00\x04\x00\x01"
+            b"\xf6\x178U\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (self.ws_a / "tiny.png").write_bytes(png_bytes)
+
+        with mock.patch.object(
+            eng_batch._session_store,
+            "write_serialized",
+            wraps=eng_batch._session_store.write_serialized,
+        ) as spy_write:
+            rf = eng_batch.read_files([f"batch_{i}.txt" for i in range(6)] + ["tiny.png"])
+            self.assertEqual(rf["succeeded"], 7)
+            # Must flush session store ONCE at batch end instead of 7x fsync!
+            self.assertEqual(spy_write.call_count, 1)
+        rf_txt = format_tool_result("read_files", rf, output_format="compact")
+        self.assertIn("[IMAGE: image/png 1x1", rf_txt)
+
+        # Global batch character budget defers tail files cleanly
+        from dataclasses import replace as dc_replace
+        with mock.patch(
+            "local_harness.engine_read.LIMITS",
+            dc_replace(LIMITS, max_batch_read_total_chars=4000),
+        ):
+            rf_cap = eng_batch.read_files([f"batch_{i}.txt" for i in range(6)])
+            self.assertGreaterEqual(rf_cap.get("budget_deferred", 0), 1)
+            self.assertIn("deferred=", format_tool_result("read_files", rf_cap, output_format="compact"))
+
+        # 5. `harness_init` auto-brief on state updates, `recent_checkpoints`, explicit `checkpoint_id` undo & stale size delta
+        full_init_txt = format_tool_result("harness_init", eng_batch.harness_init(), output_format="compact")
+        brief_init = eng_batch.harness_init(env=["MY_OPT_FLAG=1"])
+        self.assertTrue(brief_init.get("brief"))
+        brief_init_txt = format_tool_result("harness_init", brief_init, output_format="compact")
+        self.assertIn("[HARNESS STATE", brief_init_txt)
+        self.assertIn("MY_OPT_FLAG=1", brief_init_txt)
+        self.assertLess(len(brief_init_txt), len(full_init_txt))
+
+        target_f = self.ws_a / "batch_0.txt"
+        eng_batch.view_file("batch_0.txt")
+        e_res = eng_batch.edit_file("batch_0.txt", old_text="file_0_", new_text="edited_0_")
+        cp_id = e_res["checkpoint_id"]
+        init_with_cp = eng_batch.harness_init(brief=True)
+        self.assertTrue(any(c["checkpoint_id"] == cp_id for c in init_with_cp.get("recent_checkpoints", [])))
+
+        # External modification triggers stale-lock error with exact byte-size delta
+        target_f.write_text("externally modified\n", encoding="utf-8")
+        with self.assertRaises(HarnessError) as ctx_stale:
+            eng_batch.edit_file("batch_0.txt", old_text="edited_0_", new_text="again_")
+        self.assertIn("was ", str(ctx_stale.exception))
+        self.assertIn("now ", str(ctx_stale.exception))
+
+        # Explicit `checkpoint_id` parameter on `fs_manage(action="undo")`
+        undo_res = eng_batch.fs_manage("undo", checkpoint_id=cp_id)
+        self.assertIn(cp_id, undo_res["rewound_checkpoints"])
+        self.assertTrue(target_f.read_text(encoding="utf-8").startswith("file_0_"))
+
+        # 6. `grep_search(word_match=True, offset=...)` (ripgrep + Python fallback + Remote-SSH parity) & hints
+        (self.ws_a / "words.py").write_text(
+            "run = 1\nrunner = 2\nrun_fast = 3\nrun = 4\nrun = 5\n",
+            encoding="utf-8",
+        )
+        g_word = eng_batch.grep_search("run", path="words.py", word_match=True)
+        self.assertEqual(g_word["count"], 3)
+        g_page1 = eng_batch.grep_search("run", path="words.py", word_match=True, max_results=2, offset=0)
+        g_page2 = eng_batch.grep_search("run", path="words.py", word_match=True, max_results=2, offset=2)
+        self.assertEqual([m["line"] for m in g_page1["matches"]], [1, 4])
+        self.assertTrue(g_page1["truncated"])
+        self.assertIn("offset=2", format_tool_result("grep_search", g_page1, output_format="compact"))
+        self.assertEqual([m["line"] for m in g_page2["matches"]], [5])
+
+        with mock.patch("shutil.which", return_value=None):
+            g_py_w = eng_batch.grep_search("run", path="words.py", word_match=True, max_results=1, offset=1)
+            self.assertEqual(g_py_w["engine"], "python-re")
+            self.assertEqual([m["line"] for m in g_py_w["matches"]], [4])
+
+        g_zero = eng_batch.grep_search("foo(bar)", path="words.py", is_regex=True)
+        self.assertEqual(g_zero["count"], 0)
+        self.assertIn("is_regex=False", format_tool_result("grep_search", g_zero, output_format="compact"))
+
+        # Remote-SSH kernel parity for `grep` (`word_match`, `offset`) & `git_inspect` (`stat_only`)
+        r_grep = remote_handle_req(
+            {
+                "op": "grep",
+                "workspace_root": str(self.ws_a),
+                "cwd": str(self.ws_a),
+                "query": "run",
+                "path": "words.py",
+                "word_match": True,
+                "max_results": 1,
+                "offset": 1,
+            }
+        )
+        self.assertEqual([m["line"] for m in r_grep["matches"]], [4])
+
+        # 7. `git_inspect(..., stat_only=True)` local & remote kernel parity
+        (self.ws_a / "src" / "service.py").write_text(
+            (self.ws_a / "src" / "service.py").read_text(encoding="utf-8") + "\n# stat check\n",
+            encoding="utf-8",
+        )
+        g_stat = eng_batch.git_inspect("diff", stat_only=True)
+        self.assertEqual(g_stat["exit_code"], 0)
+        self.assertIn("src/service.py", g_stat["output"])
+        self.assertIn("insertion", g_stat["output"])
+        self.assertNotIn("+# stat check", g_stat["output"])
+
+        r_gstat = remote_handle_req(
+            {
+                "op": "git_inspect",
+                "workspace_root": str(self.ws_a),
+                "cwd": str(self.ws_a),
+                "subcommand": "diff",
+                "stat_only": True,
+            }
+        )
+        self.assertEqual(r_gstat["exit_code"], 0)
+        self.assertIn("src/service.py", r_gstat["output"])
+        self.assertNotIn("+# stat check", r_gstat["output"])
 
 
 if __name__ == "__main__":

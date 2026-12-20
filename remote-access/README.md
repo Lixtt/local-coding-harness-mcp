@@ -11,9 +11,10 @@
 | 文件 | 作用 |
 | --- | --- |
 | `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`，支持 `--proxy`）并可选一步写入免 VPS `tunnel.json` 或 VPS `relay.json` |
-| `harness_ctl.py` | 跨平台统一运维、工作区一键同步与六步体检 CLI（`status`、`show-url`、`set-workspace`、`install-local-launcher`、`client-config`、`use-tunnel`、`configure`、`doctor`） |
+| `harness_ctl.py` | 跨平台统一运维、零 SSH 中继部署与令牌签发（`deploy-relay`、`relay-token`）、多机编排与六步体检 CLI（`status`、`show-url`、`set-workspace`、`install-local-launcher`、`client-config`、`use-tunnel`、`fleet`、`configure`、`doctor`） |
+| `vps_relay_server.py`、`ws_tunnel_client.py`、`ws_relay_proto.py` | **零 SSH 纯标准库 HTTPS/WSS 反向中继套件**：VPS 以无登录权限的 `harness-relay` 监听回环 `127.0.0.1:18760`，开发机仅凭单机可吊销 `HARNESS_RELAY_TOKEN` 出站 443 挂载 `/n/<node_slug>/*`，0 秒重连接管且零 SSH 密钥暴露 |
 | `server_runner.py` | 跨平台本地 HTTP MCP 服务守护进程（5 MB 日志自动轮转、`logs/server.pid` 维护、`.env` 全量透传） |
-| `tunnel_runner.py` | **统一隧道守护进程**：原生支持 `cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale-funnel` 四种免 VPS 模式及 `vps-ssh` 模式（密钥均走环境变量不进进程命令行、自动发布 `current-url.txt`） |
+| `tunnel_runner.py` | **统一隧道守护进程**：原生支持 `vps-ws`（零 SSH 中继）、`cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale-funnel` 及 `vps-ssh` 模式（密钥均走环境变量不进进程命令行、自动发布 `current-url.txt`） |
 | `relay_runner.py` / `ngrok_runner.py` | 独立 OpenSSH / ngrok 单一用途守护脚本（与 `tunnel_runner.py` 并存） |
 | `install-windows-tasks.ps1` | Windows 无窗口登录自启计划任务注册/卸载（`LocalCodingHarnessServer` + `LocalCodingHarnessRelay`，自动平滑迁移并清理旧版 `LocalCodingHarnessGemini*` 任务） |
 | `switch-to-wsl.ps1` | 一键停用 Windows 端计划任务并移交至 WSL2 `systemd --user` 双守护，同时注册无窗口 `LocalCodingHarnessWslBoot` 登录自唤醒触发器 |
@@ -97,7 +98,28 @@ python3 remote-access/bootstrap.py \
 python3 remote-access/harness_ctl.py doctor
 ```
 
-## 3. 自有 VPS 进阶方案：VPS + Caddy + SSH 反向隧道
+## 3. 自有 VPS 最推荐方案：零 SSH 纯 HTTPS/WSS 多机反向中继（`vps-ws`）
+
+传统 SSH 反向隧道需要给每台开发机发放 VPS SSH 权限；改用内置纯标准库 `vps-ws` 中继后，**开发机完全不需要 VPS 的 SSH 密钥或登录权限**，仅凭管理员签发的单机可吊销 Token 出站访问 HTTPS 443 即可：
+
+```bash
+# 1. 仅在管理员本机执行一次：部署无特权 harness-relay systemd 服务并自动更新 Caddy /_relay/* 与 /n/* 路由
+python3 remote-access/harness_ctl.py deploy-relay --ssh-target my-relay-vps
+
+# 2. 管理员为每台开发机签发独立 Token（VPS 仅保存 SHA-256 哈希，支持 list / revoke 随时吊销）
+python3 remote-access/harness_ctl.py relay-token issue --ssh-target my-relay-vps --node win-workstation --reveal
+
+# 3. 在目标开发机执行（零 SSH 密钥依赖，Token 仅保存在 0600 .env 中，重启守护即可生效）
+python3 remote-access/harness_ctl.py use-tunnel --provider vps-ws \
+  --relay-url wss://mcp.example.com/_relay/connect \
+  --node-slug win-workstation \
+  --relay-token <hrly_...>
+python3 remote-access/harness_ctl.py doctor
+```
+
+公网接入地址统一为 `https://<domain>/n/<node_slug>/<HARNESS_URL_SECRET>/mcp`，且可与既有 `vps-ssh` 路由在同一台 Caddy 上无痛共存。
+
+## 4. 自有 VPS 传统兼容方案：VPS + Caddy + SSH 反向隧道（`vps-ssh`）
 
 ```powershell
 # Windows（在仓库根目录执行）
