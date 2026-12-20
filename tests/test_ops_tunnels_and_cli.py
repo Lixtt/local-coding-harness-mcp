@@ -673,6 +673,39 @@ class OpsTunnelsAndCliTests(DualWorkspaceTestCase):
             self.assertIn("[PASS] 6. Public MCP initialize handshake", doc_ok_out.getvalue())
             self.assertIn("protocolVersion=2025-06-18", doc_ok_out.getvalue())
             self.assertNotIn(secret, doc_ok_out.getvalue())
+
+            # Startup grace retry: transient ConnectionRefused on Step 2 right after `systemctl restart` recovers cleanly
+            real_fetch = harness_ctl.fetch_json_or_status
+            flaky_calls = {"local": 0}
+
+            def _flaky_fetch(url: str, **kw: Any) -> tuple[int | None, Any, str | None]:
+                if url.endswith(f"127.0.0.1:{mock_port}/healthz") and flaky_calls["local"] < 2:
+                    flaky_calls["local"] += 1
+                    return None, None, "URLError: <urlopen error [Errno 111] Connection refused>"
+                return real_fetch(url, **kw)
+
+            retry_out, retry_err = io.StringIO(), io.StringIO()
+            with mock.patch.object(harness_ctl, "fetch_json_or_status", side_effect=_flaky_fetch), mock.patch(
+                "shutil.which", return_value="/opt/homebrew/bin/cloudflared"
+            ), redirect_stdout(retry_out), redirect_stderr(retry_err):
+                rc_retry = harness_ctl.main(
+                    [
+                        "doctor",
+                        "--wait-sec",
+                        "2.0",
+                        "--env-file",
+                        str(env_f),
+                        "--tunnel-file",
+                        str(tunnel_f),
+                        "--relay-file",
+                        str(relay_f),
+                        "--url-file",
+                        str(url_f),
+                    ]
+                )
+            self.assertEqual(rc_retry, 0, msg=retry_out.getvalue() + "\n" + retry_err.getvalue())
+            self.assertEqual(flaky_calls["local"], 2)
+            self.assertIn("[PASS] 2. Local loopback /healthz", retry_out.getvalue())
         finally:
             httpd.shutdown()
             httpd.server_close()

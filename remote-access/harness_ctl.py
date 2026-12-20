@@ -30,6 +30,7 @@ import socket
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1387,13 +1388,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"Valid configuration & 0600 .env permissions (node={node_label}, workspace={ws_str}, port={port}){adv_suffix}",
             )
 
-    # Step 2: Local loopback /healthz
+    # Step 2: Local loopback /healthz (brief startup retry avoids false FAIL right after `systemctl restart`)
     local_health_url = f"http://127.0.0.1:{port}/healthz"
+    wait_budget = max(0.0, float(getattr(args, "wait_sec", 3.0) or 0.0))
+    l_deadline = time.monotonic() + wait_budget
     l_code, l_json, l_err = fetch_json_or_status(
         local_health_url,
         bypass_proxy=True,
         timeout=4.0,
     )
+    while l_code is None and time.monotonic() < l_deadline:
+        time.sleep(min(0.5, max(0.05, l_deadline - time.monotonic())))
+        l_code, l_json, l_err = fetch_json_or_status(
+            local_health_url,
+            bypass_proxy=True,
+            timeout=4.0,
+        )
     if l_code == 200 and isinstance(l_json, dict) and l_json.get("status") == "ok":
         ver = l_json.get("version", "legacy")
         srv_node = l_json.get("node_name", "n/a")
@@ -1651,12 +1661,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         emit("SKIP", "6. Public MCP initialize handshake", "Skipped (no active public URL)")
     else:
         pub_health_url = f"{public_base}/healthz"
+        p_deadline = time.monotonic() + wait_budget
         p_code, p_json, p_err = fetch_json_or_status(
             pub_health_url,
             bypass_proxy=False,
             proxy_url=detected_proxy,
             timeout=10.0,
         )
+        while p_code in (502, 503) and time.monotonic() < p_deadline:
+            time.sleep(min(0.6, max(0.05, p_deadline - time.monotonic())))
+            p_code, p_json, p_err = fetch_json_or_status(
+                pub_health_url,
+                bypass_proxy=False,
+                proxy_url=detected_proxy,
+                timeout=10.0,
+            )
         if p_code == 200 and isinstance(p_json, dict) and p_json.get("status") == "ok":
             minimized = set(p_json.keys()) == {"status"}
             fp_note = "fingerprint-minimized" if minimized else "legacy metadata exposed"
@@ -2829,6 +2848,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", parents=[common], help="run end-to-end local, SSH, and public security checks")
     p_doc.add_argument("--local-only", action="store_true", help="skip remote SSH and public HTTPS checks")
+    p_doc.add_argument(
+        "--wait-sec",
+        type=float,
+        default=3.0,
+        help="grace window in seconds to retry transient startup ConnectionRefused/502/503 right after restart (default: 3.0)",
+    )
 
     return parser
 
