@@ -86,11 +86,12 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
     subs_str = ", ".join(subs) if subs else "*"
     sessions = ", ".join(res.get("active_sessions") or ["default"])
 
+    orphan_tag = f" | orphan_groups={res['orphan_groups']}" if res.get("orphan_groups") else ""
     if res.get("brief"):
         lines = [
             f"[HARNESS STATE v{res.get('version')} | node={res.get('node_name')} | session={res.get('session_id', 'default')} | mode={res.get('mode')} (write={subs_str})]",
             f"workspace : {res.get('workspace_root')} (cwd={res.get('current_cwd')})",
-            f"sessions  : [{sessions}] | bg_tasks={res.get('active_background_tasks', 0)} | checkpoints={res.get('checkpoints_count', 0)}",
+            f"sessions  : [{sessions}] | bg_tasks={res.get('active_background_tasks', 0)}{orphan_tag} | checkpoints={res.get('checkpoints_count', 0)}",
         ]
         penv = res.get("persistent_env") or {}
         if penv:
@@ -124,7 +125,7 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
         f"workspace : {res.get('workspace_root')} (cwd={res.get('current_cwd')})",
         f"runtime   : {res.get('runtime_environment')} | {res.get('platform')} | backend={res.get('terminal_backend')}",
         f"shells    : {shells} (default={res.get('default_shell')}) | rg={res.get('ripgrep_available')}",
-        f"git & env : {git_str} | stack=[{stack}] | sessions=[{sessions}] | bg_tasks={res.get('active_background_tasks', 0)} | checkpoints={res.get('checkpoints_count', 0)}",
+        f"git & env : {git_str} | stack=[{stack}] | sessions=[{sessions}] | bg_tasks={res.get('active_background_tasks', 0)}{orphan_tag} | checkpoints={res.get('checkpoints_count', 0)}",
     ]
     penv = res.get("persistent_env") or {}
     if penv:
@@ -216,7 +217,13 @@ def _fmt_view_file(res: dict[str, Any]) -> str:
     path = res.get("path", "")
     if res.get("is_directory"):
         entries = res.get("entries") or []
-        return f"[DIR: {path} | {len(entries)} entries]\n" + "\n".join(entries)
+        tot_e = res.get("total_entries")
+        trunc_tag = (
+            f" (showing {len(entries)} of {tot_e}, truncated=true)"
+            if res.get("truncated") and tot_e is not None
+            else ""
+        )
+        return f"[DIR: {path} | {len(entries)} entries{trunc_tag}]\n" + "\n".join(entries)
     if res.get("is_image"):
         dims = (
             f" | {res['width']}x{res['height']}"
@@ -262,7 +269,12 @@ def _fmt_read_files(res: dict[str, Any]) -> str:
             parts.append(f"=== {p} [ERROR: {item.get('error')}] ===")
         elif item.get("is_directory"):
             entries = item.get("entries") or []
-            parts.append(f"=== {p} [DIR: {len(entries)} entries] ===\n" + "\n".join(entries))
+            tot_e = item.get("total_entries")
+            trunc_tag = f", showing {len(entries)} of {tot_e}" if item.get("truncated") and tot_e is not None else ""
+            parts.append(f"=== {p} [DIR: {len(entries)} entries{trunc_tag}] ===\n" + "\n".join(entries))
+        elif item.get("budget_deferred"):
+            d_note = f" | {item['note']}" if item.get("note") else ""
+            parts.append(f"=== {p} [DEFERRED: {item.get('size_bytes')} bytes{d_note}] ===")
         elif item.get("is_image"):
             dims = (
                 f" {item['width']}x{item['height']}"
@@ -700,10 +712,12 @@ def _fmt_fs_manage(res: dict[str, Any]) -> str:
         return f"[FS MKDIR: {res.get('path')} | {state}]"
     if act == "copy":
         ov = " (overwritten)" if res.get("overwritten") else ""
-        return f"[FS COPY: {res.get('src')} -> {res.get('dst')} | kind={res.get('kind')}{ov}]"
+        cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
+        return f"[FS COPY: {res.get('src')} -> {res.get('dst')} | kind={res.get('kind')}{ov}{cp_tag}]"
     if act == "move":
         ov = " (overwritten)" if res.get("overwritten") else ""
-        return f"[FS MOVE: {res.get('src')} -> {res.get('dst')}{ov}]"
+        cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
+        return f"[FS MOVE: {res.get('src')} -> {res.get('dst')}{ov}{cp_tag}]"
     if act == "delete":
         cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
         return f"[FS DELETE: {res.get('path')} | kind={res.get('kind')} | recursive={str(res.get('recursive', False)).lower()}{cp_tag}]"

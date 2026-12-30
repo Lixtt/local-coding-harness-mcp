@@ -650,6 +650,7 @@ class FileEditAndPatchMixin:
                         act["dst"],
                         overwrite=act["overwrite"],
                         session_id=sess.session_id,
+                        _record_checkpoint=False,
                     )
                 elif kind == "fs_delete":
                     p_del: Path = act["path"]
@@ -660,6 +661,7 @@ class FileEditAndPatchMixin:
                             act["raw_path"],
                             recursive=act["recursive"],
                             session_id=sess.session_id,
+                            _record_checkpoint=False,
                         )
 
             for d_act in deferred_dir_deletes:
@@ -668,6 +670,7 @@ class FileEditAndPatchMixin:
                         d_act["raw_path"],
                         recursive=d_act["recursive"],
                         session_id=sess.session_id,
+                        _record_checkpoint=False,
                     )
         except Exception as exc:
             for _, (snap_path, snap_bytes) in original_disk_snapshots.items():

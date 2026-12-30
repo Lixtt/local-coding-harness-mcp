@@ -471,6 +471,15 @@ def run_local_diagnostics(
                 if proc.returncode not in (0, 1) and not parsed_any:
                     checker_warnings.append(f"mypy exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
+    def _diag_in_target_scope(frel: str) -> bool:
+        norm = frel.replace("\\", "/").lstrip("./")
+        if target_path.is_file():
+            return norm == rel_target
+        if rel_target in ("", "."):
+            return True
+        prefix = rel_target.rstrip("/") + "/"
+        return norm == rel_target or norm.startswith(prefix)
+
     # 3. TypeScript (`tsc --noEmit --pretty false`)
     has_ts = (ws_root / "tsconfig.json").is_file() and (
         not target_path.is_file() or target_path.suffix.lower() in (".ts", ".tsx", ".js", ".jsx")
@@ -491,7 +500,7 @@ def run_local_diagnostics(
                     m = re.match(r"^(.+?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$", ln)
                     if m:
                         frel = format_posix_relpath(Path(ws_root / m.group(1)), ws_root)
-                        if target_path.is_file() and frel != rel_target:
+                        if not _diag_in_target_scope(frel):
                             continue
                         _add_diag(
                             {
@@ -535,9 +544,12 @@ def run_local_diagnostics(
                     if not spans:
                         continue
                     sp = spans[0]
+                    frel = str(sp.get("file_name") or "").replace("\\", "/")
+                    if not _diag_in_target_scope(frel):
+                        continue
                     _add_diag(
                         {
-                            "path": str(sp.get("file_name") or "").replace("\\", "/"),
+                            "path": frel,
                             "line": int(sp.get("line_start") or 1),
                             "col": int(sp.get("column_start") or 1),
                             "severity": lvl,
@@ -562,9 +574,12 @@ def run_local_diagnostics(
                 for ln in (proc.stderr + "\n" + proc.stdout).splitlines():
                     m = re.match(r"^(.+?\.go):(\d+):(?:(\d+):)?\s*(.+)$", ln.strip())
                     if m:
+                        frel = format_posix_relpath(Path(ws_root / m.group(1)), ws_root)
+                        if not _diag_in_target_scope(frel):
+                            continue
                         _add_diag(
                             {
-                                "path": format_posix_relpath(Path(ws_root / m.group(1)), ws_root),
+                                "path": frel,
                                 "line": int(m.group(2)),
                                 "col": int(m.group(3) or 1),
                                 "severity": "error",

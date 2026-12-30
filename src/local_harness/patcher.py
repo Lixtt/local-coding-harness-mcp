@@ -205,6 +205,12 @@ def apply_adaptive_hunk(
                 hit = exact_window_hits[0]
                 updated_lines = w_lines[:hit] + n_lines + w_lines[hit + m :]
                 return _join_preserving_eof_newline(updated_lines, had_trailing_nl), 1, "exact"
+            # Also support sub-line exact replacements at/after anchor line
+            anchor_char_off = sum(len(ln) + 1 for ln in w_lines[:anchor_idx])
+            sub_pos = working_lf.find(old_block, anchor_char_off)
+            if sub_pos != -1:
+                updated_sub = working_lf[:sub_pos] + new_block + working_lf[sub_pos + len(old_block) :]
+                return updated_sub, 1, "exact"
 
         lines_found = find_occurrence_lines(working_lf, old_block)
         raise HarnessError(
@@ -389,6 +395,15 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
     ops: list[PatchOperation] = []
     i = start_idx
     n = len(lines)
+    pending_rename_from: str | None = None
+    pending_rename_to: str | None = None
+
+    def _flush_pending_pure_rename() -> None:
+        nonlocal pending_rename_from, pending_rename_to
+        if pending_rename_from and pending_rename_to:
+            ops.append(PatchOperation(op="move", path=pending_rename_from, dst=pending_rename_to))
+        pending_rename_from = None
+        pending_rename_to = None
 
     def _is_next_unified_file_header(idx: int) -> bool:
         return (
@@ -410,12 +425,28 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
             i += 1
             continue
         if stripped == "*** End Patch":
+            _flush_pending_pure_rename()
             break
+        if line.startswith("diff --git "):
+            _flush_pending_pure_rename()
+            i += 1
+            continue
+        if line.startswith("rename from "):
+            pending_rename_from = line[len("rename from ") :].strip()
+            i += 1
+            continue
+        if line.startswith("rename to "):
+            pending_rename_to = line[len("rename to ") :].strip()
+            i += 1
+            continue
         if any(line.startswith(pref) for pref in _UNIFIED_META_PREFIXES):
             i += 1
             continue
 
         if _is_next_unified_file_header(i):
+            # A `---`/`+++` header supersedes any pure-rename metadata from the same diff section
+            pending_rename_from = None
+            pending_rename_to = None
             src_p = _strip_unified_diff_path(lines[i][4:], "a")
             dst_p = _strip_unified_diff_path(lines[i + 1][4:], "b")
             i += 2
@@ -603,6 +634,7 @@ def parse_v4a_patch(patch_text: str) -> list[PatchOperation]:
             "Expected '*** Begin Patch', '*** Add File:', '*** Update File:', '*** Delete File:', or '*** End Patch'."
         )
 
+    _flush_pending_pure_rename()
     if not ops:
         raise HarnessError("No file operations found in patch.")
     return ops
@@ -616,12 +648,12 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
         if not isinstance(item, dict):
             raise HarnessError(f"Operation #{idx} must be a dict.")
         op = str(item.get("op") or "").strip().lower()
-        if op == "create":
+        if op in ("create", "write"):
             p = str(item.get("path") or "").strip()
             if not p:
-                raise HarnessError(f"Operation #{idx} (create): missing `path`.")
+                raise HarnessError(f"Operation #{idx} ({op}): missing `path`.")
             if "content" not in item or item["content"] is None:
-                raise HarnessError(f"Operation #{idx} (create '{p}'): missing `content`.")
+                raise HarnessError(f"Operation #{idx} ({op} '{p}'): missing `content`.")
             parsed.append(
                 PatchOperation(
                     op="create",
@@ -630,17 +662,17 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
                     overwrite=bool(item.get("overwrite", False)),
                 )
             )
-        elif op == "edit":
+        elif op in ("edit", "update"):
             p = str(item.get("path") or "").strip()
             if not p:
-                raise HarnessError(f"Operation #{idx} (edit): missing `path`.")
+                raise HarnessError(f"Operation #{idx} ({op}): missing `path`.")
             raw_edits = item.get("edits")
             hunks: list[V4AHunk] = []
             if isinstance(raw_edits, list) and raw_edits:
                 for h_item in raw_edits:
                     if not isinstance(h_item, dict) or "old_text" not in h_item or "new_text" not in h_item:
                         raise HarnessError(
-                            f"Operation #{idx} (edit '{p}'): each edit item needs `old_text` and `new_text`."
+                            f"Operation #{idx} ({op} '{p}'): each edit item needs `old_text` and `new_text`."
                         )
                     hunks.append(
                         V4AHunk(
@@ -661,21 +693,22 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
                 )
             else:
                 raise HarnessError(
-                    f"Operation #{idx} (edit '{p}'): provide `edits` list or (`old_text`, `new_text`)."
+                    f"Operation #{idx} ({op} '{p}'): provide `edits` list or (`old_text`, `new_text`)."
                 )
+            raw_dst = item.get("move_to") or item.get("dst")
             parsed.append(
                 PatchOperation(
                     op="edit",
                     path=p,
-                    dst=str(item["dst"]).strip() if item.get("dst") else None,
+                    dst=str(raw_dst).strip() if raw_dst else None,
                     hunks=hunks,
                 )
             )
-        elif op == "move":
+        elif op in ("move", "rename"):
             src = str(item.get("src") or item.get("path") or "").strip()
-            dst = str(item.get("dst") or "").strip()
+            dst = str(item.get("dst") or item.get("move_to") or "").strip()
             if not src or not dst:
-                raise HarnessError(f"Operation #{idx} (move): require both `src` (or `path`) and `dst`.")
+                raise HarnessError(f"Operation #{idx} ({op}): require both `src` (or `path`) and `dst`.")
             parsed.append(
                 PatchOperation(
                     op="move",
@@ -697,6 +730,6 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
             )
         else:
             raise HarnessError(
-                f"Operation #{idx}: unsupported `op={op!r}` (expected 'create', 'edit', 'move', or 'delete')."
+                f"Operation #{idx}: unsupported `op={op!r}` (expected 'create'/'write', 'edit'/'update', 'move'/'rename', or 'delete')."
             )
     return parsed

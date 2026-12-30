@@ -1232,9 +1232,10 @@ class RemoteIdeAndCheckpointMixin:
         if ext_low in ALL_DOCUMENT_EXTENSIONS:
             raise HarnessError(f"Cannot text-edit binary document '{rel}' ({ext_low}) with edit_file.")
 
-        if ext_low == ".ipynb":
+        wants_raw_json = old_text is not None and '"nbformat"' in old_text
+        if ext_low == ".ipynb" and not wants_raw_json:
             nb = parse_ipynb_bytes(original_bytes)
-            if nb is not None and not (old_text is not None and '"nbformat"' in old_text):
+            if nb is not None:
                 nb_hunks = list(edits) if edits else [{"old_text": old_text, "new_text": new_text, "replace_all": replace_all, "cell_index": cell_index}]
                 new_bytes, rep_cnt, strats, diff_preview = edit_ipynb_cells(nb, nb_hunks, cell_index=cell_index, rel_path=rel)
                 enc_label, le_label, hunks_cnt, is_nb = "ipynb-json", "LF", len(nb_hunks), True

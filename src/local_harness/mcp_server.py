@@ -183,11 +183,14 @@ def _build_argument_hint(
     alias_pairs = {
         "pattern": "query",
         "query": "pattern",
+        "search": "query",
         "file_path": "path",
         "filepath": "path",
         "filename": "path",
         "dir": "path",
         "directory": "path",
+        "dest": "dst",
+        "destination": "dst",
         "old_string": "old_text",
         "new_string": "new_text",
         "cmd": "command",
@@ -196,19 +199,40 @@ def _build_argument_hint(
         "diff": "patch_text",
         "text": "input_text",
         "timeout": "timeout_ms",
+        "timeout_ms": "wait_ms_before_async",
+        "wait_ms": "wait_ms_before_async",
+        "max_lines": "max_lines_per_file",
         "regex": "until_regex",
         "input": "input_text",
         "command": "run_cmd",
         "status": "milestone_status",
         "seconds": "delay_sec",
     }
+    nested_hints = {
+        "old_string": "old_text",
+        "new_string": "new_text",
+        "file_path": "path",
+        "dest": "dst",
+        "destination": "dst",
+    }
     tips: list[str] = []
     for key in unexpected:
+        leaf = key.rsplit(".", 1)[-1]
+        if "." in key and leaf in nested_hints:
+            alt_n = nested_hints[leaf]
+            tip_s = f"'{key}' -> '{alt_n}'"
+            if tip_s not in tips:
+                tips.append(tip_s)
+            continue
         alt = alias_pairs.get(key)
         if key == "cmd" and "run_cmd" in props and "command" not in props:
             alt = "run_cmd"
+        elif key == "timeout" and "wait_ms_before_async" in props and "timeout_ms" not in props:
+            alt = "wait_ms_before_async"
         if alt and alt in props and f"'{key}' -> '{alt}'" not in tips:
             tips.append(f"'{key}' -> '{alt}'")
+        elif key == "paths" and "path" in props:
+            tips.append("'paths' -> 'path' (or call read_files for batch reads)")
     if tool_name == "grep_search" and "query" in props:
         tips.append("grep_search accepts either 'query=' or alias 'pattern='")
     if tips:
@@ -1071,7 +1095,7 @@ def build_mcp_server(
         ] = NAMING.default_session_id,
         kill_orphans: Annotated[
             bool,
-            Field(description="With action='prune', also SIGTERM/SIGKILL orphaned POSIX process groups whose shell already exited."),
+            Field(description="With action='prune', also terminate orphaned process groups/Job trees whose shell already exited (Linux/macOS/Windows)."),
         ] = False,
     ) -> Any:
         """Supervise background terminal tasks via `list`, `status`, MCP-safe bounded `wait` (<=12s with optional `until_regex`), `send_input` (stdin/Ctrl-C), `kill` (entire process group, even after shell exit), or `prune` (optionally kill orphaned groups)."""

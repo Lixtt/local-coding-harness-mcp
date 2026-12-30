@@ -943,6 +943,138 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         self.assertIn("src/service.py", r_gstat["output"])
         self.assertNotIn("+# stat check", r_gstat["output"])
 
+        # 8. `apply_patch` structured op aliases (`write`/`update`/`rename`/`move_to`), pure git rename,
+        #    sub-line `anchor`, single atomic checkpoint on delete, and `fs_manage` copy/move undo
+        p_aliases = eng_batch.apply_patch(
+            operations=[
+                {"op": "write", "path": "alias_a.py", "content": "def f1():\n    return val\n\ndef f2():\n    return val\n"},
+            ]
+        )
+        self.assertEqual(p_aliases["created"], ["alias_a.py"])
+        # Sub-line anchor disambiguation on edit_file
+        eng_batch.edit_file("alias_a.py", edits=[{"old_text": "val", "new_text": "val_two", "anchor": "def f2"}])
+        txt_a = (self.ws_a / "alias_a.py").read_text(encoding="utf-8")
+        self.assertIn("def f1():\n    return val\n", txt_a)
+        self.assertIn("def f2():\n    return val_two\n", txt_a)
+
+        # `op="update"` + `move_to` + `op="rename"`
+        p_upd = eng_batch.apply_patch(
+            operations=[
+                {"op": "update", "path": "alias_a.py", "old_text": "val_two", "new_text": "val_three", "move_to": "alias_b.py"},
+            ]
+        )
+        self.assertEqual(p_upd["moved"], ["alias_a.py -> alias_b.py"])
+        self.assertFalse((self.ws_a / "alias_a.py").exists())
+        self.assertIn("val_three", (self.ws_a / "alias_b.py").read_text(encoding="utf-8"))
+
+        p_ren = eng_batch.apply_patch(operations=[{"op": "rename", "src": "alias_b.py", "dst": "alias_c.py"}])
+        self.assertEqual(p_ren["moved"], ["alias_b.py -> alias_c.py"])
+        self.assertTrue((self.ws_a / "alias_c.py").is_file())
+
+        # Pure Unified Git Diff rename (zero hunks)
+        pure_ren = (
+            "diff --git a/alias_c.py b/alias_d.py\n"
+            "similarity index 100%\n"
+            "rename from alias_c.py\n"
+            "rename to alias_d.py\n"
+        )
+        p_git_ren = eng_batch.apply_patch(patch_text=pure_ren)
+        self.assertEqual(p_git_ren["moved"], ["alias_c.py -> alias_d.py"])
+        self.assertTrue((self.ws_a / "alias_d.py").is_file())
+
+        # `apply_patch` delete creates ONLY 1 atomic checkpoint (no redundant per-file delete checkpoint)
+        cp_before_del = eng_batch.list_checkpoints()["count"]
+        eng_batch.apply_patch(operations=[{"op": "delete", "path": "alias_d.py"}])
+        self.assertEqual(eng_batch.list_checkpoints()["count"], cp_before_del + 1)
+        self.assertFalse((self.ws_a / "alias_d.py").exists())
+        eng_batch.fs_manage("undo")
+        self.assertTrue((self.ws_a / "alias_d.py").is_file())
+
+        # `fs_manage(copy/move)` records checkpoints and rewinds via `undo`
+        cp_copy = eng_batch.fs_manage("copy", path="alias_d.py", dst="alias_copy.py")
+        self.assertTrue(cp_copy.get("checkpoint_id"))
+        self.assertTrue((self.ws_a / "alias_copy.py").is_file())
+        eng_batch.fs_manage("undo", checkpoint_id=cp_copy["checkpoint_id"])
+        self.assertFalse((self.ws_a / "alias_copy.py").exists())
+
+        cp_move = eng_batch.fs_manage("move", path="alias_d.py", dst="alias_moved.py")
+        self.assertTrue(cp_move.get("checkpoint_id"))
+        self.assertFalse((self.ws_a / "alias_d.py").exists())
+        eng_batch.fs_manage("undo", checkpoint_id=cp_move["checkpoint_id"])
+        self.assertTrue((self.ws_a / "alias_d.py").is_file())
+        self.assertFalse((self.ws_a / "alias_moved.py").exists())
+
+        # 9. Large-file tail keeps EOF (-1) under tight char cap & explicit single-file grep scans >2MB logs
+        big_log = self.ws_a / "big_train.log"
+        big_log.write_bytes(b"noise_line_" + b"x" * 100 + b"\n" * 1 + (b"filler_row_" + b"a" * 80 + b"\n") * 25_000 + b"FINAL_EOF_TRACEBACK_999\n")
+        from local_harness.engine_read import _stream_large_file_tail
+
+        tail_tight = _stream_large_file_tail(
+            big_log,
+            "big_train.log",
+            big_log.stat().st_size,
+            enc_name="utf-8",
+            uses_crlf=False,
+            tail_lines_requested=-50,
+            max_lines=50,
+            max_total_chars=600,
+        )
+        self.assertIn("FINAL_EOF_TRACEBACK_999", tail_tight["content"])
+        self.assertEqual(tail_tight["shown_end_line"], -1)
+        self.assertLess(abs(tail_tight["shown_start_line"]), 50)
+
+        g_big_rg = eng_batch.grep_search("FINAL_EOF_TRACEBACK_999", path="big_train.log", is_regex=False)
+        self.assertEqual(g_big_rg["count"], 1)
+        with mock.patch("shutil.which", return_value=None):
+            g_big_py = eng_batch.grep_search("FINAL_EOF_TRACEBACK_999", path="big_train.log", is_regex=False, context_lines=1)
+            self.assertEqual(g_big_py["engine"], "python-re")
+            self.assertEqual(g_big_py["count"], 1)
+            self.assertEqual(len(g_big_py["matches"][0].get("before") or []), 1)
+
+        # 10. Directory truncation metadata, `[DEFERRED:]` label, RepoMap asset immunity & symbol `()` trim
+        many_dir = self.ws_a / "many_assets"
+        many_dir.mkdir()
+        for i in range(15):
+            (many_dir / f"asset_{i:02d}.bin").write_bytes(b"\x00\x01")
+        (many_dir / "z_real_code.py").write_text("def hidden_gem():\n    return 42\n", encoding="utf-8")
+        with mock.patch("local_harness.engine_read.LIMITS", dc_replace(LIMITS, max_dir_entries_preview=5)):
+            dv = eng_batch.view_file("many_assets")
+            self.assertTrue(dv.get("truncated"))
+            self.assertEqual(dv.get("total_entries"), 16)
+            self.assertIn("showing 5 of 16", format_tool_result("view_file", dv, output_format="compact"))
+        with mock.patch("local_harness.engine_read.LIMITS", dc_replace(LIMITS, max_batch_read_total_chars=4000)):
+            rf_def = eng_batch.read_files([f"batch_{i}.txt" for i in range(6)])
+            self.assertIn("[DEFERRED:", format_tool_result("read_files", rf_def, output_format="compact"))
+        repomap_res = eng_batch.code_outline(path="many_assets", max_files=2)
+        self.assertEqual([f["path"] for f in repomap_res["files"]], ["many_assets/z_real_code.py"])
+        sym_paren = eng_batch.code_outline(path="many_assets", symbol="hidden_gem()")
+        self.assertEqual(sym_paren["count"], 1)
+
+        # 11. `code_diagnostics` filters `tsc` diagnostics to requested subdirectory
+        (self.ws_a / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+        (self.ws_a / "frontend").mkdir()
+        (self.ws_a / "frontend" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        (self.ws_a / "other").mkdir()
+        (self.ws_a / "other" / "bad.ts").write_text("export const y = 2;\n", encoding="utf-8")
+        fake_tsc = subprocess.CompletedProcess(
+            args=["tsc"],
+            returncode=2,
+            stdout="frontend/app.ts(1,1): error TS1001: in scope\nother/bad.ts(1,1): error TS1002: out of scope\n",
+            stderr="",
+        )
+        with mock.patch("local_harness.diagnostics._find_workspace_tool", side_effect=lambda _r, n: "/usr/bin/tsc" if n == "tsc" else None), mock.patch(
+            "local_harness.diagnostics._run_checker_subprocess", return_value=fake_tsc
+        ):
+            diag_sub = eng_batch.code_diagnostics(path="frontend", linter="tsc")
+        self.assertEqual([d["path"] for d in diag_sub["diagnostics"]], ["frontend/app.ts"])
+
+        # 12. `git_inspect` scoped status and log scaling
+        g_st_sub = eng_batch.git_inspect("status", target="src")
+        self.assertEqual(g_st_sub["exit_code"], 0)
+        self.assertIn("src/service.py", g_st_sub["output"])
+        g_log_50 = eng_batch.git_inspect("log", max_lines=50)
+        self.assertEqual(g_log_50["exit_code"], 0)
+
 
 class TerminalGroupLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:

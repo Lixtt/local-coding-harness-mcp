@@ -799,7 +799,14 @@ class CodingHarnessEngine(
             ]
 
         with self._tasks_lock:
-            running_bg = sum(1 for t in self._tasks.values() if t.poll() is None)
+            task_snapshot = list(self._tasks.values())
+        running_bg = 0
+        orphan_groups = 0
+        for t in task_snapshot:
+            if self._task_leader_running(t):
+                running_bg += 1
+            elif self._task_group_alive(t):
+                orphan_groups += 1
 
         if eff_brief:
             brief_ws = (
@@ -820,6 +827,7 @@ class CodingHarnessEngine(
                 "session_id": sess.session_id,
                 "active_sessions": active_sessions,
                 "active_background_tasks": running_bg,
+                "orphan_groups": orphan_groups,
                 "checkpoints_count": cp_count,
                 "recent_checkpoints": recent_cps,
                 "workspace_root": brief_ws,
@@ -860,6 +868,7 @@ class CodingHarnessEngine(
                 "session_id": sess.session_id,
                 "active_sessions": active_sessions,
                 "active_background_tasks": running_bg,
+                "orphan_groups": orphan_groups,
                 "checkpoints_count": cp_count,
                 "recent_checkpoints": recent_cps,
                 "workspace_root": r_ep.format_uri(r_ws),
@@ -969,6 +978,7 @@ class CodingHarnessEngine(
             "session_id": sess.session_id,
             "active_sessions": active_sessions,
             "active_background_tasks": running_bg,
+            "orphan_groups": orphan_groups,
             "checkpoints_count": cp_count,
             "recent_checkpoints": recent_cps,
             "workspace_root": str(ws_root),

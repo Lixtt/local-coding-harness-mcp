@@ -146,11 +146,14 @@ class SearchAndGitMixin:
 
         if rg_bin is not None:
             cmd = [rg_bin, "--json", "--line-number", "--color=never", "--hidden"]
+            if eff_offset > 0:
+                cmd.extend(["--sort", "path"])
             if not is_regex:
                 cmd.append("--fixed-strings")
             if word_match:
                 cmd.append("--word-regexp")
-            cmd.extend(["--max-filesize", "4M", "--glob", "!.git/**"])
+            max_fsize = "128M" if search_root.is_file() else "4M"
+            cmd.extend(["--max-filesize", max_fsize, "--glob", "!.git/**"])
             # Exclude internal harness metadata dir unless the user explicitly searched inside it
             rel_search = self._rel(search_root, session_id=session_id)
             harness_dir = NAMING.harness_dirname
@@ -222,9 +225,14 @@ class SearchAndGitMixin:
                         lno = int(data["line_number"])
                         ltxt = data["lines"]["text"].rstrip("\r\n")[: LIMITS.max_grep_line_chars]
                         if pending_after_file is not None:
-                            if etype == "context" and rel_p == pending_after_file and lno <= pending_after_max_line:
+                            if rel_p == pending_after_file and lno <= pending_after_max_line:
                                 per_file_lines.setdefault(rel_p, {})[lno] = ltxt
-                                continue
+                                if etype == "context":
+                                    continue
+                                pending_after_file = None
+                                truncated = True
+                                stopped_early = True
+                                break
                             pending_after_file = None
                             if etype == "match":
                                 truncated = True
@@ -313,20 +321,75 @@ class SearchAndGitMixin:
             )
             grep_deadline = time.monotonic() + TIMEOUTS.grep_fallback_budget_sec
             seen_matches = 0
+            single_file_target = search_root.is_file()
             for f_idx, fpath in enumerate(files_to_scan):
                 if f_idx > 0 and f_idx % 20 == 0 and time.monotonic() >= grep_deadline:
                     truncated = True
                     break
                 try:
-                    if fpath.stat().st_size > LIMITS.max_scan_source_bytes:
+                    fsize = fpath.stat().st_size
+                except OSError:
+                    continue
+                rel_p = self._rel(fpath, session_id=session_id)
+                if fsize > LIMITS.max_scan_source_bytes:
+                    if not single_file_target or fsize > 64 * 1024 * 1024:
                         continue
+                    # Stream oversized explicit single-file targets (e.g. multi-MB training logs) line-by-line
+                    from collections import deque as _deque
+
+                    before_ring: _deque[tuple[int, str]] = _deque(maxlen=max(1, ctx))
+                    pending_after_entries: list[tuple[dict[str, Any], int]] = []
+                    try:
+                        with fpath.open("rb") as fh_big:
+                            head_probe = fh_big.read(4096)
+                            if not head_probe.startswith((b"\xff\xfe", b"\xfe\xff")) and b"\x00" in head_probe:
+                                continue
+                            enc_big = "utf-16" if head_probe.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
+                            fh_big.seek(0)
+                            for idx, raw_ln_b in enumerate(fh_big, start=1):
+                                if idx % 2000 == 0 and time.monotonic() >= grep_deadline:
+                                    truncated = True
+                                    break
+                                line = raw_ln_b.decode(enc_big, errors="replace").rstrip("\r\n")
+                                line_clipped = line[: LIMITS.max_grep_line_chars]
+                                if pending_after_entries:
+                                    still_pending: list[tuple[dict[str, Any], int]] = []
+                                    for p_ent, rem_after in pending_after_entries:
+                                        p_ent["after"].append({"line": idx, "text": line_clipped})
+                                        if rem_after > 1:
+                                            still_pending.append((p_ent, rem_after - 1))
+                                    pending_after_entries = still_pending
+                                if pattern.search(line):
+                                    if files_only:
+                                        file_counts[rel_p] = file_counts.get(rel_p, 0) + 1
+                                    elif seen_matches < eff_offset:
+                                        seen_matches += 1
+                                    elif len(matches) >= max_results:
+                                        truncated = True
+                                        if not pending_after_entries:
+                                            break
+                                    else:
+                                        seen_matches += 1
+                                        entry = {"path": rel_p, "line": idx, "text": line_clipped}
+                                        if ctx > 0:
+                                            entry["before"] = [{"line": k, "text": t} for k, t in before_ring]
+                                            entry["after"] = []
+                                            pending_after_entries.append((entry, ctx))
+                                        matches.append(entry)
+                                elif truncated and not pending_after_entries:
+                                    break
+                                if ctx > 0:
+                                    before_ring.append((idx, line_clipped))
+                    except OSError:
+                        continue
+                    continue
+                try:
                     raw = fpath.read_bytes()
                     dec = decode_text_bytes(raw)
                     if dec is None:
                         continue
                 except OSError:
                     continue
-                rel_p = self._rel(fpath, session_id=session_id)
                 all_lines = dec.text.replace("\r\n", "\n").splitlines()
                 for idx, line in enumerate(all_lines, start=1):
                     if pattern.search(line):
@@ -492,6 +555,7 @@ class SearchAndGitMixin:
         exclude_pattern: str | None = None,
         limit: int = 5000,
         respect_gitignore: bool = True,
+        allowed_extensions: frozenset[str] | None = None,
         session_id: str = "default",
     ) -> list[Path]:
         sess = self._get_session(session_id)
@@ -519,6 +583,8 @@ class SearchAndGitMixin:
 
         def _accept_file(full: Path, fname: str) -> bool:
             if fname in IGNORED_METADATA_FILES:
+                return False
+            if allowed_extensions is not None and full.suffix.lower() not in allowed_extensions:
                 return False
             rel_str = self._rel(full, session_id=session_id)
             rel_to_root = format_posix_relpath(full, root)
@@ -668,6 +734,13 @@ class SearchAndGitMixin:
         git_args = ["git", "-c", "core.quotepath=false"]
         if subcommand == "status":
             git_args.extend(["status", "-sb"])
+            if target:
+                t_str = target.strip()
+                if t_str.startswith("-"):
+                    raise HarnessError("Invalid git status target.")
+                resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
+                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+                git_args.extend(["--", rel_t])
         elif subcommand == "diff":
             git_args.append("diff")
             if stat_only:
@@ -697,7 +770,8 @@ class SearchAndGitMixin:
                     rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
                     git_args.extend(["--", rel_t])
         elif subcommand == "log":
-            git_args.extend(["log", "-n", "40", "--oneline", "--decorate"])
+            log_n = 40 if stat_only else max(40, min(int(max_lines), 300))
+            git_args.extend(["log", "-n", str(log_n), "--oneline", "--decorate"])
             if stat_only:
                 git_args.append("--stat")
             if target:

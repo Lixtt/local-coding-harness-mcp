@@ -230,10 +230,11 @@ class FilesystemManageMixin:
         if dst_exists and not overwrite:
             raise HarnessError(f"Destination '{rel_dst}' already exists. Pass overwrite=True to replace.")
 
+        cp_id: str | None = None
         if src_is_link:
             link_target = os.readlink(src_path)
             if dst_exists:
-                self.delete_path(dst, recursive=False, session_id=session_id)
+                self.delete_path(dst, recursive=False, session_id=session_id, _record_checkpoint=False)
             dst_path.parent.mkdir(parents=True, exist_ok=True)
             os.symlink(link_target, dst_path)
             kind = "symlink"
@@ -250,17 +251,38 @@ class FilesystemManageMixin:
         else:
             if dst_exists and dst_path.is_dir() and not self._is_link_or_junction(dst_path):
                 raise HarnessError(f"Destination '{rel_dst}' is an existing directory.")
+            prev_dst_bytes: bytes | None = None
+            dst_was_file = dst_exists and dst_path.is_file() and not self._is_link_or_junction(dst_path)
+            if dst_was_file:
+                try:
+                    if dst_path.stat().st_size <= LIMITS.max_single_checkpoint_bytes:
+                        prev_dst_bytes = dst_path.read_bytes()
+                except OSError:
+                    pass
             raw = src_path.read_bytes()
             self._atomic_write_bytes(dst_path, raw)
             self._record_read(dst_path, raw, session_id=session_id)
             kind = "file"
+            if (not dst_exists) or (prev_dst_bytes is not None):
+                cp_id = self._record_session_checkpoint(
+                    sess,
+                    f"copy ({rel_src} -> {rel_dst})",
+                    [
+                        CheckpointFileEntry(
+                            rel_path=rel_dst,
+                            target_path=str(dst_path),
+                            existed_before=dst_was_file,
+                            bytes_before=prev_dst_bytes,
+                        )
+                    ],
+                )
 
         self._audit(
             "copy_path",
             {"src": rel_src, "dst": rel_dst, "kind": kind, "overwritten": dst_exists},
             session_id=session_id,
         )
-        return {
+        out_copy: dict[str, Any] = {
             "action": "copy",
             "src": rel_src,
             "dst": rel_dst,
@@ -268,12 +290,17 @@ class FilesystemManageMixin:
             "kind": kind,
             "overwritten": dst_exists,
         }
+        if cp_id:
+            out_copy["checkpoint_id"] = cp_id
+        return out_copy
 
     def delete_path(
         self,
         path: str,
         recursive: bool = False,
         session_id: str = "default",
+        *,
+        _record_checkpoint: bool = True,
     ) -> dict[str, Any]:
         if not path or not path.strip():
             raise HarnessError("`path` cannot be empty.")
@@ -348,7 +375,7 @@ class FilesystemManageMixin:
                     raise
             kind = "file"
             self._forget_read_records_under(target, recursive=False, session_id=session_id)
-            if del_snap is not None:
+            if _record_checkpoint and del_snap is not None:
                 cp_id = self._record_session_checkpoint(
                     sess,
                     f"delete ({rel})",
@@ -388,6 +415,8 @@ class FilesystemManageMixin:
         dst: str,
         overwrite: bool = False,
         session_id: str = "default",
+        *,
+        _record_checkpoint: bool = True,
     ) -> dict[str, Any]:
         if not src or not src.strip():
             raise HarnessError("`src` cannot be empty.")
@@ -425,6 +454,17 @@ class FilesystemManageMixin:
                 f"Cannot move directory '{self._rel(src_path, session_id=session_id)}' into a subdirectory of itself."
             )
 
+        src_is_regular_file = not src_is_link and src_path.is_file()
+        src_snap: bytes | None = None
+        dst_snap: bytes | None = None
+        dst_was_regular_file = False
+        if _record_checkpoint and src_is_regular_file and not same_key:
+            try:
+                if src_path.stat().st_size <= LIMITS.max_single_checkpoint_bytes:
+                    src_snap = src_path.read_bytes()
+            except OSError:
+                pass
+
         dst_existed = not same_key and (
             os.path.lexists(dst_path) or self._is_link_or_junction(dst_path)
         )
@@ -440,6 +480,13 @@ class FilesystemManageMixin:
                     f"Destination '{self._rel(dst_path, session_id=session_id)}' is an existing directory; "
                     "delete it explicitly first."
                 )
+            if _record_checkpoint and not dst_is_link and dst_path.is_file():
+                dst_was_regular_file = True
+                try:
+                    if dst_path.stat().st_size <= LIMITS.max_single_checkpoint_bytes:
+                        dst_snap = dst_path.read_bytes()
+                except OSError:
+                    pass
             if dst_is_link:
                 st = os.lstat(dst_path)
                 if self.is_windows and (
@@ -466,6 +513,26 @@ class FilesystemManageMixin:
 
         rel_src = self._rel(src_path, session_id=session_id)
         rel_dst = self._rel(dst_path, session_id=session_id)
+        cp_id: str | None = None
+        if _record_checkpoint and src_snap is not None and ((not dst_was_regular_file) or dst_snap is not None):
+            cp_id = self._record_session_checkpoint(
+                sess,
+                f"move ({rel_src} -> {rel_dst})",
+                [
+                    CheckpointFileEntry(
+                        rel_path=rel_src,
+                        target_path=str(src_path),
+                        existed_before=True,
+                        bytes_before=src_snap,
+                    ),
+                    CheckpointFileEntry(
+                        rel_path=rel_dst,
+                        target_path=str(dst_path),
+                        existed_before=dst_was_regular_file,
+                        bytes_before=dst_snap,
+                    ),
+                ],
+            )
         with self._state_lock:
             if not sess.current_cwd.exists():
                 sess.current_cwd = sess.workspace_root
@@ -475,10 +542,13 @@ class FilesystemManageMixin:
             {"src": rel_src, "dst": rel_dst, "overwritten": dst_existed},
             session_id=session_id,
         )
-        return {
+        out_move: dict[str, Any] = {
             "action": "move",
             "src": rel_src,
             "dst": rel_dst,
             "moved": True,
             "overwritten": dst_existed,
         }
+        if cp_id:
+            out_move["checkpoint_id"] = cp_id
+        return out_move

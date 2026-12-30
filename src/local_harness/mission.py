@@ -540,6 +540,7 @@ class MissionAndTimerMixin:
                 wait_ms_before_async=MAX_VERIFY_SYNC_MS,
                 max_output_chars=8_000,
                 session_id=sess.session_id,
+                cleanup_group_on_exit=True,
             )
             if exec_res.get("status") == "running":
                 tid = exec_res["task_id"]
@@ -1145,16 +1146,20 @@ class MissionAndTimerMixin:
         exited_events: list[tuple[str, int, float]] = []
         running_task_count = 0
         with self._tasks_lock:
-            for tid, task in self._tasks.items():
-                if getattr(task, "session_id", "default") != sess.session_id:
-                    continue
-                rc = task.poll()
-                if rc is None:
+            sess_tasks = [
+                (tid, task)
+                for tid, task in self._tasks.items()
+                if getattr(task, "session_id", "default") == sess.session_id
+            ]
+        for tid, task in sess_tasks:
+            rc = task.poll()
+            if rc is None:
+                if self._task_leader_running(task):
                     running_task_count += 1
-                elif not getattr(task, "exit_notified", False):
-                    task.exit_notified = True
-                    dur = max(0.0, (task.ended_at or now) - task.started_at)
-                    exited_events.append((tid, rc, dur))
+            elif not getattr(task, "exit_notified", False):
+                task.exit_notified = True
+                dur = max(0.0, (task.ended_at or now) - task.started_at)
+                exited_events.append((tid, rc, dur))
 
         mission = self._load_session_mission(sess)
         if mission is None and not exited_events:

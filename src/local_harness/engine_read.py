@@ -127,18 +127,22 @@ def _stream_large_file_tail(
     rendered_rows: list[str] = []
     used_chars = 0
     width = max(4, len(str(len(selected))) + 1)
-    for idx, raw_ln in enumerate(selected, start=1):
+    # Collect from EOF backwards so hitting `max_total_chars` always preserves the very bottom lines (-1).
+    for rev_idx in range(len(selected) - 1, -1, -1):
+        raw_ln = selected[rev_idx]
         if len(raw_ln) > MAX_VIEW_LINE_CHARS:
             extra = len(raw_ln) - MAX_VIEW_LINE_CHARS
             disp = f"{raw_ln[:MAX_VIEW_LINE_CHARS]} ... [+{extra} chars truncated on line]"
         else:
             disp = raw_ln
-        neg_no = -(len(selected) - idx + 1)
+        neg_no = -(len(selected) - rev_idx)
         row = f"{neg_no:>{width}} | {disp}"
         if rendered_rows and (used_chars + len(row) + 1) > max_total_chars:
             break
         rendered_rows.append(row)
         used_chars += len(row) + 1
+    rendered_rows.reverse()
+    shown_cnt = len(rendered_rows)
 
     return {
         "path": rel,
@@ -146,14 +150,14 @@ def _stream_large_file_tail(
         "is_tail": True,
         "size_bytes": size_bytes,
         "total_lines": len(selected),
-        "shown_start_line": -len(selected) if selected else 0,
-        "shown_end_line": -1 if selected else 0,
+        "shown_start_line": -shown_cnt if shown_cnt else 0,
+        "shown_end_line": -1 if shown_cnt else 0,
         "has_more_after": False,
         "encoding": f"{enc_name} (tail-streamed, {mb_str})",
         "line_ending": "CRLF" if uses_crlf else "LF",
         "sha256": f"skipped({size_bytes}B)",
         "note": (
-            f"Large text file ({mb_str}): tailed last {len(selected)} lines directly from EOF "
+            f"Large text file ({mb_str}): tailed last {shown_cnt} lines directly from EOF "
             "without loading full file into RAM."
         ),
         "content": "\n".join(rendered_rows),
@@ -658,10 +662,13 @@ class FileReadAndOutlineMixin:
             raise HarnessError(self._format_not_found_error("File not found", rel, session_id=session_id))
         if target.is_dir():
             entries = sorted(f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir())
+            cap_dir = LIMITS.max_dir_entries_preview
             return {
                 "path": rel,
                 "is_directory": True,
-                "entries": entries[: LIMITS.max_dir_entries_preview],
+                "total_entries": len(entries),
+                "truncated": len(entries) > cap_dir,
+                "entries": entries[:cap_dir],
             }
 
         res = self._render_local_file_item(
@@ -746,13 +753,16 @@ class FileReadAndOutlineMixin:
                     continue
                 if target.is_dir():
                     entries = sorted(f"{p.name}/" if p.is_dir() else p.name for p in target.iterdir())
+                    cap_dir = LIMITS.max_dir_entries_preview
                     succeeded += 1
                     results.append(
                         {
                             "path": rel,
                             "ok": True,
                             "is_directory": True,
-                            "entries": entries[: LIMITS.max_dir_entries_preview],
+                            "total_entries": len(entries),
+                            "truncated": len(entries) > cap_dir,
+                            "entries": entries[:cap_dir],
                         }
                     )
                     continue
@@ -884,6 +894,8 @@ class FileReadAndOutlineMixin:
         # Workspace-wide (or single-file) fast symbol definition locator (`code_outline(symbol=...)`)
         if symbol and symbol.strip():
             sym_query = symbol.strip()
+            if sym_query.endswith("()"):
+                sym_query = sym_query[:-2].strip()
             leaf_raw = sym_query.split(".")[-1].strip() or sym_query.rstrip(".")
             leaf_low = leaf_raw.lower()
             search_depth = max(max_depth, 3)
@@ -1017,7 +1029,8 @@ class FileReadAndOutlineMixin:
         candidates = self._walk_workspace_files(
             target,
             glob_pattern=include_glob,
-            limit=max_files * 4,
+            limit=max_files + 1 if not include_glob else max_files * 4,
+            allowed_extensions=None if include_glob else frozenset(EXT_LANGUAGE_MAP.keys()),
             session_id=session_id,
         )
         if not include_glob:
