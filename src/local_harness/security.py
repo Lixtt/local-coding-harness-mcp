@@ -12,8 +12,11 @@ import socket
 import urllib.parse
 from typing import Any, Callable
 
+from .build_info import get_runtime_build_info
 from .config import NAMING
 from .exceptions import HARNESS_VERSION
+
+_RUNTIME_BUILD_INFO = get_runtime_build_info()
 
 
 class HarnessSecurityMiddleware:
@@ -82,6 +85,9 @@ class HarnessSecurityMiddleware:
                         "version": HARNESS_VERSION,
                         "node_name": self.node_name,
                         "platform": platform.system(),
+                        "commit": _RUNTIME_BUILD_INFO.get("commit"),
+                        "code_fingerprint": _RUNTIME_BUILD_INFO.get("code_fingerprint"),
+                        "pid": os.getpid(),
                     }
                 )
             await self._send_json(send, 200, payload)

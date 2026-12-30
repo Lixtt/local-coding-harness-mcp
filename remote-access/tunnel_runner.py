@@ -32,6 +32,16 @@ from pathlib import Path
 from typing import Any
 
 RUN_DIR = Path(__file__).resolve().parent
+if str(RUN_DIR) not in sys.path:
+    sys.path.insert(0, str(RUN_DIR))
+
+from build_stamp import (  # noqa: E402
+    compute_tunnel_fingerprint,
+    compute_tunnel_supervisor_fingerprint,
+    format_build_label,
+    git_head_info,
+)
+
 PROJECT_ROOT = RUN_DIR.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 TUNNEL_CONFIG_FILE = RUN_DIR / "tunnel.json"
@@ -43,7 +53,15 @@ STDOUT_LOG = LOG_DIR / "tunnel.stdout.log"
 URL_FILE = RUN_DIR / "current-url.txt"
 PID_FILE = LOG_DIR / "tunnel.pid"
 CHILD_PID_FILE = LOG_DIR / "tunnel-child.pid"
+RELOAD_FILE = LOG_DIR / "tunnel-reload.request"
+STATUS_FILE = LOG_DIR / "tunnel-status.json"
 MAX_LOG_BYTES = 5 * 1024 * 1024
+
+VPS_WS_BACKOFF_SCHEDULE = (1.5, 3.0, 5.0, 10.0, 15.0)
+VPS_WS_STABLE_UPTIME_SEC = 60
+VPS_WS_SUPERSEDED_BACKOFF_SEC = (30.0, 60.0, 120.0)
+CHILD_EXIT_AUTH_FAILED = 3
+CHILD_EXIT_SUPERSEDED = 4
 
 SUPPORTED_PROVIDERS = (
     "cloudflare-quick",
@@ -77,6 +95,8 @@ _PROXY_ENV_KEYS = (
 )
 
 _active_child: subprocess.Popen[Any] | None = None
+_SUPERVISOR_FP_AT_IMPORT = compute_tunnel_supervisor_fingerprint(RUN_DIR)
+_CURRENT_BUILD_META: dict[str, Any] = {}
 
 
 def normalize_provider_name(raw: str) -> str:
@@ -191,6 +211,125 @@ def remove_pid(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def next_vps_ws_backoff(consecutive_fast_failures: int, uptime_sec: float) -> tuple[int, float]:
+    """Return `(updated_failure_count, delay_seconds)` for `vps-ws` reconnects.
+
+    Brief publish-then-drop sessions never reset the counter; only a session that stayed up for
+    at least `VPS_WS_STABLE_UPTIME_SEC` resets backoff. First fast failure uses the 1.5s tier.
+    """
+    if uptime_sec >= VPS_WS_STABLE_UPTIME_SEC:
+        return 0, VPS_WS_BACKOFF_SCHEDULE[0]
+    new_count = max(0, int(consecutive_fast_failures)) + 1
+    idx = min(new_count - 1, len(VPS_WS_BACKOFF_SCHEDULE) - 1)
+    return new_count, VPS_WS_BACKOFF_SCHEDULE[idx]
+
+
+def next_superseded_backoff(consecutive_replaced: int, uptime_sec: float) -> tuple[int, float]:
+    """Backoff after close 1000 'Replaced by newer connection' to avoid two clients kicking each other."""
+    if uptime_sec >= VPS_WS_STABLE_UPTIME_SEC:
+        return 0, VPS_WS_SUPERSEDED_BACKOFF_SEC[0]
+    new_count = max(0, int(consecutive_replaced)) + 1
+    idx = min(new_count - 1, len(VPS_WS_SUPERSEDED_BACKOFF_SEC) - 1)
+    return new_count, VPS_WS_SUPERSEDED_BACKOFF_SEC[idx]
+
+
+def _file_stamp(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _write_tunnel_status(state: str, extra: dict[str, Any] | None = None) -> None:
+    payload: dict[str, Any] = {
+        "state": state,
+        "runner_pid": os.getpid(),
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        **_CURRENT_BUILD_META,
+    }
+    if extra:
+        payload.update(extra)
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_FILE.with_name(STATUS_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(tmp)
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
+
+
+def _stop_child_process(proc: subprocess.Popen[Any], timeout: float = 3.0) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _start_reload_watcher(
+    proc: subprocess.Popen[Any],
+    initial_stamp: int,
+    stop_event: threading.Event,
+    reload_event: threading.Event,
+) -> threading.Thread:
+    def _watch() -> None:
+        while not stop_event.wait(0.5):
+            if _file_stamp(RELOAD_FILE) != initial_stamp:
+                reload_event.set()
+                _stop_child_process(proc, timeout=3.0)
+                return
+
+    thread = threading.Thread(target=_watch, daemon=True, name=f"tunnel-reload-{proc.pid}")
+    thread.start()
+    return thread
+
+
+def _vps_ws_auth_signature(cfg: dict[str, Any], env: dict[str, str]) -> tuple[str, str, str]:
+    return (
+        env.get("HARNESS_RELAY_TOKEN", ""),
+        str(cfg.get("relay_url") or ""),
+        str(cfg.get("node_slug") or ""),
+    )
+
+
+def _wait_for_vps_ws_auth_refresh(
+    cfg: dict[str, Any],
+    env: dict[str, str],
+    reload_stamp: int,
+    poll_sec: float = 3.0,
+) -> None:
+    """Block without reconnecting to the relay until token/relay config or reload sentinel changes."""
+    baseline = _vps_ws_auth_signature(cfg, env)
+    while True:
+        time.sleep(poll_sec)
+        if _file_stamp(RELOAD_FILE) != reload_stamp:
+            return
+        cur_cfg = load_tunnel_config() or {}
+        cur_env = load_env()
+        if _vps_ws_auth_signature(cur_cfg, cur_env) != baseline:
+            return
 
 
 def publish_url(base_url: str, secret: str, url_file: Path = URL_FILE) -> str:
@@ -615,7 +754,7 @@ def _handle_signal(signum: int, _frame: object) -> None:
 
 
 def main() -> int:
-    global _active_child
+    global _active_child, _CURRENT_BUILD_META
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     cfg = load_tunnel_config()
     if cfg is None:
@@ -633,6 +772,7 @@ def main() -> int:
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     consecutive_fast_failures = 0
+    consecutive_superseded = 0
 
     while True:
         cfg = load_tunnel_config()
@@ -653,6 +793,14 @@ def main() -> int:
 
         try:
             argv, child_env, static_base_url = build_provider_command(provider, cfg, env)
+            tunnel_fp = compute_tunnel_fingerprint(RUN_DIR)
+            gh, git_dirty = git_head_info(PROJECT_ROOT)
+            child_env["HARNESS_TUNNEL_FINGERPRINT"] = tunnel_fp
+            _CURRENT_BUILD_META = {
+                "code_fingerprint": tunnel_fp,
+                "supervisor_fingerprint": _SUPERVISOR_FP_AT_IMPORT,
+                "commit": format_build_label(gh, git_dirty),
+            }
         except Exception as exc:
             log(f"FATAL tunnel configuration error ({provider}): {exc}", secrets_to_hide)
             return 2
@@ -677,7 +825,13 @@ def main() -> int:
         published_base: str | None = None
         publish_lock = threading.Lock()
         stop_poller = threading.Event()
+        reload_event = threading.Event()
+        initial_reload_stamp = _file_stamp(RELOAD_FILE)
         started = time.monotonic()
+        rc: int | None = None
+        uptime = 0
+        override_delay: float | None = None
+        _write_tunnel_status("starting", {"provider": provider})
 
         try:
             proc = subprocess.Popen(
@@ -694,6 +848,11 @@ def main() -> int:
             )
             _active_child = proc
             write_pid(CHILD_PID_FILE, proc.pid)
+            _start_reload_watcher(proc, initial_reload_stamp, stop_poller, reload_event)
+            _write_tunnel_status(
+                "running",
+                {"provider": provider, "child_pid": proc.pid, "started_at_monotonic": started},
+            )
 
             if should_publish and static_base_url and secret and provider != "vps-ws":
                 with publish_lock:
@@ -735,6 +894,12 @@ def main() -> int:
                         if st_ln.startswith(("RELAY_DISCONNECTED", "RELAY_ERROR")):
                             log(st_ln, secrets_to_hide)
 
+                    if provider == "vps-ws" and raw_line.strip().startswith("RELAY_CONNECTED") and published_base is None:
+                        _write_tunnel_status(
+                            "connected",
+                            {"provider": provider, "child_pid": proc.pid, "relay_url": cfg.get("relay_url"), "node_slug": cfg.get("node_slug")},
+                        )
+
                     if should_publish and secret and not published_base:
                         found_url: str | None = None
                         if provider == "cloudflare-quick":
@@ -762,10 +927,39 @@ def main() -> int:
             remove_pid(CHILD_PID_FILE)
             uptime = int(time.monotonic() - started)
             log(f"Tunnel provider '{provider}' exited with code {rc} after {uptime}s", secrets_to_hide)
-            if published_base is not None or uptime >= 30:
+            if provider == "vps-ws" and rc == CHILD_EXIT_AUTH_FAILED:
+                _write_tunnel_status(
+                    "auth_blocked",
+                    {
+                        "provider": provider,
+                        "last_exit_code": rc,
+                        "detail": "Relay token rejected or revoked; reconnect paused until token/config changes.",
+                    },
+                )
+                log(
+                    "[AUTH BLOCKED] vps-ws relay rejected or revoked token (exit 3). Auto-reconnect paused; "
+                    "update HARNESS_RELAY_TOKEN in .env (or relay_url/node_slug in tunnel.json) and it will resume automatically.",
+                    secrets_to_hide,
+                )
+                _wait_for_vps_ws_auth_refresh(cfg, env, initial_reload_stamp)
+                log("Relay credentials/config changed (or reload requested); resuming vps-ws tunnel.", secrets_to_hide)
                 consecutive_fast_failures = 0
+                consecutive_superseded = 0
+                continue
+            if provider == "vps-ws" and rc == CHILD_EXIT_SUPERSEDED:
+                consecutive_superseded, override_delay = next_superseded_backoff(consecutive_superseded, uptime)
+                consecutive_fast_failures = 0
+                _write_tunnel_status(
+                    "superseded_wait",
+                    {"provider": provider, "last_exit_code": rc, "retry_in_sec": override_delay},
+                )
+                log(
+                    f"Node '{cfg.get('node_slug')}' was replaced by a newer tunnel connection. "
+                    f"Backing off {override_delay:.0f}s before retrying (check for duplicate clients using the same node_slug).",
+                    secrets_to_hide,
+                )
             else:
-                consecutive_fast_failures += 1
+                consecutive_superseded = 0
             if provider == "vps-ssh" and rc != 0:
                 local_node = (env.get("HARNESS_NODE_NAME") or "").strip()
                 outcome, detail = heal_or_diagnose_vps_remote_port(cfg, local_node)
@@ -800,11 +994,25 @@ def main() -> int:
             stop_poller.set()
             _active_child = None
             remove_pid(CHILD_PID_FILE)
-            consecutive_fast_failures += 1
+            override_delay = None
+            uptime = 0
             log(f"Tunnel process error ({provider}): {exc}", secrets_to_hide)
 
-        backoff_schedule = (1.5, 3.0, 5.0, 10.0, 15.0) if provider == "vps-ws" else (5.0,)
-        delay = backoff_schedule[min(consecutive_fast_failures, len(backoff_schedule) - 1)]
+        if reload_event.is_set():
+            log("Reload requested via sentinel; restarting tunnel immediately.", secrets_to_hide)
+            consecutive_fast_failures = 0
+            consecutive_superseded = 0
+            _write_tunnel_status("reloading", {"provider": provider, "last_exit_code": rc})
+            continue
+
+        if provider == "vps-ws":
+            if override_delay is not None:
+                delay = override_delay
+            else:
+                consecutive_fast_failures, delay = next_vps_ws_backoff(consecutive_fast_failures, uptime)
+        else:
+            delay = 5.0
+        _write_tunnel_status("backoff", {"provider": provider, "retry_in_sec": delay})
         time.sleep(delay)
 
 

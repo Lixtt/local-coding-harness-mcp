@@ -217,8 +217,18 @@ python3 remote-access/harness_ctl.py client-config [--client all|web|gemini-maco
 python3 remote-access/harness_ctl.py autopilot [status|once|start|stop] [--background]
 # 多机器共用同一台 VPS：自动分配免冲突回环端口、更新校验 VPS Caddyfile、加固 sshd 保活并写入本机隧道配置
 python3 remote-access/harness_ctl.py provision-vps --ssh-target my-vps
-# 一键查看同一台 VPS 上挂载的所有开发机（端口、Caddy 路由、在线/僵尸端口状态、系统平台与版本号）
+# 一键查看同一台 VPS 上挂载的所有开发机（端口、Caddy 路由、在线状态、版本/commit、relay 端代码一致性）
 python3 remote-access/harness_ctl.py fleet
+# 一键升级本机到最新代码：git pull --ff-only → uv lock/sync（无 uv 时回退 pip -e）→ 全量单测门禁 → 独立定时器重载并通过 doctor 验收
+# 本机已有未提交改动时用 --no-pull；跨平台仅热重载子进程用 --via-sentinel；顺带更新 VPS relay 服务端加 --with-relay
+python3 remote-access/harness_ctl.py update
+python3 remote-access/harness_ctl.py update --no-pull
+# 升级前遗留的历史孤儿进程：先预览，再加 --apply 执行清理（Linux/macOS 用进程组，Windows 用 taskkill /T 进程树；保护当前 harness 任务树）
+python3 remote-access/harness_ctl.py cleanup-orphans
+python3 remote-access/harness_ctl.py cleanup-orphans --apply
+# 匹配自定义服务命令（如 Next.js/uvicorn/自定义 dev server）或显式指定 PID 列表：
+python3 remote-access/harness_ctl.py cleanup-orphans --matching "next-server|uvicorn|runserver" --apply
+python3 remote-access/harness_ctl.py cleanup-orphans --pids 12345,12346 --apply
 # 随时切换免 VPS 隧道或自有 VPS（国内网络连 Cloudflare 需代理时直接加 --proxy，自动注入 NO_PROXY=127.0.0.1,localhost,::1）
 python3 remote-access/harness_ctl.py use-tunnel --provider cloudflare-quick [--proxy http://127.0.0.1:7897]
 python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code_writer --node-name dev-box
@@ -226,6 +236,14 @@ python3 remote-access/harness_ctl.py configure --workspace /new/path --mode code
 python3 remote-access/harness_ctl.py configure --annotation-profile trusted
 python3 remote-access/harness_ctl.py doctor
 ```
+
+> **部署/升级提醒（跨机器必读）**：
+> 1. **`git pull` 只改磁盘文件，不会自动替换常驻进程内存里的代码**。升级后请用 `harness_ctl.py update` 一键完成“拉代码 → 同步环境 → 全量单测门禁 → 独立定时器重启 → `doctor` 验收”；`status` 与 `doctor` 也会在运行代码与磁盘不一致时输出 `Code Drift WARN`。
+> 2. **三平台新增孤儿治理（升级后新产生的任务）**：Linux 用 `pgid`/`killpg`；macOS 用 `killpg` + 启动时 `ps` 时间戳防复用校验；Windows 新增原生 **Job Object** 跟踪（`TerminateJobObject` 整组结束，shell 退出后也能杀净），跨重启通过持久化 PID + `GetProcessTimes` 创建时间戳精确校验终止。`manage_task(action='kill')` 在三种系统上都能在 shell 已退出后清理整棵任务树；`prune(kill_orphans=True)` 与 `execute_bash(cleanup_group_on_exit=True)` 同样跨平台可用。
+> 3. **升级前遗留的历史孤儿进程**（老版本留下的残留 `vite preview`/`esbuild`/其他服务）：
+>    - **Linux systemd 服务**：默认 `harness_ctl.py update`（完整重启 `local-harness-mcp.service`）会自动把服务 cgroup 里的历史孤儿一并清掉；`--via-sentinel` 热重载时加 `--clean-orphans` 可顺带清理。
+>    - **Windows / macOS / 非 systemd Linux**：`cleanup-orphans` 会找出“父进程已退出或被 launchd/systemd 接管、且命令匹配 `vite preview` / `vite.js preview` / `esbuild --service`”的孤儿，**默认只预览不杀进程**，核对后加 `--apply` 执行（Windows 用 `taskkill /F /T` 杀进程树，POSIX 用 `killpg` 杀进程组）。自定义服务加 `--matching "<正则>"`（如 `--matching "next-server|uvicorn|runserver"`），指定进程加 `--pids 123,456`；`update --via-sentinel --clean-orphans` 同样跨平台生效。所有模式都保护当前 `server_runner`/MCP 子进程任务树、隧道进程树和调用者祖先链，绝不全局乱杀 `PPID=1` 进程。`status` 检测到历史孤儿时也会打印 `Orphan Leftovers` 提醒。
+> 4. **多机部署**：其它开发机各自跑独立的本地仓库副本，需要在每台开发机上分别执行 `update`（并且远端 `origin/main` 已包含要升级的提交）。
 
 `doctor` 六步端到端体检按序核验：
 1. `.env` / 隧道密钥文件完整性、**POSIX `0600` 权限审计**及 `.venv` 目录迁移残留路径检测；

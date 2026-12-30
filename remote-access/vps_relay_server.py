@@ -34,6 +34,19 @@ RUN_DIR = Path(__file__).resolve().parent
 if str(RUN_DIR) not in sys.path:
     sys.path.insert(0, str(RUN_DIR))
 
+
+def _compute_startup_relay_fingerprint() -> str:
+    try:
+        srv = Path(__file__).read_bytes()
+        proto = (RUN_DIR / "ws_relay_proto.py").read_bytes()
+        return hashlib.sha256(srv + b"\x00" + proto).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+_RELAY_START_FINGERPRINT = _compute_startup_relay_fingerprint()
+_RELAY_START_TIME = time.time()
+
 from ws_relay_proto import (  # noqa: E402
     BIN_KIND_REQ_BODY,
     BIN_KIND_RES_CHUNK,
@@ -318,6 +331,9 @@ class VpsRelayServer:
                             "service": "local-harness-ws-relay",
                             "connected_nodes": len(self.nodes),
                             "registered_nodes": len(self.registry.list_nodes()),
+                            "code_fingerprint": _RELAY_START_FINGERPRINT,
+                            "pid": os.getpid(),
+                            "uptime_sec": int(time.time() - _RELAY_START_TIME),
                         }
                     )
                 await self._send_simple_response(writer, 200, "OK", resp)
@@ -539,6 +555,8 @@ class VpsRelayServer:
                 "node_name": health.get("node_name") or slug,
                 "platform": health.get("platform") or "?",
                 "version": health.get("version") or "?",
+                "commit": health.get("commit"),
+                "code_fingerprint": health.get("code_fingerprint"),
             }
 
         if all_slugs:

@@ -519,6 +519,13 @@ def _fmt_execute_bash(res: dict[str, Any]) -> str:
             f"{res.get('duration_ms')}ms{spill}]"
         )
         out = res.get("output") or ""
+        if res.get("surviving_process_group"):
+            warn = (
+                f"[WARN] Process group pgid={res.get('pgid')} still running under task_id={res.get('task_id')}. "
+                "Use manage_task(action='kill', task_id=...) to stop it."
+            )
+            parts = [hdr, out, warn] if out else [hdr, warn]
+            return "\n".join(parts)
         return f"{hdr}\n{out}" if out else hdr
 
     hdr = (
@@ -563,19 +570,22 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
     if act == "kill" or res.get("killed") or res.get("status") == "killed":
         hdr = f"[TASK KILLED: {res.get('task_id')} | exit_code={res.get('exit_code')}]"
         fin = (res.get("final_output") or "").rstrip("\n")
-        return f"{hdr}\n{fin}" if fin else hdr
+        warn = "[WARN] Process group still has live members after kill." if res.get("process_group_alive") else ""
+        parts = [x for x in (hdr, fin, warn) if x]
+        return "\n".join(parts)
 
     if act == "status" or ("new_output" in res and "recent_output" in res):
         spill_tag = f" | full_log={res['full_output_log']}" if res.get("full_output_log") else ""
+        orphan_tag = f" | orphaned_group=pgid:{res.get('pgid')}" if res.get("orphaned_group") else ""
         hdr = (
             f"[TASK {res.get('task_id')} | status={res.get('status')} | "
-            f"exit_code={res.get('exit_code')} | shell={res.get('shell')} ({res.get('backend')}){spill_tag}]"
+            f"exit_code={res.get('exit_code')} | shell={res.get('shell')} ({res.get('backend')}){spill_tag}{orphan_tag}]"
         )
         new_out = res.get("new_output") or ""
         rec_out = res.get("recent_output") or ""
-        if new_out:
-            return f"{hdr}\n{new_out}"
-        return f"{hdr}\n{rec_out}" if rec_out else hdr
+        hint = f"[HINT] {res['hint']}" if res.get("hint") else ""
+        body = "\n".join(x for x in ((new_out or rec_out), hint) if x)
+        return f"{hdr}\n{body}" if body else hdr
 
     if act == "list" or ("tasks" in res and isinstance(res["tasks"], list)):
         tasks = res["tasks"]
@@ -588,17 +598,21 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
                 if t.get("session_id") and t.get("session_id") != "default"
                 else ""
             )
+            orphan_tag = " ORPHAN_GROUP" if t.get("orphaned_group") else ""
             rows.append(
-                f"  - {t.get('task_id')} | {t.get('status')} (pid={t.get('pid')}, exit={t.get('exit_code')}, "
+                f"  - {t.get('task_id')} | {t.get('status')}{orphan_tag} (pid={t.get('pid')}, exit={t.get('exit_code')}, "
                 f"shell={t.get('shell')}{sid_tag}) | {str(t.get('command', ''))[:80]}"
             )
+        if res.get("hint"):
+            rows.append(f"[HINT] {res['hint']}")
         return "\n".join(rows)
 
     if act == "prune" or "pruned_count" in res:
-        return (
+        hdr = (
             f"[TASKS PRUNED: {res.get('pruned_count')} removed | "
             f"remaining={res.get('remaining_tasks', 0)}]"
         )
+        return f"{hdr}\n[HINT] {res['hint']}" if res.get("hint") else hdr
 
     return json.dumps(res, ensure_ascii=False)
 

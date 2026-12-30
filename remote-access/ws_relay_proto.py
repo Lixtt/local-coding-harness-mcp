@@ -59,6 +59,10 @@ HOP_BY_HOP_HEADERS: frozenset[str] = frozenset(
 class ProtocolError(Exception):
     """Raised on malformed HTTP/1.1 or RFC 6455 WebSocket frames."""
 
+    def __init__(self, message: str = "", *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
 
 def ws_accept_key(client_key: str) -> str:
     digest = hashlib.sha1((client_key.strip() + WS_GUID).encode("ascii")).digest()
@@ -121,7 +125,17 @@ class AsyncWebSocket:
         self._write_lock = asyncio.Lock()
         self.closed = False
         self.last_close_reason: str = ""
+        self.last_close_code: int | None = None
+        self.last_close_text: str = ""
         tune_tcp_socket(writer)
+
+    def abort(self) -> None:
+        """Immediately close the underlying transport so blocked readers wake up without sending a close frame."""
+        self.closed = True
+        try:
+            self.writer.close()
+        except Exception:
+            pass
 
     async def send_frame(self, opcode: int, payload: bytes = b"") -> None:
         if self.closed:
@@ -239,6 +253,8 @@ class AsyncWebSocket:
             if opcode == OP_CLOSE:
                 c_code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else 1005
                 c_txt = payload[2:].decode("utf-8", errors="replace").strip() if len(payload) > 2 else ""
+                self.last_close_code = c_code
+                self.last_close_text = c_txt
                 self.last_close_reason = f"close_frame({c_code}{':' + c_txt if c_txt else ''})"
                 await self.close()
                 return None
@@ -517,7 +533,8 @@ async def ws_client_connect(
     parts = status_line.split(" ", 2)
     if len(parts) < 2 or parts[1] != "101":
         writer.close()
-        raise ProtocolError(f"WebSocket upgrade rejected by relay: {status_line}")
+        st_code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        raise ProtocolError(f"WebSocket upgrade rejected by relay: {status_line}", status_code=st_code)
 
     expected_accept = ws_accept_key(sec_key)
     got_accept = (get_header(resp_headers, "sec-websocket-accept") or "").strip()

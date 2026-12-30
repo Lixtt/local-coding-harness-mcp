@@ -7,6 +7,7 @@ Uses only the standard library. On Windows it is intended to run under pythonw.e
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import signal
 import subprocess
@@ -16,6 +17,16 @@ from datetime import datetime
 from pathlib import Path
 
 RUN_DIR = Path(__file__).resolve().parent
+if str(RUN_DIR) not in sys.path:
+    sys.path.insert(0, str(RUN_DIR))
+
+from build_stamp import (  # noqa: E402
+    compute_server_fingerprint,
+    compute_server_supervisor_fingerprint,
+    format_build_label,
+    git_head_info,
+)
+
 PROJECT_ROOT = RUN_DIR.parent
 ENV_FILE = PROJECT_ROOT / ".env"
 LOG_DIR = RUN_DIR / "logs"
@@ -24,9 +35,12 @@ STDOUT_LOG = LOG_DIR / "harness.stdout.log"
 STDERR_LOG = LOG_DIR / "harness.stderr.log"
 PID_FILE = LOG_DIR / "server.pid"
 CHILD_PID_FILE = LOG_DIR / "server-child.pid"
+RELOAD_FILE = LOG_DIR / "server-reload.request"
+STATUS_FILE = LOG_DIR / "server-status.json"
 MAX_LOG_BYTES = 5 * 1024 * 1024
 
 _active_child: subprocess.Popen[bytes] | None = None
+_SUPERVISOR_FP_AT_IMPORT = compute_server_supervisor_fingerprint(RUN_DIR)
 
 
 def rotate_log_if_needed(path: Path, max_bytes: int = MAX_LOG_BYTES) -> None:
@@ -89,6 +103,57 @@ def remove_pid(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _file_stamp(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _write_server_status(state: str, extra: dict[str, object] | None = None) -> None:
+    payload: dict[str, object] = {
+        "state": state,
+        "runner_pid": os.getpid(),
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    if extra:
+        payload.update(extra)
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATUS_FILE.with_name(STATUS_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(tmp)
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
+
+
+def _stop_child_proc(proc: subprocess.Popen[bytes], timeout: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def _cleanup() -> None:
@@ -179,10 +244,19 @@ def main() -> int:
     while True:
         # Reload .env on every restart cycle so runtime `configure` changes apply cleanly
         env = load_env()
+        code_fp = compute_server_fingerprint(PROJECT_ROOT)
+        gh, git_dirty = git_head_info(PROJECT_ROOT)
+        env["HARNESS_CODE_FINGERPRINT"] = code_fp
+        env["HARNESS_GIT_HEAD"] = gh
+        env["HARNESS_GIT_DIRTY"] = "1" if git_dirty else "0"
+        commit_label = format_build_label(gh, git_dirty)
         args = build_server_args(python, script, env)
         rotate_log_if_needed(STDOUT_LOG)
         rotate_log_if_needed(STDERR_LOG)
         started = time.monotonic()
+        initial_reload_stamp = _file_stamp(RELOAD_FILE)
+        reload_requested = False
+        _write_server_status("starting", {"port": env.get("HARNESS_PORT", "8765")})
         write_log(
             f"Starting local MCP HTTP server on {env.get('HARNESS_HOST', '127.0.0.1')}:{env.get('HARNESS_PORT', '8765')} "
             f"(node={env.get('HARNESS_NODE_NAME') or 'default'})"
@@ -205,7 +279,31 @@ def main() -> int:
                 )
                 _active_child = proc
                 write_pid(CHILD_PID_FILE, proc.pid)
-                code = proc.wait()
+                _write_server_status(
+                    "running",
+                    {
+                        "child_pid": proc.pid,
+                        "host": env.get("HARNESS_HOST", "127.0.0.1"),
+                        "port": env.get("HARNESS_PORT", "8765"),
+                        "code_fingerprint": code_fp,
+                        "supervisor_fingerprint": _SUPERVISOR_FP_AT_IMPORT,
+                        "commit": commit_label,
+                    },
+                )
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        code = rc
+                        break
+                    if _file_stamp(RELOAD_FILE) != initial_reload_stamp:
+                        reload_requested = True
+                        write_log("Reload sentinel detected; restarting MCP child process gracefully")
+                        _stop_child_proc(proc, timeout=5.0)
+                        code = proc.poll()
+                        if code is None:
+                            code = 0
+                        break
+                    time.sleep(0.5)
         except KeyboardInterrupt:
             _cleanup()
             return 0
@@ -216,8 +314,14 @@ def main() -> int:
             _active_child = None
             remove_pid(CHILD_PID_FILE)
 
+        uptime_s = time.monotonic() - started
+        if reload_requested:
+            write_log(f"Server reload finished after {uptime_s:.1f}s (prior exit code {code}); restarting immediately")
+            _write_server_status("reloading", {"last_exit_code": code})
+            continue
+        _write_server_status("backoff", {"last_exit_code": code, "uptime_sec": round(uptime_s, 1)})
         write_log(
-            f"Server exited with code {code} after {time.monotonic() - started:.1f}s; restarting in 3s"
+            f"Server exited with code {code} after {uptime_s:.1f}s; restarting in 3s"
         )
         time.sleep(3)
 

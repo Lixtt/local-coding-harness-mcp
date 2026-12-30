@@ -202,6 +202,8 @@ Environment="PATH=${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH:-/usr/local/bin:/
 ExecStart=${PYTHON_BIN} -X utf8 ${REPO_ROOT}/remote-access/server_runner.py
 Restart=always
 RestartSec=3
+KillMode=control-group
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target
@@ -228,6 +230,7 @@ Environment="PATH=${HOME}/.local/bin:${PATH:-/usr/local/bin:/usr/bin:/bin}"
 ExecStart=${PYTHON_BIN} -X utf8 ${RUNNER_SCRIPT}
 Restart=always
 RestartSec=5
+KillMode=control-group
 
 [Install]
 WantedBy=default.target

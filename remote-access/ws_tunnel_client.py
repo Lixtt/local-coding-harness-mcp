@@ -46,6 +46,13 @@ HEARTBEAT_INTERVAL_SEC = 15.0
 WS_RECV_TIMEOUT_SEC = 55.0
 LOCAL_CONNECT_TIMEOUT_SEC = 10.0
 
+EXIT_CLEAN = 0
+EXIT_TRANSIENT = 1
+EXIT_AUTH_FAILED = 3
+EXIT_SUPERSEDED = 4
+CLOSE_CODE_TOKEN_REVOKED = 4003
+CLOSE_REASON_REPLACED = "replaced by newer"
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -87,6 +94,8 @@ class WsTunnelClient:
         self.proxy_url = proxy_url.strip() if proxy_url else None
         self.heartbeat_sec = heartbeat_sec
         self.recv_timeout_sec = recv_timeout_sec
+        self.last_close_code: int | None = None
+        self.last_close_text: str = ""
         self._active_reqs: dict[str, tuple[asyncio.Queue[bytes | None], asyncio.Task[None]]] = {}
 
     async def _probe_local_health(self) -> dict[str, Any]:
@@ -252,7 +261,9 @@ class WsTunnelClient:
                     return
                 try:
                     await ws.send_ping(b"hb")
-                except Exception:
+                except Exception as exc:
+                    ws.last_close_reason = f"heartbeat_write_failed({type(exc).__name__})"
+                    ws.abort()
                     return
 
         hb_task = asyncio.create_task(_heartbeat())
@@ -271,6 +282,8 @@ class WsTunnelClient:
                     break
                 msg = recv_task.result()
                 if msg is None:
+                    self.last_close_code = ws.last_close_code
+                    self.last_close_text = ws.last_close_text
                     print(
                         f"RELAY_DISCONNECTED node={self.node_slug} reason={ws.last_close_reason or 'eof'}",
                         flush=True,
@@ -401,11 +414,22 @@ async def _main_async(args: argparse.Namespace) -> int:
     )
     try:
         await client.run_session(stop_event=stop_event)
-        return 0 if stop_event.is_set() else 1
+        if stop_event.is_set():
+            return EXIT_CLEAN
+        if client.last_close_code == CLOSE_CODE_TOKEN_REVOKED:
+            return EXIT_AUTH_FAILED
+        if (
+            client.last_close_code == 1000
+            and CLOSE_REASON_REPLACED in (client.last_close_text or "").lower()
+        ):
+            return EXIT_SUPERSEDED
+        return EXIT_TRANSIENT
     except Exception as exc:
         detail = str(exc) or "handshake or recv timeout"
         print(f"RELAY_ERROR: {type(exc).__name__}: {detail}", file=sys.stderr, flush=True)
-        return 1
+        if getattr(exc, "status_code", None) in (401, 403):
+            return EXIT_AUTH_FAILED
+        return EXIT_TRANSIENT
 
 
 def main(argv: list[str] | None = None) -> int:

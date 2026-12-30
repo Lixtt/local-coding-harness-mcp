@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 from typing import Annotated, Any, Callable, Literal, TypedDict
@@ -117,6 +118,123 @@ def _make_tool_annotations(
         return ToolAnnotations(**raw)
     except Exception:
         return raw
+
+
+def _schema_enum_values(spec: Any) -> list[str]:
+    if not isinstance(spec, dict):
+        return []
+    vals: list[str] = []
+    raw_enum = spec.get("enum")
+    if isinstance(raw_enum, list):
+        vals.extend(str(x) for x in raw_enum if isinstance(x, (str, int, float)))
+    for sub_key in ("anyOf", "oneOf"):
+        subs = spec.get(sub_key)
+        if isinstance(subs, list):
+            for sub in subs:
+                vals.extend(_schema_enum_values(sub))
+    return vals
+
+
+def _build_argument_hint(
+    tool_name: str,
+    arguments: dict[str, Any] | None,
+    exc: BaseException,
+    parameters_schema: Any,
+) -> str | None:
+    raw = str(exc or "")
+    pairs = re.findall(r"(?m)^([A-Za-z0-9_.\-\[\]]{1,64})\s*\n[^\n]*?\[type=([a-z_]+)", raw)
+    is_validation = (
+        bool(pairs)
+        or type(exc).__name__ == "ValidationError"
+        or any(tok in raw for tok in ("unexpected_keyword_argument", "missing_argument", "literal_error"))
+    )
+    if not is_validation:
+        return None
+
+    props = parameters_schema.get("properties") if isinstance(parameters_schema, dict) else None
+    props = props if isinstance(props, dict) else {}
+    required = set(parameters_schema.get("required") or []) if isinstance(parameters_schema, dict) else set()
+
+    received_keys = [
+        re.sub(r"[^A-Za-z0-9_.\-\[\]]", "?", str(k)[:64])
+        for k in sorted((arguments or {}).keys(), key=str)
+        if isinstance(k, str)
+    ]
+    lines = [f"Invalid arguments for tool '{tool_name}' (values omitted)."]
+    if pairs:
+        err_summary = "; ".join(f"{field}: {etype}" for field, etype in pairs[:12])
+        lines.append(f"Errors: {err_summary}")
+    unexpected = [f for f, et in pairs if et == "unexpected_keyword_argument"]
+    missing = [f for f, et in pairs if et in ("missing_argument", "missing")]
+    if unexpected:
+        lines.append("Unexpected argument keys: " + ", ".join(unexpected[:15]))
+    if missing:
+        lines.append("Missing required keys: " + ", ".join(missing[:15]))
+    if props:
+        expected = ", ".join(f"{k}{'*' if k in required else ''}" for k in props.keys())
+        lines.append(f"Expected parameters (* = required): {expected}")
+    for field, etype in pairs:
+        if etype == "literal_error" and field in props:
+            enum_vals = _schema_enum_values(props[field])[:24]
+            if enum_vals:
+                lines.append(f"Valid values for '{field}': " + ", ".join(enum_vals))
+                break
+
+    alias_pairs = {
+        "pattern": "query",
+        "query": "pattern",
+        "timeout": "timeout_ms",
+        "regex": "until_regex",
+        "input": "input_text",
+        "command": "run_cmd",
+        "status": "milestone_status",
+        "seconds": "delay_sec",
+    }
+    tips: list[str] = []
+    for key in unexpected:
+        alt = alias_pairs.get(key)
+        if alt and alt in props and f"'{key}' -> '{alt}'" not in tips:
+            tips.append(f"'{key}' -> '{alt}'")
+    if tool_name == "grep_search" and "query" in props:
+        tips.append("grep_search accepts either 'query=' or alias 'pattern='")
+    if tips:
+        lines.append("Suggestions: " + " | ".join(tips[:6]))
+    lines.append("Received argument keys: " + ", ".join(received_keys[:25]))
+    return "\n".join(lines)
+
+
+def _install_argument_hint_middleware(mcp: Any, make_error_result: Callable[[str], Any]) -> None:
+    try:
+        from fastmcp.server.middleware import Middleware
+    except Exception:
+        return
+
+    class _ArgumentHintMiddleware(Middleware):
+        async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+            try:
+                return await call_next(context)
+            except Exception as exc:
+                msg = getattr(context, "message", None)
+                tool_name = str(getattr(msg, "name", "") or "")
+                if not re.fullmatch(r"[A-Za-z0-9_\-]{1,64}", tool_name):
+                    raise
+                arguments = getattr(msg, "arguments", None)
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                params_schema: Any = {}
+                try:
+                    tool_obj = mcp.get_tool(tool_name)
+                    if inspect.isawaitable(tool_obj):
+                        tool_obj = await tool_obj
+                    params_schema = getattr(tool_obj, "parameters", {}) or {}
+                except Exception:
+                    params_schema = {}
+                hint = _build_argument_hint(tool_name, arguments, exc, params_schema)
+                if hint is None:
+                    raise
+                return make_error_result(json.dumps({"ok": False, "error": hint}, ensure_ascii=False))
+
+    mcp.add_middleware(_ArgumentHintMiddleware())
 
 
 def build_mcp_server(
@@ -507,9 +625,9 @@ def build_mcp_server(
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def grep_search(
         query: Annotated[
-            str,
-            Field(description="Regex pattern (default) or literal string (when is_regex=False)."),
-        ],
+            str | None,
+            Field(description="Regex pattern (default) or literal string (when is_regex=False). Alias: `pattern`."),
+        ] = None,
         path: Annotated[
             str,
             Field(description="File or directory scope to search."),
@@ -550,16 +668,26 @@ def build_mcp_server(
             int,
             Field(description="Skip first N matches/files for pagination when truncated=true."),
         ] = 0,
+        pattern: Annotated[
+            str | None,
+            Field(description="Alias for `query` (optional; `query` takes precedence when both are given)."),
+        ] = None,
         session_id: Annotated[
             str,
             Field(description="Target session slot."),
         ] = NAMING.default_session_id,
     ) -> Any:
-        """Search code via ripgrep (`rg`) or multi-encoding Python fallback. Supports `word_match=True`, `offset` pagination, `context_lines=2`, and `files_only=True` counts."""
+        """Search code via ripgrep (`rg`) or multi-encoding Python fallback. Pass search text via `query` (or alias `pattern`). Supports `word_match=True`, `offset` pagination, `context_lines=2`, and `files_only=True` counts."""
+        effective_query = query if query is not None else pattern
+        if effective_query is None or not str(effective_query).strip():
+            return _format_tool_exception(
+                HarnessError("grep_search requires `query` (or its alias `pattern`)."),
+                {"path": path},
+            )
         return _run_safe(
             "grep_search",
             engine.grep_search,
-            query=query,
+            query=str(effective_query),
             path=path,
             is_regex=is_regex,
             case_sensitive=case_sensitive,
@@ -868,6 +996,10 @@ def build_mcp_server(
             str,
             Field(description="Target session slot."),
         ] = NAMING.default_session_id,
+        cleanup_group_on_exit: Annotated[
+            bool,
+            Field(description="If True, automatically terminate remaining process-group children when the shell exits (default False keeps intentional background daemons tracked and visible in manage_task list)."),
+        ] = False,
     ) -> Any:
         """Execute a command in local POSIX PTY/ConPTY or on a Remote-SSH host with optional per-call `env`, tail-priority truncation, progress-bar collapsing, spill logs, and automatic backgrounding."""
         return _run_safe(
@@ -882,6 +1014,7 @@ def build_mcp_server(
             max_output_chars=max_output_chars,
             ssh_target=ssh_target,
             session_id=session_id,
+            cleanup_group_on_exit=cleanup_group_on_exit,
         )
 
     @mcp.tool(annotations=TASK_CONTROL_ANNOTATIONS)
@@ -922,8 +1055,12 @@ def build_mcp_server(
             str,
             Field(description="Target session slot (pass '*' on list/wait/prune to span all sessions)."),
         ] = NAMING.default_session_id,
+        kill_orphans: Annotated[
+            bool,
+            Field(description="With action='prune', also SIGTERM/SIGKILL orphaned POSIX process groups whose shell already exited."),
+        ] = False,
     ) -> Any:
-        """Supervise background terminal tasks via `list`, `status`, MCP-safe bounded `wait` (<=12s with optional `until_regex`), `send_input` (stdin/Ctrl-C), `kill` (process tree), or `prune`."""
+        """Supervise background terminal tasks via `list`, `status`, MCP-safe bounded `wait` (<=12s with optional `until_regex`), `send_input` (stdin/Ctrl-C), `kill` (entire process group, even after shell exit), or `prune` (optionally kill orphaned groups)."""
         return _run_safe(
             "manage_task",
             engine.manage_task,
@@ -936,6 +1073,7 @@ def build_mcp_server(
             until_regex=until_regex,
             max_output_chars=max_output_chars,
             session_id=session_id,
+            kill_orphans=kill_orphans,
         )
 
     @mcp.tool(annotations=STATE_SWITCH_ANNOTATIONS)
@@ -1048,6 +1186,7 @@ def build_mcp_server(
             session_id=session_id,
         )
 
+    _install_argument_hint_middleware(mcp, _make_error_tool_result)
     return mcp
 
 

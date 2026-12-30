@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import argparse
 import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -1173,6 +1175,536 @@ class OpsTunnelsAndCliTests(DualWorkspaceTestCase):
         self.assertEqual(child_env_ws["HTTPS_PROXY"], "http://127.0.0.1:7897")
         self.assertIn("127.0.0.1", child_env_ws["NO_PROXY"])
         self.assertEqual(pub_ws, "https://mcp.example.com/n/my-win_laptop")
+
+
+class TunnelAndDeploymentHardeningTests(unittest.TestCase):
+    @staticmethod
+    def _ra_modules():
+        ra_dir = str(REMOTE_ACCESS_DIR)
+        if ra_dir not in sys.path:
+            sys.path.insert(0, ra_dir)
+        import harness_ctl
+        import tunnel_runner
+        import vps_relay_server
+        import ws_relay_proto
+        import ws_tunnel_client
+
+        return harness_ctl, tunnel_runner, vps_relay_server, ws_relay_proto, ws_tunnel_client
+
+    def test_vps_ws_backoff_close_codes_and_heartbeat_abort(self) -> None:
+        _ctl, tunnel_runner, _srv, ws_relay_proto, ws_tunnel_client = self._ra_modules()
+
+        cnt, d1 = tunnel_runner.next_vps_ws_backoff(0, 0.5)
+        self.assertEqual((cnt, d1), (1, 1.5))
+        for expected_cnt, expected_delay in ((2, 3.0), (3, 5.0), (4, 10.0), (5, 15.0), (6, 15.0)):
+            cnt, d = tunnel_runner.next_vps_ws_backoff(cnt, 1.0)
+            self.assertEqual((cnt, d), (expected_cnt, expected_delay))
+        cnt, d = tunnel_runner.next_vps_ws_backoff(5, 120.0)
+        self.assertEqual((cnt, d), (0, 1.5))
+        cnt, d = tunnel_runner.next_vps_ws_backoff(cnt, 1.0)
+        self.assertEqual((cnt, d), (1, 1.5))
+
+        sc, sd = tunnel_runner.next_superseded_backoff(0, 0.2)
+        self.assertEqual((sc, sd), (1, 30.0))
+        sc, sd = tunnel_runner.next_superseded_backoff(sc, 0.2)
+        self.assertEqual((sc, sd), (2, 60.0))
+        sc, sd = tunnel_runner.next_superseded_backoff(2, 300.0)
+        self.assertEqual((sc, sd), (0, 30.0))
+
+        self.assertIsNone(ws_relay_proto.ProtocolError("x").status_code)
+        self.assertEqual(ws_relay_proto.ProtocolError("x", status_code=401).status_code, 401)
+
+        def run_main_scenario(*, close_code=None, close_text="", exc=None, stop=False) -> int:
+            class _FakeClient:
+                def __init__(self, **_kw) -> None:
+                    self.last_close_code = close_code
+                    self.last_close_text = close_text
+
+                async def run_session(self, stop_event=None) -> None:
+                    if exc is not None:
+                        raise exc
+                    if stop and stop_event is not None:
+                        stop_event.set()
+
+            with mock.patch.dict(os.environ, {"HARNESS_RELAY_TOKEN": "unit-test-token"}, clear=False):
+                with mock.patch.object(ws_tunnel_client, "WsTunnelClient", _FakeClient):
+                    with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                        return asyncio.run(
+                            ws_tunnel_client._main_async(
+                                ws_tunnel_client.build_arg_parser().parse_args(
+                                    ["--relay-url", "wss://127.0.0.1:1/_relay/connect", "--node-slug", "dev"]
+                                )
+                            )
+                        )
+
+        self.assertEqual(run_main_scenario(close_code=4003, close_text="Token revoked"), 3)
+        self.assertEqual(run_main_scenario(close_code=1000, close_text="Replaced by newer connection"), 4)
+        self.assertEqual(run_main_scenario(close_code=1006, close_text=""), 1)
+        self.assertEqual(run_main_scenario(stop=True), 0)
+        self.assertEqual(
+            run_main_scenario(exc=ws_relay_proto.ProtocolError("HTTP 401", status_code=401)),
+            3,
+        )
+        self.assertEqual(
+            run_main_scenario(exc=ws_relay_proto.ProtocolError("HTTP 502", status_code=502)),
+            1,
+        )
+
+        async def _heartbeat_scenario() -> tuple[bool, bool]:
+            class _BrokenPingWs:
+                def __init__(self) -> None:
+                    self.closed = False
+                    self.aborted = False
+                    self.last_close_reason = ""
+                    self.last_close_code = None
+                    self.last_close_text = ""
+                    self.aborted_event = asyncio.Event()
+
+                async def send_ping(self, _payload: bytes) -> None:
+                    raise OSError("simulated ping write failure")
+
+                def abort(self) -> None:
+                    self.closed = True
+                    self.aborted = True
+                    self.aborted_event.set()
+
+                async def recv_message(self, timeout: float | None = None):
+                    await self.aborted_event.wait()
+                    return None
+
+                async def close(self) -> None:
+                    self.closed = True
+
+            ws = _BrokenPingWs()
+            client = ws_tunnel_client.WsTunnelClient(
+                relay_url="wss://127.0.0.1:1/_relay/connect",
+                node_slug="dev",
+                relay_token="tok",
+                heartbeat_sec=0.02,
+                recv_timeout_sec=30.0,
+            )
+            with mock.patch.object(ws_tunnel_client, "ws_client_connect", return_value=ws):
+                with redirect_stdout(io.StringIO()):
+                    await asyncio.wait_for(client.run_session(), timeout=1.5)
+            return ws.aborted, client.last_close_code is None
+
+        aborted, clean_code_state = asyncio.run(_heartbeat_scenario())
+        self.assertTrue(aborted)
+        self.assertTrue(clean_code_state)
+
+    def test_auth_refresh_wait_and_sentinel_wakeup(self) -> None:
+        _ctl, tunnel_runner, *_ = self._ra_modules()
+        holder = {"env": {"HARNESS_RELAY_TOKEN": "old-token"}, "cfg": {"relay_url": "wss://r/connect", "node_slug": "n"}}
+
+        with mock.patch.object(tunnel_runner, "load_env", side_effect=lambda: dict(holder["env"])), mock.patch.object(
+            tunnel_runner, "load_tunnel_config", side_effect=lambda: dict(holder["cfg"])
+        ):
+            import threading
+
+            with tempfile.TemporaryDirectory() as td:
+                reload_file = Path(td) / "tunnel-reload.request"
+                with mock.patch.object(tunnel_runner, "RELOAD_FILE", reload_file):
+                    t1 = threading.Thread(
+                        target=tunnel_runner._wait_for_vps_ws_auth_refresh,
+                        args=(holder["cfg"], holder["env"], 0, 0.05),
+                    )
+                    t1.start()
+                    time.sleep(0.15)
+                    self.assertTrue(t1.is_alive())
+                    holder["env"]["HARNESS_RELAY_TOKEN"] = "new-token"
+                    t1.join(timeout=2.0)
+                    self.assertFalse(t1.is_alive())
+
+                    t2 = threading.Thread(
+                        target=tunnel_runner._wait_for_vps_ws_auth_refresh,
+                        args=(holder["cfg"], holder["env"], 0, 0.05),
+                    )
+                    t2.start()
+                    time.sleep(0.15)
+                    tunnel_runner._file_stamp(reload_file)
+                    reload_file.write_text("reload\n", encoding="utf-8")
+                    t2.join(timeout=2.0)
+                    self.assertFalse(t2.is_alive())
+
+    def test_argument_hint_alias_and_value_privacy(self) -> None:
+        from local_harness.mcp_server import _build_argument_hint
+
+        raw_err = (
+            "2 validation errors for call[mission_control]\n"
+            "action\n  Input should be a valid string [type=literal_error, input_value='TOP_SECRET_LITERAL', input_type=str]\n"
+            "password\n  Unexpected keyword argument [type=unexpected_keyword_argument, input_value='TOP_SECRET_KWARG', input_type=str]\n"
+        )
+        exc = type("ValidationError", (Exception,), {})(raw_err)
+        schema = {
+            "type": "object",
+            "properties": {
+                "action": {"enum": ["init", "status", "run_pipeline"]},
+                "goal": {"type": "string"},
+            },
+            "required": [],
+        }
+        hint = _build_argument_hint("mission_control", {"action": "x", "password": "y"}, exc, schema)
+        self.assertIsNotNone(hint)
+        assert hint is not None
+        self.assertNotIn("TOP_SECRET_LITERAL", hint)
+        self.assertNotIn("TOP_SECRET_KWARG", hint)
+        self.assertIn("action: literal_error", hint)
+        self.assertIn("run_pipeline", hint)
+        self.assertIn("password", hint)
+
+        async def _mcp_checks() -> None:
+            from fastmcp import Client
+
+            with tempfile.TemporaryDirectory() as td:
+                Path(td, "a.py").write_text("MAGIC_ALIAS_TOKEN = 1\n", encoding="utf-8")
+                eng = CodingHarnessEngine(td)
+                mcp = build_mcp_server(eng, output_format="json")
+                async with Client(mcp) as client:
+                    tools = await client.list_tools()
+                    self.assertEqual(len(tools), 15)
+                    r_ok = await client.call_tool("grep_search", {"pattern": "MAGIC_ALIAS_TOKEN"}, raise_on_error=False)
+                    self.assertFalse(r_ok.is_error, r_ok.content)
+                    secret_kw = "SENTINEL_SECRET_VALUE_778899"
+                    r_bad = await client.call_tool(
+                        "mission_control",
+                        {"action": "not_a_real_action", "weird_key": secret_kw},
+                        raise_on_error=False,
+                    )
+                    self.assertTrue(r_bad.is_error)
+                    text = r_bad.content[0].text
+                    self.assertIn("run_pipeline", text)
+                    self.assertIn("weird_key", text)
+                    self.assertNotIn(secret_kw, text)
+                    r_none = await client.call_tool("grep_search", {}, raise_on_error=False)
+                    self.assertTrue(r_none.is_error)
+                    self.assertIn("query", r_none.content[0].text)
+
+        asyncio.run(_mcp_checks())
+
+    def test_build_fingerprints_healthz_minimization_and_packaging(self) -> None:
+        import hashlib
+        import tomllib
+
+        from local_harness import build_info
+
+        harness_ctl, _tr, vps_relay_server, *_ = self._ra_modules()
+        self.assertEqual(
+            vps_relay_server._compute_startup_relay_fingerprint(),
+            build_info.compute_relay_fingerprint(REMOTE_ACCESS_DIR),
+        )
+        inline_fp = hashlib.sha256(
+            (REMOTE_ACCESS_DIR / "vps_relay_server.py").read_bytes()
+            + b"\x00"
+            + (REMOTE_ACCESS_DIR / "ws_relay_proto.py").read_bytes()
+        ).hexdigest()[:16]
+        self.assertEqual(inline_fp, build_info.compute_relay_fingerprint(REMOTE_ACCESS_DIR))
+        self.assertEqual(harness_ctl.compute_relay_fingerprint(REMOTE_ACCESS_DIR), inline_fp)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src" / "local_harness").mkdir(parents=True)
+            (root / "src" / "harness_server.py").write_text("# entry\n", encoding="utf-8")
+            mod_f = root / "src" / "local_harness" / "a.py"
+            mod_f.write_text("X = 1\n", encoding="utf-8")
+            fp1 = build_info.compute_server_fingerprint(root)
+            mod_f.write_text("X = 2\n", encoding="utf-8")
+            fp2 = build_info.compute_server_fingerprint(root)
+            self.assertTrue(fp1 and fp2 and fp1 != fp2)
+
+        async def _probe_health(headers: list[tuple[bytes, bytes]]) -> dict:
+            sent: list[dict] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                sent.append(msg)
+
+            async def dummy_app(scope, recv, snd):
+                raise AssertionError("dummy app must not be called for /healthz")
+
+            mw = HarnessSecurityMiddleware(dummy_app, url_secret="sec_unit_test")
+            scope = {"type": "http", "path": "/healthz", "headers": headers, "client": ("127.0.0.1", 4321)}
+            await mw(scope, receive, send)
+            body = b"".join(m.get("body", b"") for m in sent if m.get("type") == "http.response.body")
+            return json.loads(body.decode("utf-8"))
+
+        loop_body = asyncio.run(_probe_health([]))
+        self.assertEqual(loop_body.get("version"), HARNESS_VERSION)
+        self.assertTrue(loop_body.get("code_fingerprint"))
+        self.assertIn("commit", loop_body)
+        fwd_body = asyncio.run(_probe_health([(b"x-forwarded-for", b"203.0.113.9")]))
+        self.assertEqual(fwd_body, {"status": "ok"})
+
+        with (REPO_ROOT / "pyproject.toml").open("rb") as fh:
+            pp = tomllib.load(fh)
+        scripts = pp["project"]["scripts"]
+        self.assertEqual(scripts["local-harness-mcp"], "local_harness.mcp_server:main")
+        self.assertEqual(scripts["local-coding-harness-mcp"], "local_harness.mcp_server:main")
+        wcfg = pp["tool"]["hatch"]["build"]["targets"]["wheel"]
+        self.assertIn("src/harness_server.py", wcfg.get("only-include", []))
+        self.assertEqual(wcfg.get("sources"), ["src"])
+        self.assertNotIn("force-include", wcfg)
+
+    def test_drift_detection_and_update_test_gate(self) -> None:
+        harness_ctl, *_ = self._ra_modules()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            log_dir = base / "logs"
+            log_dir.mkdir()
+            (log_dir / "tunnel-child.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+            (log_dir / "tunnel-status.json").write_text(
+                json.dumps(
+                    {
+                        "child_pid": os.getpid(),
+                        "state": "connected",
+                        "code_fingerprint": "stale_tunnel_fp",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            w_stale_t = harness_ctl._collect_code_drift_warnings(
+                8765,
+                log_dir,
+                health_json={"code_fingerprint": "stale_server_fp"},
+                active_tcfg={"provider": "vps-ws"},
+            )
+            self.assertTrue(any("MCP server is running stale code" in w for w in w_stale_t), w_stale_t)
+            self.assertTrue(any("vps-ws tunnel client is running stale tunnel code" in w for w in w_stale_t), w_stale_t)
+
+            fresh_t_fp = harness_ctl.compute_tunnel_fingerprint(harness_ctl.RUN_DIR)
+            (log_dir / "tunnel-status.json").write_text(
+                json.dumps({"child_pid": os.getpid(), "state": "connected", "code_fingerprint": fresh_t_fp}),
+                encoding="utf-8",
+            )
+            w_clean = harness_ctl._collect_code_drift_warnings(
+                8765,
+                log_dir,
+                health_json={"code_fingerprint": harness_ctl.compute_server_fingerprint(harness_ctl.PROJECT_ROOT)},
+                active_tcfg={"provider": "vps-ws"},
+            )
+            self.assertEqual(w_clean, [])
+
+            tun_f = base / "tunnel.json"
+            rel_f = base / "relay.json"
+            env_f = base / ".env"
+            url_f = base / "url.txt"
+            tun_f.write_text(json.dumps({"provider": "vps-ws", "relay_url": "wss://x/_relay/connect"}), encoding="utf-8")
+            rel_f.write_text(json.dumps({"ssh_target": "ubuntu@203.0.113.10"}), encoding="utf-8")
+            ns = argparse.Namespace(
+                ssh_target=None,
+                tunnel_file=str(tun_f),
+                relay_file=str(rel_f),
+            )
+            self.assertEqual(harness_ctl._resolve_admin_ssh_target(ns), "ubuntu@203.0.113.10")
+
+            upd_args = [
+                "update",
+                "--no-pull",
+                "--no-sync",
+                "--log-dir",
+                str(log_dir),
+                "--via-sentinel",
+            ]
+            failed_cp = subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="FAILED test_x")
+            with mock.patch.object(harness_ctl, "_run_step_logged", return_value=failed_cp):
+                with mock.patch.object(harness_ctl.subprocess, "Popen", side_effect=AssertionError("Popen forbidden")):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        rc_fail = harness_ctl.main(upd_args)
+            self.assertEqual(rc_fail, 1)
+            self.assertFalse((log_dir / "update-reload-status.json").exists())
+
+            ok_cp = subprocess.CompletedProcess(args=[], returncode=0, stdout="ok", stderr="Ran 45 tests\nOK")
+            fake_proc = type("FakePopen", (), {"pid": 424242})()
+            with mock.patch.object(harness_ctl, "_run_step_logged", return_value=ok_cp):
+                with mock.patch.object(harness_ctl.subprocess, "Popen", return_value=fake_proc) as p_popen:
+                    with redirect_stdout(io.StringIO()):
+                        rc_sched = harness_ctl.main(upd_args + ["--no-wait"])
+            self.assertEqual(rc_sched, 0)
+            self.assertTrue(p_popen.called)
+            argv_called = p_popen.call_args[0][0]
+            self.assertIn("_apply-update-reload", argv_called)
+            st_queued = json.loads((log_dir / "update-reload-status.json").read_text(encoding="utf-8"))
+            self.assertEqual(st_queued["status"], "queued")
+
+            def fake_read_pid(path: Path):
+                return (111111, True) if path.name == "server-child.pid" else (222222, True)
+
+            killed_pids: list[tuple[int, int]] = []
+            ok_doc = subprocess.CompletedProcess(args=[], returncode=0, stdout="Result: ALL CHECKS PASSED.", stderr="")
+            fresh_fp = harness_ctl.compute_server_fingerprint(harness_ctl.PROJECT_ROOT)
+            with mock.patch.object(harness_ctl, "read_pid_status", side_effect=fake_read_pid), mock.patch.object(
+                harness_ctl, "is_pid_alive", return_value=True
+            ), mock.patch.object(harness_ctl.time, "sleep", return_value=None), mock.patch.object(
+                harness_ctl, "fetch_json_or_status", return_value=(200, {"status": "ok", "code_fingerprint": fresh_fp}, None)
+            ), mock.patch.object(harness_ctl, "_run_step_logged", return_value=ok_doc), mock.patch.object(
+                harness_ctl.os, "kill", side_effect=lambda pid, sig: killed_pids.append((pid, sig))
+            ):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_apply = harness_ctl.main(
+                        [
+                            "_apply-update-reload",
+                            "--mode",
+                            "sentinel",
+                            "--token",
+                            "tok_apply",
+                            "--log-dir",
+                            str(log_dir),
+                        ]
+                    )
+            self.assertEqual(rc_apply, 0)
+            signaled = {pid for pid, _sig in killed_pids}
+            self.assertTrue({111111, 222222}.issubset(signaled), killed_pids)
+            final_st = json.loads((log_dir / "update-reload-status.json").read_text(encoding="utf-8"))
+            self.assertEqual(final_st["status"], "ok")
+
+
+class CrossPlatformOrphanCleanupTests(unittest.TestCase):
+    def _synthetic_rows(self) -> list[dict]:
+        def row(pid: int, ppid: int, pgrp: int, comm: str, cmd: str) -> dict:
+            return {
+                "pid": pid,
+                "ppid": ppid,
+                "pgrp": pgrp,
+                "state": "R",
+                "comm": comm,
+                "cmdline": cmd,
+                "in_cgroup": True,
+            }
+
+        return [
+            row(1655, 1, 1655, "systemd", "/usr/lib/systemd/systemd --user"),
+            row(2000, 1655, 2000, "python", "python server_runner.py"),
+            row(2001, 2000, 2000, "python", "python harness_server.py"),
+            row(2002, 2001, 2002, "node", "node current-active-dev-server.js"),
+            row(4000, 1, 4000, "pwsh", "pwsh -NoLogo"),
+            row(5001, 4000, 5001, "node", "node node_modules/vite/bin/vite.js preview --port 9999"),
+            row(3000, 3999, 3000, "node", "node node_modules/vite/bin/vite.js preview --outDir dist --port 4444"),
+            row(3001, 3000, 3000, "esbuild", "esbuild --service=0.25 --ping"),
+            row(6000, 8888, 6000, "python", "python -m uvicorn app:app --port 8123"),
+            row(6001, 6000, 6000, "python", "python -m uvicorn worker"),
+            row(7000, 8888, 7000, "notepad.exe", "notepad.exe C:\\notes.txt"),
+        ]
+
+    def test_cross_platform_orphan_selector_modes(self) -> None:
+        harness_ctl, *_ = TunnelAndDeploymentHardeningTests._ra_modules()
+        rows = self._synthetic_rows()
+        protected = {2000, 2001, 2002}
+        default_re = re.compile(harness_ctl.DEFAULT_ORPHAN_PATTERN, re.I)
+
+        win_items = harness_ctl._select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            use_pg=False,
+            pattern_re=default_re,
+        )
+        self.assertEqual([g["root_pid"] for g in win_items], [3000])
+        self.assertEqual(set(win_items[0]["pids"]), {3000, 3001})
+
+        uvicorn_items = harness_ctl._select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            use_pg=False,
+            pattern_re=re.compile(r"uvicorn", re.I),
+        )
+        self.assertEqual([g["root_pid"] for g in uvicorn_items], [6000])
+        self.assertEqual(set(uvicorn_items[0]["pids"]), {6000, 6001})
+
+        explicit_np = harness_ctl._select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            use_pg=False,
+            explicit_pids=[7000, 2001],
+        )
+        self.assertEqual(len(explicit_np), 1)
+        self.assertEqual(explicit_np[0]["root_pid"], 7000)
+
+        pg_default = harness_ctl._select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            self_pgrp=12345,
+            use_pg=True,
+            pattern_re=default_re,
+        )
+        self.assertEqual([g["pgid"] for g in pg_default], [3000])
+        self.assertEqual(set(pg_default[0]["pids"]), {3000, 3001})
+        self.assertFalse({2000, 2001, 2002, 4000, 5001} & {p for g in pg_default for p in g["pids"]})
+
+        pg_explicit = harness_ctl._select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            use_pg=True,
+            explicit_pids=[6000],
+        )
+        self.assertEqual(len(pg_explicit), 1)
+        self.assertEqual(pg_explicit[0]["kill_mode"], "pids")
+        self.assertEqual(set(pg_explicit[0]["pids"]), {6000, 6001})
+
+    def test_cross_platform_signal_and_dry_run_apply_privacy(self) -> None:
+        harness_ctl, *_ = TunnelAndDeploymentHardeningTests._ra_modules()
+        win_items = [
+            {
+                "kill_mode": "win_tree",
+                "root_pid": 3000,
+                "pgid": 0,
+                "pids": [3000, 3001],
+                "count": 2,
+                "cmd": "node vite preview token=SEKRET_VALUE_123",
+            }
+        ]
+        fake_run = mock.Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+        with mock.patch.object(harness_ctl.subprocess, "run", fake_run):
+            harness_ctl._signal_orphan_items(win_items, is_windows=True)
+        self.assertTrue(fake_run.called)
+        argv = fake_run.call_args_list[0][0][0]
+        self.assertEqual(argv[:3], ["taskkill", "/F", "/T"])
+        self.assertIn("3000", argv)
+
+        pg_item = [{"kill_mode": "pg", "pgid": 3000, "pids": [3000, 3001], "count": 2, "cmd": "x"}]
+        with mock.patch.object(harness_ctl.os, "killpg") as m_kg:
+            harness_ctl._signal_orphan_items(pg_item, force_kill=False, is_windows=False)
+            m_kg.assert_called_once_with(3000, harness_ctl.signal.SIGTERM)
+        with mock.patch.object(harness_ctl.os, "killpg", side_effect=AssertionError("own pgrp forbidden")):
+            harness_ctl._signal_orphan_items(
+                [{"kill_mode": "pg", "pgid": (os.getpgrp() if hasattr(os, "getpgrp") else 1), "pids": [], "count": 0, "cmd": ""}],
+                is_windows=False,
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            log_dir = Path(td)
+            scan_payload = {
+                "supported": True,
+                "cgroup_scoped": False,
+                "reason": "synthetic test",
+                "cgroup": None,
+                "groups": win_items,
+            }
+            with mock.patch.object(harness_ctl, "_collect_preexisting_orphan_scan", return_value=scan_payload), mock.patch.object(
+                harness_ctl, "_signal_orphan_items"
+            ) as m_sig:
+                dry = harness_ctl.cleanup_preexisting_orphans(
+                    log_dir, apply=False, secrets=["SEKRET_VALUE_123"], is_windows=True
+                )
+                self.assertEqual(dry["mode"], "dry-run")
+                self.assertNotIn("SEKRET_VALUE_123", dry["groups"][0]["cmd"])
+                self.assertFalse(m_sig.called)
+
+            seq = [scan_payload, {**scan_payload, "groups": []}]
+            with mock.patch.object(harness_ctl, "_collect_preexisting_orphan_scan", side_effect=seq), mock.patch.object(
+                harness_ctl.time, "sleep", return_value=None
+            ), mock.patch.object(harness_ctl, "_signal_orphan_items") as m_sig_apply:
+                applied = harness_ctl.cleanup_preexisting_orphans(
+                    log_dir, apply=True, secrets=["SEKRET_VALUE_123"], is_windows=True
+                )
+            self.assertEqual(applied["remaining_group_count"], 0)
+            self.assertTrue(m_sig_apply.called)
+            self.assertFalse(m_sig_apply.call_args_list[0][1]["force_kill"])
+
+            with redirect_stderr(io.StringIO()):
+                rc_bad_re = harness_ctl.main(["cleanup-orphans", "--matching", "[", "--log-dir", str(log_dir)])
+                rc_bad_pids = harness_ctl.main(["cleanup-orphans", "--pids", "abc", "--log-dir", str(log_dir)])
+            self.assertEqual(rc_bad_re, 2)
+            self.assertEqual(rc_bad_pids, 2)
 
 
 if __name__ == "__main__":

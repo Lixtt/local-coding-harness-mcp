@@ -178,6 +178,12 @@ class CodingHarnessEngine(
 
         self._tasks: dict[str, BackgroundTask] = {}
         self._tasks_lock = threading.Lock()
+        self._task_registry_lock = threading.Lock()
+        self._proc_cache_lock = threading.Lock()
+        self._proc_cache: tuple[float, list[tuple[int, int, int, str]]] | None = None
+        self._self_cgroup: str | None = None
+        self._task_registry_dirty = False
+        self._restore_tracked_groups()
         if initial_ssh_ep is not None:
             self.switch_workspace(str(workspace_root), mode=default_mode, session_id=NAMING.default_session_id)
 

@@ -53,20 +53,34 @@ class BackgroundTask:
     session_id: str = NAMING.default_session_id
     exit_notified: bool = False
     spill_log_path: str | None = None
+    pgid: int = 0
+    cleanup_group_on_exit: bool = False
+    leader_start_ticks: int = 0
+    win_job: int = 0
+    win_child_ft: dict[int, int] = field(default_factory=dict)
+    adopted: bool = False
+    spilled_total_bytes: int = -1
     _chunks: bytearray = field(default_factory=bytearray)
     _read_cursor: int = 0
     _regex_cursor_chars: int = 0
     _truncated_head_bytes: int = 0
+    _total_appended_bytes: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: threading.Thread | None = None
     _output_event: threading.Event = field(default_factory=threading.Event)
     _done_event: threading.Event = field(default_factory=threading.Event)
+
+    @property
+    def total_appended_bytes(self) -> int:
+        with self._lock:
+            return self._total_appended_bytes
 
     def append_output(self, data: bytes) -> None:
         if not data:
             return
         with self._lock:
             self._chunks.extend(data)
+            self._total_appended_bytes += len(data)
             overflow = len(self._chunks) - self.max_buffer_bytes
             if overflow > 0:
                 del self._chunks[:overflow]
@@ -134,17 +148,41 @@ class BackgroundTask:
         Tail-priority truncation (20% head + 80% tail by default): preserves command startup banner
         at the top while keeping full compiler/pytest failure stack traces at the bottom.
         """
-        text, truncated = self.get_full_decoded_output(strip_ansi=strip_ansi)
-        if len(text) > max_chars:
-            head_chars = max(256, int(max_chars * head_ratio))
-            tail_chars = max(256, max_chars - head_chars)
-            omitted = len(text) - (head_chars + tail_chars)
-            if omitted > 0:
-                text = (
-                    f"{text[:head_chars]}\n"
-                    f"... [omitted {omitted} chars from middle; tail-priority preserved bottom {tail_chars} chars] ...\n"
-                    f"{text[-tail_chars:]}"
-                )
+        head_chars = max(256, int(max_chars * head_ratio))
+        tail_chars = max(256, max_chars - head_chars)
+        with self._lock:
+            raw_len = len(self._chunks)
+            truncated = self._truncated_head_bytes
+
+        if raw_len > head_chars * 4 + tail_chars * 4 + 32_768 and max_chars > 0:
+            head_raw_len = head_chars * 2 + 4_096
+            tail_raw_len = tail_chars * 4 + 16_384
+            with self._lock:
+                head_raw = bytes(self._chunks[:head_raw_len])
+                tail_raw = bytes(self._chunks[-tail_raw_len:]) if tail_raw_len < raw_len else bytes(self._chunks)
+            nl_pos = tail_raw.find(b"\n")
+            if 0 <= nl_pos < len(tail_raw) - 1:
+                tail_raw = tail_raw[nl_pos + 1 :]
+            head_txt = head_raw.decode("utf-8", errors="replace")
+            tail_txt = tail_raw.decode("utf-8", errors="replace")
+            if strip_ansi:
+                head_txt = strip_ansi_sequences(head_txt)
+                tail_txt = strip_ansi_sequences(tail_txt)
+            text = (
+                f"{head_txt[:head_chars].rstrip()}\n"
+                f"... [omitted middle content ({raw_len} buffered bytes); tail-priority preserved bottom {tail_chars} chars] ...\n"
+                f"{tail_txt[-tail_chars:]}"
+            )
+        else:
+            text, truncated = self.get_full_decoded_output(strip_ansi=strip_ansi)
+            if len(text) > max_chars:
+                omitted = len(text) - (head_chars + tail_chars)
+                if omitted > 0:
+                    text = (
+                        f"{text[:head_chars]}\n"
+                        f"... [omitted {omitted} chars from middle; tail-priority preserved bottom {tail_chars} chars] ...\n"
+                        f"{text[-tail_chars:]}"
+                    )
         if truncated > 0:
             text = f"[ring-buffer dropped {truncated} older bytes]\n{text}"
         return text

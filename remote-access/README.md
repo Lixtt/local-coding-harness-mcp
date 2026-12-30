@@ -11,7 +11,7 @@
 | 文件 | 作用 |
 | --- | --- |
 | `bootstrap.py` | 新机器初始化 `.env`（自动生成高熵 `HARNESS_URL_SECRET`，支持 `--proxy`）并可选一步写入免 VPS `tunnel.json` 或 VPS `relay.json` |
-| `harness_ctl.py` | 跨平台统一运维、零 SSH 中继部署与令牌签发（`deploy-relay`、`relay-token`）、多机编排与六步体检 CLI（`status`、`show-url`、`set-workspace`、`install-local-launcher`、`client-config`、`use-tunnel`、`fleet`、`configure`、`doctor`） |
+| `harness_ctl.py` | 跨平台统一运维、零 SSH 中继部署与令牌签发（`deploy-relay`、`relay-token`）、多机编排、自更新与历史孤儿清理与六步体检 CLI（`status`、`show-url`、`set-workspace`、`install-local-launcher`、`client-config`、`use-tunnel`、`update`、`cleanup-orphans`、`fleet`、`configure`、`doctor`） |
 | `vps_relay_server.py`、`ws_tunnel_client.py`、`ws_relay_proto.py` | **零 SSH 纯标准库 HTTPS/WSS 反向中继套件**：VPS 以无登录权限的 `harness-relay` 监听回环 `127.0.0.1:18760`，开发机仅凭单机可吊销 `HARNESS_RELAY_TOKEN` 出站 443 挂载 `/n/<node_slug>/*`，0 秒重连接管且零 SSH 密钥暴露 |
 | `server_runner.py` | 跨平台本地 HTTP MCP 服务守护进程（5 MB 日志自动轮转、`logs/server.pid` 维护、`.env` 全量透传） |
 | `tunnel_runner.py` | **统一隧道守护进程**：原生支持 `vps-ws`（零 SSH 中继）、`cloudflare-quick`、`ngrok`、`cloudflare-named`、`tailscale-funnel` 及 `vps-ssh` 模式（密钥均走环境变量不进进程命令行、自动发布 `current-url.txt`） |
@@ -260,9 +260,30 @@ python3 remote-access/harness_ctl.py set-workspace ~/Desktop
 # 4. 更新 .env 配置（保留既有 HARNESS_URL_SECRET）
 python3 remote-access/harness_ctl.py configure --workspace ~/projects/new-repo --mode code_writer --node-name studio-mac
 
-# 5. 一键六步端到端体检（全程不打印任何明文密钥）
+# 5. 一键六步端到端体检（全程不打印任何明文密钥；运行代码与磁盘漂移时输出 [WARN]）
 python3 remote-access/harness_ctl.py doctor
+
+# 6. 一键自更新（Linux / macOS / Windows）：git pull --ff-only → uv lock/sync → 单测门禁 → 独立定时器重启/热重载 → doctor 验收
+python3 remote-access/harness_ctl.py update
+# 仅热重载子进程（不重启整个 systemd 单元）并顺带清理历史孤儿进程（三平台通用）：
+python3 remote-access/harness_ctl.py update --via-sentinel --clean-orphans
+
+# 7. 历史孤儿进程预览与清理（Linux / macOS / Windows 三平台通用；默认只预览，加 --apply 才终止）
+python3 remote-access/harness_ctl.py cleanup-orphans
+python3 remote-access/harness_ctl.py cleanup-orphans --apply
+python3 remote-access/harness_ctl.py cleanup-orphans --matching "next-server|uvicorn|runserver" --apply
+python3 remote-access/harness_ctl.py cleanup-orphans --pids 12345,12346 --apply
 ```
+
+> **升级与历史孤儿提醒（Linux / macOS / Windows）**：
+> - `git pull` 后常驻的 `server_runner` / `tunnel_runner` / MCP 子进程**不会自动换内存里的旧代码**，请用 `update` 或 `doctor` 检查是否有代码漂移告警；多机部署时**每台开发机都要各自执行一次 `update`**（远端 `origin/main` 需先包含目标提交）。
+> - **升级后新版本的三平台孤儿防护**：
+>   - **Linux**：`pgid`/`killpg` 整组管理，专用 systemd 服务还受 `KillMode=control-group` 保护（`OOMPolicy=continue` 防单任务 OOM 连带杀整个服务）。
+>   - **macOS**：`killpg` 进程组管理 + 跨重启注册表（重启恢复时用 `ps` 启动时间戳校验 `pgid` 未复用才接管）。
+>   - **Windows**：原生 **Job Object** 关联子进程树，`manage_task(action='kill')` 通过 `TerminateJobObject` 在 shell 已退出后也能整树结束（并用 `taskkill /T` 兜底）；跨重启通过持久化的 PID 列表 + `GetProcessTimes` 创建时间戳校验后精确终止（防 PID 复用误杀）。三平台都支持 `prune(kill_orphans=True)` 和 `execute_bash(cleanup_group_on_exit=True)`。
+> - **升级前已经存在的历史孤儿**（旧版本 shell 先退出留下的孤儿孙进程）：
+>   - **Linux systemd 服务**：默认 `update` 完整重启 `local-harness-mcp.service` 时 systemd 自动扫净服务 cgroup；`--via-sentinel` 热重载时加 `--clean-orphans` 也可清理。
+>   - **Windows / macOS / 非 systemd Linux**：用 `cleanup-orphans` 先预览、确认后加 `--apply`（自动识别父进程已退出/由 launchd 或 systemd 托管且命令含 `vite preview` / `vite.js preview` 或 `esbuild --service` 的孤儿；用 `--matching "<正则>"` 匹配其它自定义服务命令，用 `--pids <列表>` 精确指定 PID）。终止时 Windows 走 `taskkill /T /F` 整棵进程树，macOS/Linux 按进程组或精确 PID 列表处理；始终保护当前 `server_runner`/MCP 子进程任务树、隧道进程树与本进程祖先链，不会全局误杀 `PPID=1` 的系统或用户守护进程。
 
 `doctor` 按序执行 6 项检查：
 

@@ -944,5 +944,202 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         self.assertNotIn("+# stat check", r_gstat["output"])
 
 
+class TerminalGroupLifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="harness_pg_test_")
+        self.ws = Path(self.tmp.name).resolve()
+        self.store = self.ws / "state" / "sessions.json"
+        self._pgids: list[int] = []
+
+    def tearDown(self) -> None:
+        for pgid in self._pgids:
+            try:
+                os.killpg(pgid, 9)
+            except (OSError, ProcessLookupError):
+                pass
+        self.tmp.cleanup()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX/Linux process group semantics")
+    def test_orphan_group_survives_shell_exit_restart_and_is_killable(self) -> None:
+        import shlex
+
+        py = shlex.quote(sys.executable)
+        cmd = f'{py} -c "import time; time.sleep(45)" >/dev/null 2>&1 & echo started; sleep 0.25'
+
+        eng = CodingHarnessEngine(
+            self.ws,
+            default_mode="code_writer",
+            prefer_pipe_backend=True,
+            session_store_path=self.store,
+        )
+        r = eng.execute_bash(cmd, wait_ms_before_async=4000)
+        self.assertEqual(r["status"], "completed")
+        self.assertTrue(r.get("surviving_process_group"), r)
+        self._pgids.append(int(r["pgid"]))
+        tid = r["task_id"]
+
+        listed = eng.manage_task("list", session_id="*")["tasks"]
+        item = next(t for t in listed if t["task_id"] == tid)
+        self.assertTrue(item.get("orphaned_group"))
+        self.assertEqual(item["status"], "completed")
+        st = eng.manage_task("status", task_id=tid)
+        self.assertTrue(st.get("orphaned_group"))
+        self.assertTrue(st.get("process_group_alive"))
+
+        pruned = eng.manage_task("prune", session_id="*")
+        self.assertIn("orphan_groups_remaining", pruned)
+        self.assertIn(tid, {t["task_id"] for t in eng.manage_task("list", session_id="*")["tasks"]})
+
+        eng2 = CodingHarnessEngine(
+            self.ws,
+            default_mode="code_writer",
+            prefer_pipe_backend=True,
+            session_store_path=self.store,
+        )
+        relisted = [t for t in eng2.manage_task("list", session_id="*")["tasks"] if t["task_id"] == tid]
+        self.assertEqual(len(relisted), 1, relisted)
+        self.assertTrue(relisted[0].get("orphaned_group"))
+
+        killed = eng2.manage_task("kill", task_id=tid)
+        self.assertEqual(killed["status"], "killed")
+        self.assertFalse(killed["process_group_alive"], killed)
+        self.assertEqual(eng2._posix_group_pids(int(r["pgid"]), ttl=0.0), [])
+
+        r2 = eng2.execute_bash(cmd, wait_ms_before_async=4000, cleanup_group_on_exit=True)
+        self.assertFalse(r2.get("surviving_process_group"), r2)
+
+    def test_spill_log_dedup_and_bounded_tail_window(self) -> None:
+        eng = CodingHarnessEngine(self.ws, session_store_path=None)
+        sess = eng._get_session()
+        task = BackgroundTask(
+            task_id="t_spill",
+            command="echo x",
+            shell="sh",
+            backend="pipe",
+            cwd=".",
+            pid=0,
+            started_at=time.time(),
+        )
+        task.append_output(b"A" * 5000)
+        with mock.patch.object(eng, "_save_spill_log", wraps=eng._save_spill_log) as m_save:
+            p1 = eng._ensure_task_spill_log(task, sess, strip_ansi=True, min_chars=100)
+            p2 = eng._ensure_task_spill_log(task, sess, strip_ansi=True, min_chars=100)
+            self.assertEqual(p1, p2)
+            self.assertIsNotNone(p1)
+            self.assertEqual(m_save.call_count, 1)
+            task.append_output(b"B" * 200)
+            eng._ensure_task_spill_log(task, sess, strip_ansi=True, min_chars=100)
+            self.assertEqual(m_save.call_count, 2)
+        spill_file = sess.spill_dir / f"cmd_{task.task_id}.log"
+        self.assertEqual(spill_file.stat().st_size, 5200)
+
+        big = BackgroundTask(
+            task_id="t_big",
+            command="big",
+            shell="sh",
+            backend="pipe",
+            cwd=".",
+            pid=0,
+            started_at=time.time(),
+            max_buffer_bytes=2_000_000,
+        )
+        big.append_output(b"HEAD_BANNER_OK\n" + b"m" * 1_300_000 + b"\nTAIL_TRACEBACK_OK\n")
+        t0 = time.monotonic()
+        out = big.read_all_output(max_chars=2000, strip_ansi=True)
+        self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertIn("HEAD_BANNER_OK", out)
+        self.assertIn("TAIL_TRACEBACK_OK", out)
+        self.assertLessEqual(len(out), 4000)
+
+
+class WindowsJobAndRegistryTests(unittest.TestCase):
+    def test_win_job_struct_layout_and_constants(self) -> None:
+        import ctypes
+        from local_harness import win_job as wj
+
+        self.assertEqual(wj.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0x2000)
+        self.assertEqual(wj.JOB_OBJECT_BASIC_PROCESS_ID_LIST, 3)
+        self.assertEqual(wj.JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, 9)
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            self.assertEqual(ctypes.sizeof(wj.JOBOBJECT_BASIC_LIMIT_INFORMATION), 64)
+            self.assertEqual(wj.JOBOBJECT_BASIC_LIMIT_INFORMATION.LimitFlags.offset, 16)
+            self.assertEqual(ctypes.sizeof(wj.JOBOBJECT_EXTENDED_LIMIT_INFORMATION), 144)
+            self.assertEqual(ctypes.sizeof(wj.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION), 48)
+            self.assertEqual(wj.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.ActiveProcesses.offset, 40)
+
+    def test_windows_job_tracking_kill_and_restart_registry_mocked(self) -> None:
+        from local_harness import win_job as wj_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "state" / "sessions.json"
+            with mock.patch("local_harness.engine.IS_WINDOWS", True):
+                eng = CodingHarnessEngine(td, session_store_path=store, prefer_pipe_backend=True)
+
+            alive_set = {5001, 5002, 5003}
+            job_handle = 777
+
+            def fake_alive(pid: int, ft: int | None = None) -> bool:
+                return pid in alive_set and (ft is None or ft == 1000 + pid)
+
+            def fake_term_pid(pid: int, ft: int | None = None) -> bool:
+                if fake_alive(pid, ft):
+                    alive_set.discard(pid)
+                    return True
+                return False
+
+            task = BackgroundTask(
+                task_id="w_task",
+                command="node dev-server",
+                shell="cmd",
+                backend="pipe",
+                cwd=".",
+                pid=5001,
+                started_at=time.time(),
+            )
+            with mock.patch.multiple(
+                wj_mod,
+                create_job=mock.Mock(return_value=job_handle),
+                assign_pid=mock.Mock(return_value=True),
+                pid_creation_time_100ns=mock.Mock(side_effect=lambda pid: 1000 + pid),
+                job_pids=mock.Mock(side_effect=lambda h: sorted(alive_set) if h == job_handle else []),
+                pid_alive_verified=mock.Mock(side_effect=fake_alive),
+                terminate_pid_verified=mock.Mock(side_effect=fake_term_pid),
+                terminate_job=mock.Mock(return_value=True),
+                close_job=mock.Mock(return_value=None),
+            ):
+                eng._init_windows_job(task)
+                self.assertEqual(task.win_job, job_handle)
+                self.assertIn(5002, task.win_child_ft)
+                eng._tasks[task.task_id] = task
+
+                # Shell exits (5001 gone), node & esbuild grandchildren stay alive.
+                alive_set.discard(5001)
+                task.exit_code = 0
+                task.ended_at = time.time()
+                eng._task_registry_dirty = True
+                eng._flush_task_registry()
+                self.assertTrue(eng._task_group_alive(task))
+
+                # Simulate process restart on Windows with fresh engine (original job handle no longer exists).
+                with mock.patch("local_harness.engine.IS_WINDOWS", True):
+                    eng2 = CodingHarnessEngine(td, session_store_path=store, prefer_pipe_backend=True)
+                restored = eng2._tasks.get("w_task")
+                self.assertIsNotNone(restored, list(eng2._tasks))
+                assert restored is not None
+                self.assertTrue(restored.adopted)
+                self.assertFalse(eng2._task_leader_running(restored))
+                self.assertTrue(eng2._task_group_alive(restored))
+                self.assertNotIn(5001, restored.win_child_ft)
+
+                fake_run = mock.Mock(return_value=subprocess.CompletedProcess(args=[], returncode=0))
+                with mock.patch("local_harness.engine_terminal.subprocess.run", fake_run):
+                    kr = eng2.manage_task("kill", task_id="w_task")
+                self.assertEqual(kr["status"], "killed")
+                self.assertFalse(kr["process_group_alive"], kr)
+                self.assertTrue(any("taskkill" in str(c) for c in fake_run.call_args_list), fake_run.call_args_list)
+                self.assertTrue(wj_mod.terminate_pid_verified.called)
+                self.assertFalse(eng2._task_group_alive(restored))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

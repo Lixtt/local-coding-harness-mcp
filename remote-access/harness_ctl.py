@@ -14,11 +14,14 @@ Works identically on Windows, Linux, macOS, and WSL2:
     python3 remote-access/harness_ctl.py fleet [--ssh-target <alias-or-user@vps>]
     python3 remote-access/harness_ctl.py configure --workspace /path/to/repo --mode code_writer --node-name dev-box
     python3 remote-access/harness_ctl.py doctor
+    python3 remote-access/harness_ctl.py update [--no-pull] [--via-sentinel] [--clean-orphans] [--with-relay]
+    python3 remote-access/harness_ctl.py cleanup-orphans [--apply]
 """
 from __future__ import annotations
 
 import argparse
 import base64
+from importlib import metadata as importlib_metadata
 import hashlib
 import json
 import os
@@ -26,6 +29,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -54,6 +58,18 @@ def _remote_py_b64_cmd(src: str) -> str:
     b64 = base64.b64encode(src.encode("utf-8")).decode("ascii")
     return f"python3 -c \"import base64;exec(base64.b64decode('{b64}').decode('utf-8'))\""
 DEFAULT_LOG_DIR = RUN_DIR / "logs"
+
+if str(RUN_DIR) not in sys.path:
+    sys.path.insert(0, str(RUN_DIR))
+from build_stamp import (  # noqa: E402
+    compute_relay_fingerprint,
+    compute_server_fingerprint,
+    compute_server_supervisor_fingerprint,
+    compute_tunnel_fingerprint,
+    compute_tunnel_supervisor_fingerprint,
+    format_build_label,
+    git_head_info,
+)
 
 
 def _read_package_version() -> str:
@@ -356,6 +372,765 @@ def resolve_public_base_url(
     return None
 
 
+def active_or_none_state_ok(tcfg: dict[str, Any] | None, t_stat: dict[str, Any]) -> bool:
+    if tcfg is None:
+        return False
+    rpid = t_stat.get("runner_pid")
+    return isinstance(rpid, int) and is_pid_alive(rpid)
+
+
+def _read_json_obj(path: Path) -> dict[str, Any]:
+    try:
+        if not path.is_file():
+            return {}
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_json_private(path: Path, payload: dict[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _chmod_private(tmp)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _write_reload_sentinel(path: Path) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+        tmp.write_text(f"{time.time():.6f}\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _collect_env_meta_advisories() -> list[str]:
+    advisories: list[str] = []
+    try:
+        dist_ver = importlib_metadata.version("local-coding-harness-mcp")
+    except Exception:
+        return advisories
+    if dist_ver and dist_ver != HARNESS_VERSION:
+        advisories.append(
+            f"Installed package metadata version ({dist_ver}) != source version ({HARNESS_VERSION}); "
+            "run `harness_ctl.py update` (or `uv sync`) to refresh the environment."
+        )
+    return advisories
+
+
+DEFAULT_ORPHAN_PATTERN = r"\bvite(?:\.js)?\s+preview\b|\besbuild\s+--service\b"
+_SYSTEM_COMM_NAMES = frozenset({"systemd", "launchd"})
+_SYSTEM_WIN_COMMS = frozenset({"services.exe", "wininit.exe", "smss.exe", "csrss.exe", "lsass.exe"})
+
+
+def _select_preexisting_orphan_groups(
+    rows: list[dict[str, Any]],
+    *,
+    protected_pids: set[int],
+    self_pgrp: int = 0,
+    cgroup_scoped: bool = False,
+    use_pg: bool = True,
+    pattern_re: Any = None,
+    explicit_pids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Pure cross-platform selector over process rows -> orphan process groups/trees or explicit PID sets."""
+    by_pid = {int(r["pid"]): r for r in rows}
+    child_map: dict[int, list[int]] = {}
+    for r in rows:
+        child_map.setdefault(int(r.get("ppid") or 0), []).append(int(r["pid"]))
+    protected = {int(p) for p in protected_pids if int(p) > 0} | {0, 1, 2, 3, 4}
+    protected.update(
+        int(r["pid"])
+        for r in rows
+        if str(r.get("comm") or "") in _SYSTEM_COMM_NAMES
+        or str(r.get("comm") or "").lower() in _SYSTEM_WIN_COMMS
+        or int(r["pid"]) <= 4
+    )
+    protected_pgrps = {self_pgrp} if (use_pg and self_pgrp > 1) else set()
+    for pid in protected:
+        r = by_pid.get(pid)
+        if r and use_pg and int(r.get("pgrp") or 0) > 1:
+            protected_pgrps.add(int(r["pgrp"]))
+
+    def _eligible(r: dict[str, Any]) -> bool:
+        if not bool(r.get("in_cgroup", True)) or r.get("state") == "Z" or int(r["pid"]) in protected:
+            return False
+        if use_pg:
+            pgrp = int(r.get("pgrp") or 0)
+            return pgrp > 1 and pgrp not in protected_pgrps
+        return int(r["pid"]) > 4
+
+    def _is_orphan(r: dict[str, Any]) -> bool:
+        ppid = int(r.get("ppid") or 0)
+        parent = by_pid.get(ppid)
+        parent_comm = str(parent.get("comm") or "") if parent else ""
+        return ppid in (0, 1) or ppid not in by_pid or parent_comm in _SYSTEM_COMM_NAMES
+
+    def _descendant_pids_children_first(root: int) -> list[int]:
+        ordered: list[int] = []
+        stack: list[int] = list(child_map.get(root, []))
+        visited: set[int] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            if cur in protected:
+                continue
+            cr = by_pid.get(cur)
+            if cr is not None and _eligible(cr):
+                ordered.append(cur)
+            stack.extend(child_map.get(cur, []))
+        return ordered
+
+    items: list[dict[str, Any]] = []
+    claimed: set[int] = set()
+
+    if explicit_pids:
+        explicit_set = {int(p) for p in explicit_pids if int(p) > 0}
+        seeds = [r for r in sorted(rows, key=lambda x: int(x["pid"])) if int(r["pid"]) in explicit_set and _eligible(r)]
+        seed_ids = {int(r["pid"]) for r in seeds}
+        for r in seeds:
+            root = int(r["pid"])
+            if root in claimed:
+                continue
+            # Skip roots nested under another explicit root (unless non-pg explicit list wants exact roots only; dedup keeps coverage complete).
+            anc = int(r.get("ppid") or 0)
+            hops = 0
+            nested_under_seed = False
+            while anc in by_pid and hops < 64:
+                if anc in seed_ids:
+                    nested_under_seed = True
+                    break
+                anc = int(by_pid[anc].get("ppid") or 0)
+                hops += 1
+            if nested_under_seed:
+                continue
+            desc = _descendant_pids_children_first(root)
+            pids = [root] + [p for p in desc if p not in claimed]
+            claimed.update(pids)
+            items.append(
+                {
+                    "kill_mode": "pids" if use_pg else "win_tree",
+                    "pgid": int(r.get("pgrp") or 0) if use_pg else 0,
+                    "root_pid": root,
+                    "count": len(pids),
+                    "pids": pids,
+                    "cmd": str(r.get("cmdline") or r.get("comm") or "")[:180],
+                }
+            )
+        return items
+
+    if cgroup_scoped:
+        seeds = [r for r in rows if _eligible(r) and _is_orphan(r)]
+    else:
+        if pattern_re is None:
+            return []
+        seeds = [
+            r
+            for r in rows
+            if _eligible(r)
+            and _is_orphan(r)
+            and bool(pattern_re.search(str(r.get("cmdline") or "") or str(r.get("comm") or "")))
+        ]
+
+    if use_pg:
+        pgids = sorted({int(r["pgrp"]) for r in seeds})
+        for pgid in pgids:
+            members = [r for r in rows if _eligible(r) and int(r["pgrp"]) == pgid]
+            if not members:
+                continue
+            members.sort(key=lambda x: int(x["pid"]))
+            grp_seeds = [r for r in members if r in seeds]
+            sample = grp_seeds[0] if grp_seeds else members[0]
+            items.append(
+                {
+                    "kill_mode": "pg",
+                    "pgid": pgid,
+                    "root_pid": pgid,
+                    "count": len(members),
+                    "pids": [int(r["pid"]) for r in members],
+                    "cmd": str(sample.get("cmdline") or sample.get("comm") or "")[:180],
+                }
+            )
+        return items
+
+    seed_ids = {int(r["pid"]) for r in seeds}
+    for r in sorted(seeds, key=lambda x: int(x["pid"])):
+        root = int(r["pid"])
+        if root in claimed:
+            continue
+        anc = int(r.get("ppid") or 0)
+        hops = 0
+        nested = False
+        while anc in by_pid and hops < 64:
+            if anc in seed_ids:
+                nested = True
+                break
+            anc = int(by_pid[anc].get("ppid") or 0)
+            hops += 1
+        if nested:
+            continue
+        desc = _descendant_pids_children_first(root)
+        pids = [root] + desc
+        claimed.update(pids)
+        items.append(
+            {
+                "kill_mode": "win_tree",
+                "pgid": 0,
+                "root_pid": root,
+                "count": len(pids),
+                "pids": pids,
+                "cmd": str(r.get("cmdline") or r.get("comm") or "")[:180],
+            }
+        )
+    return items
+
+
+def _protected_tree_pids(rows: list[dict[str, Any]], root_pids: set[int]) -> set[int]:
+    child_map: dict[int, list[int]] = {}
+    for r in rows:
+        child_map.setdefault(int(r.get("ppid") or 0), []).append(int(r["pid"]))
+    protected: set[int] = {int(p) for p in root_pids if int(p) > 0}
+    queue = list(protected)
+    while queue:
+        cur = queue.pop()
+        for ch in child_map.get(cur, []):
+            if ch not in protected:
+                protected.add(ch)
+                queue.append(ch)
+    return protected
+
+
+def _collect_preexisting_orphan_scan(
+    log_dir: Path,
+    *,
+    pattern_re: Any = None,
+    explicit_pids: list[int] | None = None,
+    platform_override: str | None = None,
+) -> dict[str, Any]:
+    plat = platform_override or ("windows" if os.name == "nt" else ("darwin" if sys.platform == "darwin" else "linux"))
+
+    def _pid_file(name: str) -> int | None:
+        pid, ok = read_pid_status(log_dir / name)
+        return pid if (pid and ok) else None
+
+    runner_pid = _pid_file("server.pid")
+    server_child_pid = _pid_file("server-child.pid")
+    tunnel_runner_pid = _pid_file("tunnel.pid")
+    tunnel_child_pid = _pid_file("tunnel-child.pid")
+    if runner_pid is None or server_child_pid is None:
+        st = _read_json_obj(log_dir / "server-status.json")
+        if runner_pid is None and isinstance(st.get("runner_pid"), int) and is_pid_alive(st["runner_pid"]):
+            runner_pid = int(st["runner_pid"])
+        if server_child_pid is None and isinstance(st.get("child_pid"), int) and is_pid_alive(st["child_pid"]):
+            server_child_pid = int(st["child_pid"])
+
+    protected_roots = {
+        p
+        for p in (
+            os.getpid(),
+            os.getppid(),
+            runner_pid,
+            server_child_pid,
+            tunnel_runner_pid,
+            tunnel_child_pid,
+        )
+        if p
+    }
+
+    if plat == "windows":
+        ps_cmd = (
+            "Get-CimInstance Win32_Process | "
+            "Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress"
+        )
+        try:
+            p = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=20,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {
+                "supported": False,
+                "cgroup_scoped": False,
+                "reason": f"Failed to run PowerShell CIM process snapshot: {type(exc).__name__}",
+                "groups": [],
+            }
+        if p.returncode != 0 or not (p.stdout or "").strip():
+            return {
+                "supported": False,
+                "cgroup_scoped": False,
+                "reason": f"PowerShell CIM snapshot failed (rc={p.returncode})",
+                "groups": [],
+            }
+        try:
+            raw_obj = json.loads(p.stdout)
+        except ValueError:
+            return {"supported": False, "cgroup_scoped": False, "reason": "PowerShell CIM output not JSON", "groups": []}
+        items = raw_obj if isinstance(raw_obj, list) else ([raw_obj] if isinstance(raw_obj, dict) else [])
+        rows: list[dict[str, Any]] = []
+        for it in items:
+            if not isinstance(it, dict) or it.get("ProcessId") is None:
+                continue
+            name = str(it.get("Name") or "")
+            cmd = str(it.get("CommandLine") or name)
+            try:
+                pid_v = int(it["ProcessId"])
+                ppid_v = int(it.get("ParentProcessId") or 0)
+            except (TypeError, ValueError):
+                continue
+            rows.append(
+                {
+                    "pid": pid_v,
+                    "ppid": ppid_v,
+                    "pgrp": 0,
+                    "state": "R",
+                    "comm": name,
+                    "cmdline": cmd,
+                    "in_cgroup": True,
+                }
+            )
+        protected = _protected_tree_pids(rows, protected_roots)
+        groups = _select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            use_pg=False,
+            cgroup_scoped=False,
+            pattern_re=pattern_re or re.compile(DEFAULT_ORPHAN_PATTERN, re.I),
+            explicit_pids=explicit_pids,
+        )
+        return {
+            "supported": True,
+            "cgroup_scoped": False,
+            "reason": "Windows process-tree orphan matching (taskkill /T scope; parent exited; default pattern vite(.js) preview / esbuild --service or --matching/--pids)",
+            "cgroup": None,
+            "groups": groups,
+        }
+
+    if plat == "darwin":
+        try:
+            p = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,pgid=,state=,args="],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=8.0,
+                check=False,
+                env=dict(os.environ, LC_ALL="C"),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"supported": False, "cgroup_scoped": False, "reason": f"ps failed: {type(exc).__name__}", "groups": []}
+        rows = []
+        for ln in (p.stdout or "").splitlines():
+            parts = ln.strip().split(None, 4)
+            if len(parts) < 4:
+                continue
+            try:
+                pid_v, ppid_v, pgrp_v = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            state = parts[3]
+            cmd = parts[4] if len(parts) > 4 else ""
+            comm = cmd.split()[0].rsplit("/", 1)[-1] if cmd else ""
+            rows.append(
+                {
+                    "pid": pid_v,
+                    "ppid": ppid_v,
+                    "pgrp": pgrp_v,
+                    "state": state,
+                    "comm": comm,
+                    "cmdline": cmd or comm,
+                    "in_cgroup": True,
+                }
+            )
+        protected = _protected_tree_pids(rows, protected_roots)
+        groups = _select_preexisting_orphan_groups(
+            rows,
+            protected_pids=protected,
+            self_pgrp=(os.getpgrp() if hasattr(os, "getpgrp") else 0),
+            cgroup_scoped=False,
+            use_pg=True,
+            pattern_re=pattern_re or re.compile(DEFAULT_ORPHAN_PATTERN, re.I),
+            explicit_pids=explicit_pids,
+        )
+        return {
+            "supported": True,
+            "cgroup_scoped": False,
+            "reason": "macOS process-group orphan matching (killpg scope; launchd-reparented/dead-parent processes matching vite/esbuild default or --matching/--pids)",
+            "cgroup": None,
+            "groups": groups,
+        }
+
+    if plat != "linux" or not os.path.isdir("/proc"):
+        return {"supported": False, "cgroup_scoped": False, "reason": f"Unsupported platform: {plat}", "groups": []}
+
+    raw_procs: list[tuple[int, int, int, str, str, str, str]] = []
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            s = (Path(entry.path) / "stat").read_text(encoding="utf-8", errors="replace")
+            rp_idx = s.rfind(")")
+            fields = s[rp_idx + 2 :].split()
+            state = fields[0]
+            ppid = int(fields[1])
+            pgrp = int(fields[2])
+            comm = s[s.find("(") + 1 : rp_idx]
+            cg = (Path(entry.path) / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+            cmdline = (Path(entry.path) / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        except (OSError, ValueError, IndexError):
+            continue
+        raw_procs.append((pid, ppid, pgrp, state, comm, cmdline if cmdline else comm, cg))
+
+    anchor_pid = runner_pid or server_child_pid
+    target_cg = ""
+    if anchor_pid:
+        try:
+            target_cg = Path(f"/proc/{anchor_pid}/cgroup").read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            target_cg = ""
+    cg_leaves = [ln.rsplit(":", 1)[-1].strip().rsplit("/", 1)[-1] for ln in target_cg.splitlines() if ln.strip()]
+    dedicated_unit = bool(target_cg) and any(leaf.endswith(".service") and "harness" in leaf for leaf in cg_leaves)
+    use_cgroup_mode = dedicated_unit and explicit_pids is None and pattern_re is None
+
+    rows = []
+    for pid_v, ppid_v, pgrp_v, state, comm, cmdline, cg in raw_procs:
+        in_cg = (cg == target_cg) if use_cgroup_mode else True
+        rows.append(
+            {
+                "pid": pid_v,
+                "ppid": ppid_v,
+                "pgrp": pgrp_v,
+                "state": state,
+                "comm": comm,
+                "cmdline": cmdline,
+                "in_cgroup": in_cg,
+            }
+        )
+    protected = _protected_tree_pids(rows, protected_roots)
+    groups = _select_preexisting_orphan_groups(
+        rows,
+        protected_pids=protected,
+        self_pgrp=(os.getpgrp() if hasattr(os, "getpgrp") else 0),
+        cgroup_scoped=use_cgroup_mode,
+        use_pg=True,
+        pattern_re=pattern_re,
+        explicit_pids=explicit_pids,
+    )
+    cg_disp = target_cg.replace("\n", " | ")
+    if use_cgroup_mode:
+        reason = f"dedicated Linux service cgroup {cg_disp} (all orphaned process groups)"
+        scope_cg: str | None = cg_disp
+    else:
+        reason = "Linux orphan process-group matching (parent exited/systemd-reparented + default vite/esbuild pattern or --matching/--pids)"
+        scope_cg = cg_disp or None
+    return {
+        "supported": True,
+        "cgroup_scoped": use_cgroup_mode,
+        "reason": reason,
+        "cgroup": scope_cg,
+        "groups": groups,
+    }
+
+
+def _signal_orphan_items(items: list[dict[str, Any]], *, force_kill: bool = False, is_windows: bool | None = None) -> None:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    self_pid = os.getpid()
+    self_pgrp = os.getpgrp() if hasattr(os, "getpgrp") else 0
+    for g in items:
+        if win:
+            roots: list[int] = []
+            rp = int(g.get("root_pid") or 0)
+            if g.get("kill_mode") == "win_tree" and rp > 4:
+                roots = [rp]
+            else:
+                roots = [int(p) for p in g.get("pids", []) if int(p) > 4][:10]
+            seen_roots: set[int] = set()
+            for root in roots:
+                if root in seen_roots or root == self_pid:
+                    continue
+                seen_roots.add(root)
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(root)],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        else:
+            sig = signal.SIGKILL if force_kill else signal.SIGTERM
+            if g.get("kill_mode") == "pg":
+                pgid = int(g.get("pgid") or 0)
+                if pgid > 1 and pgid != self_pgrp:
+                    try:
+                        os.killpg(pgid, sig)
+                    except OSError:
+                        pass
+            else:
+                for pid in g.get("pids", []):
+                    pid_i = int(pid)
+                    if pid_i > 1 and pid_i != self_pid:
+                        try:
+                            os.kill(pid_i, sig)
+                        except OSError:
+                            pass
+
+
+def _fmt_orphan_items(raw_groups: list[dict[str, Any]], secrets: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for g in raw_groups:
+        out.append(
+            {
+                "pgid": int(g.get("pgid") or 0),
+                "root_pid": int(g.get("root_pid") or 0),
+                "kill_mode": str(g.get("kill_mode") or ""),
+                "count": int(g.get("count") or 0),
+                "pids": [int(p) for p in (g.get("pids") or [])[:30]],
+                "cmd": redact_secrets(str(g.get("cmd") or ""), secrets),
+            }
+        )
+    return out
+
+
+def cleanup_preexisting_orphans(
+    log_dir: Path,
+    *,
+    apply: bool = False,
+    secrets: list[str] | None = None,
+    pattern: str | None = None,
+    pids: list[int] | None = None,
+    platform_override: str | None = None,
+    is_windows: bool | None = None,
+) -> dict[str, Any]:
+    pattern_re = re.compile(pattern, re.I) if pattern else None
+    sec = secrets or []
+    scan1 = _collect_preexisting_orphan_scan(
+        log_dir,
+        pattern_re=pattern_re,
+        explicit_pids=pids,
+        platform_override=platform_override,
+    )
+    base_out: dict[str, Any] = {
+        "supported": scan1["supported"],
+        "cgroup_scoped": scan1["cgroup_scoped"],
+        "reason": scan1.get("reason", ""),
+        "cgroup": scan1.get("cgroup"),
+        "mode": "apply" if apply else "dry-run",
+    }
+    if not scan1["groups"]:
+        return {**base_out, "groups": [], "group_count": 0, "process_count": 0, "remaining_groups": [], "remaining_group_count": 0}
+
+    formatted_groups = _fmt_orphan_items(scan1["groups"], sec)
+    proc_count = sum(g["count"] for g in formatted_groups)
+    if not apply:
+        return {
+            **base_out,
+            "groups": formatted_groups,
+            "group_count": len(formatted_groups),
+            "process_count": proc_count,
+            "remaining_groups": formatted_groups,
+            "remaining_group_count": len(formatted_groups),
+        }
+
+    _signal_orphan_items(scan1["groups"], force_kill=False, is_windows=is_windows)
+    remaining_raw = list(scan1["groups"])
+    for _ in range(5):
+        time.sleep(0.25)
+        cur = _collect_preexisting_orphan_scan(
+            log_dir,
+            pattern_re=pattern_re,
+            explicit_pids=pids,
+            platform_override=platform_override,
+        )
+        remaining_raw = list(cur["groups"])
+        if not remaining_raw:
+            break
+    if remaining_raw:
+        _signal_orphan_items(remaining_raw, force_kill=True, is_windows=is_windows)
+        time.sleep(0.2)
+        remaining_raw = list(
+            _collect_preexisting_orphan_scan(
+                log_dir,
+                pattern_re=pattern_re,
+                explicit_pids=pids,
+                platform_override=platform_override,
+            )["groups"]
+        )
+
+    rem = _fmt_orphan_items(remaining_raw, sec)
+    return {
+        **base_out,
+        "groups": formatted_groups,
+        "group_count": len(formatted_groups),
+        "process_count": proc_count,
+        "remaining_groups": rem,
+        "remaining_group_count": len(rem),
+    }
+
+
+def _parse_pids_csv(raw: str) -> list[int]:
+    vals = [x for x in re.split(r"[,\s]+", (raw or "").strip()) if x]
+    out: list[int] = []
+    for v in vals:
+        pid = int(v)
+        if pid <= 0:
+            raise ValueError(f"PID must be > 0: {v}")
+        out.append(pid)
+    if not out:
+        raise ValueError("--pids must contain at least one positive integer PID")
+    return out
+
+
+def cmd_cleanup_orphans(args: argparse.Namespace) -> int:
+    log_dir = Path(args.log_dir).resolve()
+    env = parse_env_file(Path(args.env_file).resolve())
+    secrets = _collect_known_secrets(env)
+    parsed_pids: list[int] | None = None
+    if getattr(args, "pids", None):
+        try:
+            parsed_pids = _parse_pids_csv(str(args.pids))
+        except ValueError as exc:
+            print(f"Error: invalid --pids value: {exc}", file=sys.stderr)
+            return 2
+    matching = (getattr(args, "matching", None) or "").strip() or None
+    if matching:
+        try:
+            re.compile(matching)
+        except re.error as exc:
+            print(f"Error: invalid --matching regex {matching!r}: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        res = cleanup_preexisting_orphans(
+            log_dir,
+            apply=bool(args.apply),
+            secrets=secrets,
+            pattern=matching,
+            pids=parsed_pids,
+        )
+    except re.error as exc:
+        print(f"Error: invalid --matching regex: {exc}", file=sys.stderr)
+        return 2
+
+    if not res["supported"]:
+        print(f"Cannot scan orphans on this host ({res['reason']}).", file=sys.stderr)
+        return 1
+
+    scope_desc = "service cgroup" if res["cgroup_scoped"] else "host process list (protected harness trees excluded)"
+    if res["mode"] == "dry-run":
+        if not res["group_count"]:
+            print(f"No matching orphan processes found in {scope_desc} [{res['reason']}].")
+            print("Tip: target other leftover commands with `--matching \"<regex>\"` or `--pids <pid1,pid2>` (or `--pids ... --apply` to clean).")
+            return 0
+        print(
+            f"[DRY RUN] Found {res['group_count']} target group(s)/tree(s) ({res['process_count']} process(es)) "
+            f"in {scope_desc}; nothing was killed:"
+        )
+        for g in res["groups"]:
+            label = f"pgid={g['pgid']}" if g.get("kill_mode") == "pg" else f"root_pid={g.get('root_pid')} [{g.get('kill_mode')}]"
+            print(f"  - {label} procs={g['count']} | {g['cmd'][:120]}")
+        extra = " with the same --matching/--pids filter" if (matching or parsed_pids) else ""
+        print(f"Re-run with `--apply`{extra} to terminate these targets.")
+        return 0
+
+    print(
+        f"Cleaned orphan targets: matched {res['group_count']} group(s)/tree(s) ({res['process_count']} process(es)); "
+        f"remaining count = {len(res['remaining_groups'])}."
+    )
+    for g in res["remaining_groups"]:
+        label = f"pgid={g['pgid']}" if g.get("kill_mode") == "pg" else f"root_pid={g.get('root_pid')}"
+        print(f"  [still present] {label} procs={g['count']} | {g['cmd'][:100]}")
+    return 0 if not res["remaining_groups"] else 1
+
+
+def _collect_code_drift_warnings(
+    port: int,
+    log_dir: Path,
+    *,
+    health_json: dict[str, Any] | None = None,
+    active_tcfg: dict[str, Any] | None = None,
+    include_server: bool = True,
+    include_tunnel: bool = True,
+) -> list[str]:
+    del port  # Reserved for future per-port scoping; status files are resolved via `log_dir`.
+    warnings_out: list[str] = []
+    update_hint = "Run `python3 remote-access/harness_ctl.py update` (or reload via sentinel) to apply."
+    if include_server:
+        live_fp = str((health_json or {}).get("code_fingerprint") or "")
+        live_commit = str((health_json or {}).get("commit") or "")
+        if not live_fp:
+            s_stat = _read_json_obj(log_dir / "server-status.json")
+            spid = s_stat.get("child_pid")
+            if isinstance(spid, int) and is_pid_alive(spid) and s_stat.get("code_fingerprint"):
+                live_fp = str(s_stat.get("code_fingerprint"))
+                live_commit = str(s_stat.get("commit") or live_commit)
+        if live_fp:
+            try:
+                disk_fp = compute_server_fingerprint(PROJECT_ROOT)
+            except OSError:
+                disk_fp = ""
+            if disk_fp and live_fp != disk_fp:
+                warnings_out.append(
+                    f"MCP server is running stale code (running fp={live_fp}, commit={live_commit or '?'}; "
+                    f"disk fp={disk_fp}). {update_hint}"
+                )
+        s_stat = _read_json_obj(log_dir / "server-status.json")
+        s_sup_pid = s_stat.get("runner_pid")
+        s_sup_fp = str(s_stat.get("supervisor_fingerprint") or "")
+        if isinstance(s_sup_pid, int) and is_pid_alive(s_sup_pid) and s_sup_fp:
+            try:
+                disk_s_sup_fp = compute_server_supervisor_fingerprint(RUN_DIR)
+            except OSError:
+                disk_s_sup_fp = ""
+            if disk_s_sup_fp and s_sup_fp != disk_s_sup_fp:
+                warnings_out.append(
+                    f"server_runner supervisor is running stale code (fp={s_sup_fp}, disk fp={disk_s_sup_fp}; "
+                    "child-only reload cannot update supervisor code). Restart local-harness-mcp.service or run `update`."
+                )
+
+    if include_tunnel and active_tcfg and active_tcfg.get("provider") == "vps-ws":
+        t_stat = _read_json_obj(log_dir / "tunnel-status.json")
+        _c_pid, child_alive = read_pid_status(log_dir / "tunnel-child.pid")
+        t_child = t_stat.get("child_pid")
+        status_child_alive = isinstance(t_child, int) and is_pid_alive(t_child)
+        t_run_fp = str(t_stat.get("code_fingerprint") or "")
+        if status_child_alive and t_run_fp:
+            try:
+                disk_t_fp = compute_tunnel_fingerprint(RUN_DIR)
+            except OSError:
+                disk_t_fp = ""
+            if disk_t_fp and t_run_fp != disk_t_fp:
+                warnings_out.append(
+                    f"vps-ws tunnel client is running stale tunnel code (running fp={t_run_fp}, state={t_stat.get('state')}; "
+                    f"disk fp={disk_t_fp}). {update_hint}"
+                )
+            sup_fp = str(t_stat.get("supervisor_fingerprint") or "")
+            if sup_fp and sup_fp != compute_tunnel_supervisor_fingerprint(RUN_DIR):
+                warnings_out.append(
+                    f"tunnel_runner supervisor is running stale code (fp={sup_fp} != disk fp="
+                    f"{compute_tunnel_supervisor_fingerprint(RUN_DIR)}; child reload does not update supervisor code). "
+                    "Restart `local-harness-relay.service` or run `python3 remote-access/harness_ctl.py update`."
+                )
+        elif child_alive and not t_run_fp:
+            warnings_out.append(
+                "vps-ws tunnel child is running without a recorded build fingerprint (pre-upgrade supervisor/client); "
+                "restart `local-harness-relay` or run `python3 remote-access/harness_ctl.py update` to load current tunnel code."
+            )
+    return warnings_out
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file).resolve()
     relay_path = Path(args.relay_file).resolve()
@@ -424,10 +1199,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         bypass_proxy=True,
         timeout=3.0,
     )
+    live_health: dict[str, Any] | None = None
     if code == 200 and isinstance(payload, dict):
+        live_health = payload
         ver = payload.get("version", "unknown")
         live_node = payload.get("node_name", node_name)
-        print(f"Local /healthz  : ok (v{ver}, node={live_node})")
+        extra_commit = f", commit={payload.get('commit')}" if payload.get("commit") else ""
+        print(f"Local /healthz  : ok (v{ver}{extra_commit}, node={live_node})")
     else:
         detail = redact_secrets(err or f"HTTP {code}", known_secrets)
         print(f"Local /healthz  : unavailable ({detail})")
@@ -451,6 +1229,27 @@ def cmd_status(args: argparse.Namespace) -> int:
     else:
         pub_hint = tcfg.get("public_base_url") or "dynamic HTTPS URL"
         print(f"Tunnel Mode     : {tcfg.get('provider')} ({pub_hint}, zero-VPS)")
+
+    gh, git_dirty = git_head_info(PROJECT_ROOT)
+    print(f"Repo Commit     : {format_build_label(gh, git_dirty)}")
+    t_stat = _read_json_obj(log_dir / "tunnel-status.json")
+    if t_stat.get("state") and active_or_none_state_ok(tcfg, t_stat):
+        extra_state = f" (last_exit={t_stat.get('last_exit_code')}, retry_in={t_stat.get('retry_in_sec')}s)" if t_stat.get("state") in ("auth_blocked", "backoff", "superseded_wait") else ""
+        print(f"Tunnel State    : {t_stat.get('state')}{extra_state}")
+    for w in _collect_env_meta_advisories():
+        print(f"Advisory        : {w}")
+    for w in _collect_code_drift_warnings(port, log_dir, health_json=live_health, active_tcfg=tcfg):
+        print(f"Code Drift WARN : {w}")
+    try:
+        orphan_preview = _collect_preexisting_orphan_scan(log_dir)
+        if orphan_preview.get("cgroup_scoped") and orphan_preview.get("groups"):
+            og = orphan_preview["groups"]
+            print(
+                f"Orphan Leftovers: {len(og)} pre-upgrade orphan group(s)/tree(s) detected — run "
+                "`python3 remote-access/harness_ctl.py cleanup-orphans` to preview, add `--apply` to terminate."
+            )
+    except Exception:
+        pass
 
     if url_path.is_file():
         raw_url = url_path.read_text(encoding="utf-8-sig").strip()
@@ -552,10 +1351,14 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         _upsert_single_env_key(env_path, "HTTP_PROXY", p_val)
         _upsert_single_env_key(env_path, "NO_PROXY", "127.0.0.1,localhost,::1")
 
+    is_default_cfg = tunnel_path == DEFAULT_TUNNEL_FILE.resolve() and env_path == DEFAULT_ENV_FILE.resolve()
     if prov == "none":
         tunnel_path.unlink(missing_ok=True)
         relay_path.unlink(missing_ok=True)
         url_path.unlink(missing_ok=True)
+        if is_default_cfg and not getattr(args, "no_restart", False):
+            _restart_local_relay_service_if_installed()
+            _write_reload_sentinel(Path(args.log_dir).resolve() / "tunnel-reload.request")
         print("Switched to local-only mode (removed public tunnel configs; .env secrets preserved).")
         return 0
 
@@ -611,7 +1414,9 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         if (getattr(args, "no_restart", False) or tunnel_path != DEFAULT_TUNNEL_FILE.resolve())
         else _restart_local_relay_service_if_installed()
     )
-    extra_msg = f" ({restarted})" if restarted else ". Start with `python3 remote-access/tunnel_runner.py`."
+    extra_msg = f" ({restarted})" if restarted else ". Start with `python3 remote-access/tunnel_runner.py` (reload signal also sent to any running supervisor)."
+    if is_default_cfg and restarted is None and not getattr(args, "no_restart", False):
+        _write_reload_sentinel(Path(args.log_dir).resolve() / "tunnel-reload.request")
     print(f"Configured tunnel provider '{prov}' in {tunnel_path}{extra_msg}")
     return 0
 
@@ -1216,6 +2021,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
     _chmod_private(env_path)
     summary = ", ".join(f"{k}={v}" for k, v in updates.items())
     print(f"Updated {env_path} ({summary}). Existing secrets preserved.")
+    if env_path == DEFAULT_ENV_FILE.resolve():
+        _write_reload_sentinel(Path(getattr(args, "log_dir", DEFAULT_LOG_DIR)).resolve() / "server-reload.request")
 
     # Auto-upgrade any legacy installed `~/.local/bin/local-coding-harness-mcp` launcher for this repo
     # that still had hardcoded `--annotation-profile` / `--mode` flags so `.env` remains the single source of truth.
@@ -1310,6 +2117,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     relay_path = Path(args.relay_file).resolve()
     tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
     url_path = Path(args.url_file).resolve()
+    log_dir = Path(getattr(args, "log_dir", str(DEFAULT_LOG_DIR)) or str(DEFAULT_LOG_DIR)).resolve()
 
     failures = 0
     env = parse_env_file(env_path)
@@ -1379,6 +2187,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
         else:
             advisories = [*aux_perm_warns]
+            advisories.extend(_collect_env_meta_advisories())
             if venv_warn:
                 advisories.append(venv_warn)
             adv_suffix = f" [WARN: {'; '.join(advisories)}]" if advisories else ""
@@ -1412,6 +2221,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "2. Local loopback /healthz",
             f"{local_health_url} -> HTTP 200 (status=ok, version={ver}, node={srv_node})",
         )
+        for w in _collect_code_drift_warnings(
+            port,
+            log_dir,
+            health_json=l_json,
+            include_server=True,
+            include_tunnel=False,
+        ):
+            emit("WARN", "2. Code drift check", w)
     else:
         failures += 1
         emit(
@@ -1423,6 +2240,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     if args.local_only:
         emit("SKIP", "3. SSH relay connectivity", "Skipped (--local-only)")
         emit("SKIP", "4. Public /healthz reachability", "Skipped (--local-only)")
+        loc_tcfg = resolve_active_tunnel_config(tunnel_path, relay_path)
+        for w in _collect_code_drift_warnings(
+            port,
+            log_dir,
+            active_tcfg=loc_tcfg,
+            include_server=False,
+            include_tunnel=True,
+        ):
+            emit("WARN", "3. Tunnel code drift check", w)
         # Still verify local /mcp returns 401 when unauthenticated!
         m_code, _, m_err = fetch_json_or_status(
             f"http://127.0.0.1:{port}/mcp",
@@ -1494,6 +2320,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         r_url = str(active_tcfg.get("relay_url") or "").strip()
         n_slug = str(active_tcfg.get("node_slug") or "").strip()
         r_tok = (env.get("HARNESS_RELAY_TOKEN") or "").strip()
+        for w in _collect_code_drift_warnings(
+            port,
+            log_dir,
+            active_tcfg=active_tcfg,
+            include_server=False,
+            include_tunnel=True,
+        ):
+            emit("WARN", "3. Tunnel code drift check", w)
         if not r_tok:
             failures += 1
             emit("FAIL", "3. Zero-SSH WSS relay check", "HARNESS_RELAY_TOKEN is missing from .env.")
@@ -2308,9 +3142,13 @@ def _resolve_admin_ssh_target(args: argparse.Namespace) -> str:
     if target:
         return target
     tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
-    relay_path = Path(args.relay_file).resolve()
+    relay_path = Path(getattr(args, "relay_file", DEFAULT_RELAY_FILE)).resolve()
     active = resolve_active_tunnel_config(tunnel_path, relay_path) or {}
-    return str(active.get("ssh_target") or "").strip()
+    target = str(active.get("ssh_target") or "").strip()
+    if target:
+        return target
+    legacy = _read_json_obj(relay_path)
+    return str(legacy.get("ssh_target") or "").strip()
 
 
 def cmd_deploy_relay(args: argparse.Namespace) -> int:
@@ -2596,14 +3434,9 @@ def cmd_relay_token(args: argparse.Namespace) -> int:
 
 def cmd_fleet(args: argparse.Namespace) -> int:
     """Inspect all registered machines and live tunnel health across a shared VPS (both vps-ws and vps-ssh)."""
-    tunnel_path = Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()
-    relay_path = Path(args.relay_file).resolve()
-    ssh_target = str(args.ssh_target or "").strip()
+    ssh_target = _resolve_admin_ssh_target(args)
     if not ssh_target:
-        active = resolve_active_tunnel_config(tunnel_path, relay_path) or {}
-        ssh_target = str(active.get("ssh_target") or "").strip()
-    if not ssh_target:
-        print("Error: No VPS `ssh_target` configured in tunnel.json/relay.json (pass `--ssh-target <vps>`).", file=sys.stderr)
+        print("Error: No VPS `ssh_target` configured in tunnel.json/relay.json (pass `--ssh-target user@<vps-ip>`).", file=sys.stderr)
         return 2
     ssh_bin = find_ssh_binary()
     if not ssh_bin:
@@ -2634,7 +3467,23 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         "    ws_fleet=json.loads(r.read().decode('utf-8','replace'))\n"
         "except Exception:\n"
         "  ws_fleet=None\n"
-        "print(json.dumps({'caddyfile':cf,'bound':sorted(bound),'health':health,'ws_fleet':ws_fleet}))\n"
+        "import hashlib,pathlib\n"
+        "rl_h=None\n"
+        "try:\n"
+        "  with urllib.request.urlopen(f'http://127.0.0.1:{ws_p}/_relay/healthz', timeout=3.0) as r:\n"
+        "    rl_h=json.loads(r.read().decode('utf-8','replace'))\n"
+        "except Exception:\n"
+        "  rl_h=None\n"
+        "disk_rfp=''\n"
+        "try:\n"
+        "  for c in (pathlib.Path('/opt/local-harness-relay'),):\n"
+        "    s=c/'vps_relay_server.py'; p=c/'ws_relay_proto.py'\n"
+        "    if s.is_file() and p.is_file():\n"
+        "      disk_rfp=hashlib.sha256(s.read_bytes()+bytes([0])+p.read_bytes()).hexdigest()[:16]\n"
+        "      break\n"
+        "except Exception:\n"
+        "  disk_rfp=''\n"
+        "print(json.dumps({'caddyfile':cf,'bound':sorted(bound),'health':health,'ws_fleet':ws_fleet,'relay_health':rl_h,'disk_relay_fp':disk_rfp}))\n"
     )
     proc = subprocess.run(
         [
@@ -2658,6 +3507,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
     )
     if proc.returncode != 0:
         print(f"Error querying VPS fleet on {ssh_target!r}: {(proc.stderr or proc.stdout).strip()}", file=sys.stderr)
+        print("Hint: if the configured target is a removed SSH alias, pass `--ssh-target user@<vps-ip>` explicitly.", file=sys.stderr)
         return 1
 
     data = json.loads([ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()][-1])
@@ -2670,13 +3520,36 @@ def cmd_fleet(args: argparse.Namespace) -> int:
 
     total_nodes = len(all_ports) + len(ws_nodes)
     print(f"=== VPS Multi-Node Relay Fleet (domain={domain or 'n/a'} | total_nodes={total_nodes}) ===")
-    print(f"{'MODE':<10} {'ROUTE':<26} {'STATE':<13} {'NODE_NAME':<22} {'PLATFORM':<10} {'VERSION'}")
+    rl_h = data.get("relay_health") if isinstance(data.get("relay_health"), dict) else {}
+    run_rfp = str(rl_h.get("code_fingerprint") or "")
+    disk_rfp = str(data.get("disk_relay_fp") or "")
+    try:
+        local_rfp = compute_relay_fingerprint(RUN_DIR)
+    except OSError:
+        local_rfp = ""
+    if run_rfp and disk_rfp and run_rfp != disk_rfp:
+        r_build_line = f"STALE RUNNING RELAY CODE (running fp={run_rfp} != disk fp={disk_rfp}; restart local-harness-ws-relay.service on VPS)"
+    elif run_rfp:
+        rel_disk = "in-sync with VPS disk" if (not disk_rfp or run_rfp == disk_rfp) else "differs from VPS disk"
+        rel_local = "matches local repo" if run_rfp == local_rfp else f"local repo is {local_rfp or '?'} (deploy-relay available)"
+        r_build_line = f"running fp={run_rfp} ({rel_disk}; {rel_local})"
+    else:
+        r_build_line = f"legacy relay healthz (no running fingerprint field); disk fp={disk_rfp or '?'} vs local repo {local_rfp or '?'}"
+    print(f"Relay Build : {r_build_line}")
+    print(f"{'MODE':<10} {'ROUTE':<26} {'STATE':<13} {'NODE_NAME':<22} {'PLATFORM':<10} {'VERSION (COMMIT)'}")
+    local_gh, _local_dirty = git_head_info(PROJECT_ROOT)
+    needs_node_update = False
     for n in ws_nodes:
         st = "ONLINE" if n.get("online") else "OFFLINE"
+        ver_txt = str(n.get("version") or "-")
+        cmt_txt = str(n.get("commit") or "").strip()
+        ver_cell = f"{ver_txt} ({cmt_txt})" if cmt_txt else f"{ver_txt} (-)"
+        if n.get("online") and (not cmt_txt or cmt_txt.replace("-dirty", "") != local_gh):
+            needs_node_update = True
         print(
             f"{'vps-ws':<10} {str(n.get('route') or ''):<26} {st:<13} "
             f"{str(n.get('node_name') or n.get('node_slug') or '-'):<22} "
-            f"{str(n.get('platform') or '-'):<10} {str(n.get('version') or '-')}"
+            f"{str(n.get('platform') or '-'):<10} {ver_cell}"
         )
     for p in all_ports:
         route_str = route_by_port.get(p, "(unrouted)")
@@ -2693,7 +3566,386 @@ def cmd_fleet(args: argparse.Namespace) -> int:
             st = "TUNNEL_DOWN"
             n_name, plat, ver = "(offline)", "-", "-"
         print(f"{f'ssh:{p}':<10} {route_str:<26} {st:<13} {n_name:<22} {plat:<10} {ver}")
+    if run_rfp and local_rfp and run_rfp != local_rfp:
+        print("Note: VPS relay build differs from local repo; run `harness_ctl.py deploy-relay --ssh-target <user@ip>` to align.")
+    if needs_node_update:
+        print(
+            f"Note: nodes with '-' commit or commit != {local_gh} run older/unverified code; "
+            "run `python3 remote-access/harness_ctl.py update` on each such machine."
+        )
     return 0
+
+
+def _scrub_url_userinfo(text: str) -> str:
+    return re.sub(r"(https?://)[^/@\s]+@", r"\1<redacted>@", text or "")
+
+
+def _detect_reload_mode() -> str:
+    if os.name != "nt" and shutil.which("systemctl"):
+        try:
+            chk = subprocess.run(
+                ["systemctl", "--user", "is-active", "local-harness-mcp.service"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if chk.returncode == 0 and (chk.stdout or "").strip() == "active":
+                return "systemd"
+        except Exception:
+            pass
+    return "sentinel"
+
+
+def _venv_python_path() -> Path:
+    cand = PROJECT_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    return cand if cand.is_file() else Path(sys.executable)
+
+
+def _run_step_logged(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None, timeout: float = 600.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """Pull code, sync environment, run unit tests, then schedule a safe detached reload/restart + doctor."""
+    log_dir = Path(args.log_dir).resolve()
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    if not args.no_pull and (PROJECT_ROOT / ".git").exists():
+        if not shutil.which("git"):
+            print("Error: `git` not found on PATH.", file=sys.stderr)
+            return 2
+        print("[update] Step 1/4: git pull --ff-only ...")
+        try:
+            p = _run_step_logged(["git", "pull", "--ff-only"], cwd=PROJECT_ROOT, timeout=180.0)
+        except subprocess.TimeoutExpired:
+            print("Error: `git pull --ff-only` timed out after 180s.", file=sys.stderr)
+            return 1
+        if p.returncode != 0:
+            print("Error: `git pull --ff-only` failed (commit or stash conflicting local edits first):", file=sys.stderr)
+            print(_scrub_url_userinfo((p.stderr or p.stdout or "").strip())[-1500:], file=sys.stderr)
+            return 1
+        print("  " + _scrub_url_userinfo((p.stdout or "Already up to date.").strip().replace("\n", "\n  "))[-800:])
+    else:
+        print("[update] Step 1/4: skipped git pull (using current working tree).")
+
+    py_exe = _venv_python_path()
+    if not args.no_sync:
+        print("[update] Step 2/4: syncing environment ...")
+        uv_bin = shutil.which("uv")
+        if uv_bin and (PROJECT_ROOT / "pyproject.toml").is_file():
+            sync_env = os.environ.copy()
+            sync_env.pop("VIRTUAL_ENV", None)
+            sync_env["UV_PROJECT_ENVIRONMENT"] = str(PROJECT_ROOT / ".venv")
+            for uv_cmd in (["uv", "lock"], ["uv", "sync", "--locked"]):
+                r = _run_step_logged([uv_bin] + uv_cmd[1:], cwd=PROJECT_ROOT, env=sync_env, timeout=600.0)
+                if r.returncode != 0:
+                    print(f"Error: `{' '.join(uv_cmd)}` failed:", file=sys.stderr)
+                    print(_scrub_url_userinfo((r.stderr or r.stdout or "").strip())[-2000:], file=sys.stderr)
+                    return 1
+        else:
+            r = _run_step_logged([str(py_exe), "-m", "pip", "install", "-e", str(PROJECT_ROOT)], cwd=PROJECT_ROOT, timeout=600.0)
+            if r.returncode != 0:
+                print("Error: `pip install -e .` failed:", file=sys.stderr)
+                print((r.stderr or r.stdout or "").strip()[-2000:], file=sys.stderr)
+                return 1
+        print("  environment synced.")
+    else:
+        print("[update] Step 2/4: skipped environment sync.")
+
+    if not args.skip_tests:
+        print("[update] Step 3/4: running unit test suite before touching live services ...")
+        tlog = log_dir / "update-tests.log"
+        r = _run_step_logged(
+            [str(py_exe), "-W", "ignore::ResourceWarning", "-m", "unittest", "discover", "-s", "tests"],
+            cwd=PROJECT_ROOT,
+            timeout=900.0,
+        )
+        tlog.write_text((r.stdout or "") + "\n" + (r.stderr or ""), encoding="utf-8")
+        _chmod_private(tlog)
+        if r.returncode != 0:
+            print("Error: unit tests failed; live services were NOT restarted. Tail of failures:", file=sys.stderr)
+            lines = (r.stderr or r.stdout or "").strip().splitlines()
+            print("\n".join(lines[-35:]), file=sys.stderr)
+            print(f"(full test log: {tlog})", file=sys.stderr)
+            return 1
+        summary_lines = [ln for ln in (r.stderr or "").strip().splitlines() if ln.strip()]
+        print("  " + " | ".join(summary_lines[-3:]))
+    else:
+        print("[update] Step 3/4: skipped unit tests (--skip-tests).")
+
+    if args.with_relay:
+        target = str(args.ssh_target or _resolve_admin_ssh_target(args) or "").strip()
+        if not target:
+            print("Error: `--with-relay` needs `--ssh-target user@<vps-ip>` or configured ssh_target.", file=sys.stderr)
+            return 2
+        print(f"[update] Deploying zero-SSH relay to {target} ...")
+        r = _run_step_logged(
+            [str(py_exe), "-X", "utf8", str(RUN_DIR / "harness_ctl.py"), "deploy-relay", "--ssh-target", target],
+            cwd=PROJECT_ROOT,
+            timeout=180.0,
+        )
+        if r.returncode != 0:
+            print("Error: deploy-relay failed:", file=sys.stderr)
+            print(_scrub_url_userinfo((r.stderr or r.stdout or "").strip())[-1500:], file=sys.stderr)
+            return 1
+        print("  relay deployed & restarted on VPS.")
+
+    if args.no_restart:
+        print("[update] Done (--no-restart: services not reloaded; run `harness_ctl.py update --no-pull --no-sync --skip-tests` later to reload).")
+        return 0
+
+    mode = "sentinel" if args.via_sentinel else _detect_reload_mode()
+    token = secrets.token_hex(8)
+    st_path = log_dir / "update-reload-status.json"
+    _write_json_private(st_path, {"token": token, "status": "queued", "mode": mode, "created_at": time.time()})
+
+    cmd = [
+        str(py_exe),
+        "-X",
+        "utf8",
+        str(RUN_DIR / "harness_ctl.py"),
+        "_apply-update-reload",
+        "--mode",
+        mode,
+        "--token",
+        token,
+        "--env-file",
+        str(Path(args.env_file).resolve()),
+        "--relay-file",
+        str(Path(args.relay_file).resolve()),
+        "--tunnel-file",
+        str(Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()),
+        "--url-file",
+        str(Path(args.url_file).resolve()),
+        "--log-dir",
+        str(log_dir),
+        "--wait-sec",
+        str(args.wait_sec),
+    ]
+    if args.local_only:
+        cmd.append("--local-only")
+    if args.clean_orphans:
+        cmd.append("--clean-orphans")
+
+    scheduled_via = ""
+    if mode == "systemd" and shutil.which("systemd-run"):
+        for extra_flags in (["--collect"], []):
+            sr = subprocess.run(
+                [
+                    "systemd-run",
+                    "--user",
+                    f"--unit=local-harness-update-{token}",
+                    "--description=Local Coding Harness self-update reload",
+                    "--on-active=2s",
+                    *extra_flags,
+                    *cmd,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            if sr.returncode == 0:
+                scheduled_via = f"systemd transient timer local-harness-update-{token}.timer"
+                break
+
+    if not scheduled_via:
+        reload_log_path = log_dir / "update-reload.log"
+        fh = reload_log_path.open("a", encoding="utf-8")
+        try:
+            _chmod_private(reload_log_path)
+            kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": fh, "stderr": subprocess.STDOUT}
+            if os.name != "nt":
+                kwargs["start_new_session"] = True
+            else:
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                    subprocess, "DETACHED_PROCESS", 0
+                )
+            proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), **kwargs)
+            scheduled_via = f"detached helper pid={proc.pid}"
+        finally:
+            fh.close()
+
+    print(f"[update] Step 4/4: detached reload scheduled via {scheduled_via} (mode={mode}).")
+    if args.no_wait:
+        print(f"  Track status in {st_path} (doctor log: {log_dir / 'update-doctor.log'}).")
+        return 0
+
+    deadline = time.monotonic() + max(10.0, float(args.wait_sec)) + 90.0
+    while time.monotonic() < deadline:
+        st = _read_json_obj(st_path)
+        if st.get("token") == token and st.get("status") in ("ok", "failed"):
+            print(
+                f"[update] Reload finished: status={st.get('status')} "
+                f"(health_ready={st.get('health_ready')}, doctor_rc={st.get('doctor_rc')}, mode={mode})"
+            )
+            if isinstance(st.get("orphan_cleanup"), dict):
+                oc = st["orphan_cleanup"]
+                print(
+                    f"[update] Pre-existing orphan cleanup: cleaned={oc.get('cleaned_groups')}, "
+                    f"remaining={oc.get('remaining_groups')} ({oc.get('reason')})"
+                )
+            dlog = log_dir / "update-doctor.log"
+            if dlog.is_file():
+                try:
+                    tail = dlog.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-14:]
+                    print("\n".join("  " + ln for ln in tail))
+                except OSError:
+                    pass
+            return 0 if st.get("status") == "ok" else 1
+        time.sleep(0.5)
+
+    print(f"[update] Reload still running in background after wait budget; inspect {st_path}.")
+    return 0
+
+
+def cmd_apply_update_reload(args: argparse.Namespace) -> int:
+    """Internal entrypoint executed by the detached timer process spawned by `update`."""
+    log_dir = Path(args.log_dir).resolve()
+    token = str(args.token)
+    mode = str(args.mode)
+    st_path = log_dir / "update-reload-status.json"
+
+    def _st(state: str, **extra: Any) -> None:
+        _write_json_private(st_path, {"token": token, "status": state, "mode": mode, **extra})
+
+    try:
+        time.sleep(1.5)
+        _st("restarting")
+        svc_rc = 0
+        if mode == "systemd":
+            units = ["local-harness-mcp.service"]
+            chk = subprocess.run(
+                ["systemctl", "--user", "list-unit-files", "local-harness-relay.service"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if "local-harness-relay.service" in (chk.stdout or ""):
+                units.append("local-harness-relay.service")
+            p = subprocess.run(
+                ["systemctl", "--user", "restart", *units],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            svc_rc = p.returncode
+        else:
+            old_server_child, _ = read_pid_status(log_dir / "server-child.pid")
+            old_tunnel_child, _ = read_pid_status(log_dir / "tunnel-child.pid")
+            _write_reload_sentinel(log_dir / "server-reload.request")
+            _write_reload_sentinel(log_dir / "tunnel-reload.request")
+            time.sleep(4.0)
+            for old_child, pid_name in (
+                (old_server_child, "server-child.pid"),
+                (old_tunnel_child, "tunnel-child.pid"),
+            ):
+                cur_child, cur_alive = read_pid_status(log_dir / pid_name)
+                target_pid = cur_child if (cur_child == old_child and cur_alive) else (old_child if old_child and is_pid_alive(old_child) else None)
+                if target_pid and target_pid != os.getpid():
+                    try:
+                        if os.name == "nt":
+                            subprocess.run(
+                                ["taskkill", "/PID", str(target_pid), "/T", "/F"],
+                                capture_output=True,
+                                timeout=10,
+                                check=False,
+                            )
+                        else:
+                            os.kill(target_pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+            time.sleep(1.0)
+        _st("health_waiting", svc_rc=svc_rc)
+
+        env = parse_env_file(Path(args.env_file).resolve())
+        port = int(env.get("HARNESS_PORT") or "8765")
+        disk_fp = compute_server_fingerprint(PROJECT_ROOT)
+        deadline = time.monotonic() + max(10.0, float(args.wait_sec or 30.0))
+        ready = False
+        last_fp = ""
+        while time.monotonic() < deadline:
+            code, payload, _err = fetch_json_or_status(
+                f"http://127.0.0.1:{port}/healthz",
+                bypass_proxy=True,
+                timeout=3.0,
+            )
+            if code == 200 and isinstance(payload, dict):
+                last_fp = str(payload.get("code_fingerprint") or "")
+                if not last_fp or last_fp == disk_fp:
+                    ready = True
+                    break
+            time.sleep(0.5)
+
+        orphan_res: dict[str, Any] | None = None
+        if args.clean_orphans and ready:
+            orphan_res = cleanup_preexisting_orphans(
+                log_dir,
+                apply=True,
+                secrets=_collect_known_secrets(env),
+            )
+        _st("doctor_running", health_ready=ready, live_fingerprint=last_fp)
+        doc_cmd = [
+            sys.executable,
+            "-X",
+            "utf8",
+            str(RUN_DIR / "harness_ctl.py"),
+            "doctor",
+            "--env-file",
+            str(Path(args.env_file).resolve()),
+            "--relay-file",
+            str(Path(args.relay_file).resolve()),
+            "--tunnel-file",
+            str(Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()),
+            "--url-file",
+            str(Path(args.url_file).resolve()),
+            "--log-dir",
+            str(log_dir),
+            "--wait-sec",
+            "15",
+        ]
+        if args.local_only:
+            doc_cmd.append("--local-only")
+        dr = _run_step_logged(doc_cmd, cwd=PROJECT_ROOT, timeout=120.0)
+        doc_text = (dr.stdout or "") + ("\n" + dr.stderr if dr.stderr else "")
+        dlog = log_dir / "update-doctor.log"
+        dlog.write_text(doc_text, encoding="utf-8")
+        _chmod_private(dlog)
+        ok = ready and dr.returncode == 0 and svc_rc == 0
+        _st(
+            "ok" if ok else "failed",
+            health_ready=ready,
+            live_fingerprint=last_fp,
+            expected_fingerprint=disk_fp,
+            doctor_rc=dr.returncode,
+            svc_rc=svc_rc,
+            orphan_cleanup=(
+                {
+                    "cleaned_groups": orphan_res.get("group_count", 0),
+                    "remaining_groups": len(orphan_res.get("remaining_groups", [])),
+                    "reason": orphan_res.get("reason"),
+                }
+                if orphan_res is not None
+                else None
+            ),
+            finished_at=time.time(),
+        )
+        return 0 if ok else 1
+    except Exception as exc:
+        _st("failed", error=f"{type(exc).__name__}: {exc}")
+        return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2856,6 +4108,53 @@ def build_parser() -> argparse.ArgumentParser:
         help="grace window in seconds to retry transient startup ConnectionRefused/502/503 right after restart (default: 3.0)",
     )
 
+    p_upd = sub.add_parser(
+        "update",
+        parents=[common],
+        help="pull latest code, sync uv/pip environment, run tests, and safely reload/restart via a detached timer",
+    )
+    p_upd.add_argument("--no-pull", action="store_true", help="do not run git pull (deploy current working tree)")
+    p_upd.add_argument("--no-sync", action="store_true", help="skip uv lock/sync or pip editable install")
+    p_upd.add_argument("--skip-tests", action="store_true", help="skip unit tests before reload")
+    p_upd.add_argument("--no-restart", action="store_true", help="pull/sync/test only without reloading running services")
+    p_upd.add_argument(
+        "--via-sentinel",
+        action="store_true",
+        help="reload child processes through supervisor reload sentinels instead of restarting systemd units",
+    )
+    p_upd.add_argument("--with-relay", action="store_true", help="also run deploy-relay to update the VPS relay server")
+    p_upd.add_argument(
+        "--clean-orphans",
+        action="store_true",
+        help="after reload, also clean pre-existing orphaned process groups/trees on Linux/macOS/Windows (useful with --via-sentinel; systemd full restart already sweeps its cgroup)",
+    )
+    p_upd.add_argument("--ssh-target", help="VPS SSH target for `--with-relay` (user@ip or alias)")
+    p_upd.add_argument("--local-only", action="store_true", help="run only local checks in post-reload doctor")
+    p_upd.add_argument("--no-wait", action="store_true", help="return immediately after scheduling the detached reload")
+    p_upd.add_argument("--wait-sec", type=float, default=30.0, help="post-restart health readiness budget in seconds (default: 30)")
+
+    p_iur = sub.add_parser("_apply-update-reload", parents=[common], help=argparse.SUPPRESS)
+    p_iur.add_argument("--mode", choices=("systemd", "sentinel"), required=True)
+    p_iur.add_argument("--token", required=True)
+    p_iur.add_argument("--local-only", action="store_true")
+    p_iur.add_argument("--clean-orphans", action="store_true")
+    p_iur.add_argument("--wait-sec", type=float, default=30.0)
+
+    p_co = sub.add_parser(
+        "cleanup-orphans",
+        parents=[common],
+        help="preview (default) or terminate (--apply) orphaned process groups/trees on Linux, macOS, and Windows",
+    )
+    p_co.add_argument("--apply", action="store_true", help="actually terminate found orphan process groups (default is dry-run preview only)")
+    p_co.add_argument(
+        "--matching",
+        help="case-insensitive regex on process command line (non-cgroup mode; default: vite(.js) preview or esbuild --service)",
+    )
+    p_co.add_argument(
+        "--pids",
+        help="explicit comma/space-separated PIDs to target (also covers their child trees; harness/protected trees are never touched)",
+    )
+
     return parser
 
 
@@ -2889,6 +4188,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_fleet(args)
     if cmd == "doctor":
         return cmd_doctor(args)
+    if cmd == "update":
+        return cmd_update(args)
+    if cmd == "_apply-update-reload":
+        return cmd_apply_update_reload(args)
+    if cmd == "cleanup-orphans":
+        return cmd_cleanup_orphans(args)
     parser.error(f"Unknown subcommand: {cmd}")
     return 2
 
