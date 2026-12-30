@@ -130,10 +130,14 @@ class AsyncWebSocket:
         tune_tcp_socket(writer)
 
     def abort(self) -> None:
-        """Immediately close the underlying transport so blocked readers wake up without sending a close frame."""
+        """Immediately abort the underlying transport so blocked readers wake up without waiting for TLS close."""
         self.closed = True
         try:
-            self.writer.close()
+            transport = getattr(self.writer, "transport", None)
+            if transport is not None and hasattr(transport, "abort"):
+                transport.abort()
+            else:
+                self.writer.close()
         except Exception:
             pass
 
@@ -229,15 +233,18 @@ class AsyncWebSocket:
                     await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
                 )
             except asyncio.IncompleteReadError:
-                self.last_close_reason = "eof"
+                if not self.last_close_reason:
+                    self.last_close_reason = "eof"
                 self.closed = True
                 return None
             except (ConnectionError, OSError) as exc:
-                self.last_close_reason = f"{type(exc).__name__}: {exc}"
+                if not self.last_close_reason:
+                    self.last_close_reason = f"{type(exc).__name__}: {exc}"
                 self.closed = True
                 return None
             except asyncio.TimeoutError:
-                self.last_close_reason = f"recv_timeout({timeout}s)"
+                if not self.last_close_reason:
+                    self.last_close_reason = f"recv_timeout({timeout}s)"
                 raise
 
             if opcode == OP_PING:

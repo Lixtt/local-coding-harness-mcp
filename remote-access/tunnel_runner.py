@@ -314,6 +314,18 @@ def _vps_ws_auth_signature(cfg: dict[str, Any], env: dict[str, str]) -> tuple[st
     )
 
 
+def _sleep_until_reload(seconds: float, reload_stamp: int, poll_sec: float = 0.5) -> bool:
+    """Sleep up to `seconds`, returning True early if `RELOAD_FILE` changes."""
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        if _file_stamp(RELOAD_FILE) != reload_stamp:
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return False
+        time.sleep(min(poll_sec, rem))
+
+
 def _wait_for_vps_ws_auth_refresh(
     cfg: dict[str, Any],
     env: dict[str, str],
@@ -326,8 +338,11 @@ def _wait_for_vps_ws_auth_refresh(
         time.sleep(poll_sec)
         if _file_stamp(RELOAD_FILE) != reload_stamp:
             return
-        cur_cfg = load_tunnel_config() or {}
-        cur_env = load_env()
+        try:
+            cur_cfg = load_tunnel_config() or {}
+            cur_env = load_env()
+        except (OSError, ValueError):
+            continue
         if _vps_ws_auth_signature(cur_cfg, cur_env) != baseline:
             return
 
@@ -1013,7 +1028,11 @@ def main() -> int:
         else:
             delay = 5.0
         _write_tunnel_status("backoff", {"provider": provider, "retry_in_sec": delay})
-        time.sleep(delay)
+        if _sleep_until_reload(delay, initial_reload_stamp):
+            log("Reload requested during backoff; restarting tunnel immediately.", secrets_to_hide)
+            consecutive_fast_failures = 0
+            consecutive_superseded = 0
+            _write_tunnel_status("reloading", {"provider": provider, "last_exit_code": rc})
 
 
 if __name__ == "__main__":

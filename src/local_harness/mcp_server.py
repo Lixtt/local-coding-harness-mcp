@@ -183,6 +183,18 @@ def _build_argument_hint(
     alias_pairs = {
         "pattern": "query",
         "query": "pattern",
+        "file_path": "path",
+        "filepath": "path",
+        "filename": "path",
+        "dir": "path",
+        "directory": "path",
+        "old_string": "old_text",
+        "new_string": "new_text",
+        "cmd": "command",
+        "glob": "include_glob",
+        "patch": "patch_text",
+        "diff": "patch_text",
+        "text": "input_text",
         "timeout": "timeout_ms",
         "regex": "until_regex",
         "input": "input_text",
@@ -193,6 +205,8 @@ def _build_argument_hint(
     tips: list[str] = []
     for key in unexpected:
         alt = alias_pairs.get(key)
+        if key == "cmd" and "run_cmd" in props and "command" not in props:
+            alt = "run_cmd"
         if alt and alt in props and f"'{key}' -> '{alt}'" not in tips:
             tips.append(f"'{key}' -> '{alt}'")
     if tool_name == "grep_search" and "query" in props:
@@ -678,8 +692,8 @@ def build_mcp_server(
         ] = NAMING.default_session_id,
     ) -> Any:
         """Search code via ripgrep (`rg`) or multi-encoding Python fallback. Pass search text via `query` (or alias `pattern`). Supports `word_match=True`, `offset` pagination, `context_lines=2`, and `files_only=True` counts."""
-        effective_query = query if query is not None else pattern
-        if effective_query is None or not str(effective_query).strip():
+        effective_query = query if (query is not None and query != "") else pattern
+        if effective_query is None or str(effective_query) == "":
             return _format_tool_exception(
                 HarnessError("grep_search requires `query` (or its alias `pattern`)."),
                 {"path": path},

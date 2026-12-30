@@ -126,7 +126,7 @@ class TerminalAndTaskMixin:
             return ticks
         return int(time.time()) if sys.platform == "darwin" else 0
 
-    def _task_group_alive(self, task: BackgroundTask) -> bool:
+    def _task_group_alive(self, task: BackgroundTask, *, fresh: bool = False) -> bool:
         if self.is_windows:
             if task.win_job:
                 pids = _win_job.job_pids(task.win_job)
@@ -143,7 +143,8 @@ class TerminalAndTaskMixin:
             return False
         if sys.platform == "darwin" and task.adopted and task.leader_start_ticks > 0:
             return self._macos_group_pids_verified(task.pgid, task.leader_start_ticks) != []
-        return bool(self._posix_group_pids(task.pgid, min_start_ticks=task.leader_start_ticks))
+        ttl = 0.0 if fresh else 0.2
+        return bool(self._posix_group_pids(task.pgid, min_start_ticks=task.leader_start_ticks, ttl=ttl))
 
     def _record_win_child_ft(self, task: BackgroundTask, pids: list[int] | None = None) -> None:
         if not self.is_windows:
@@ -160,6 +161,9 @@ class TerminalAndTaskMixin:
     def _init_windows_job(self, task: BackgroundTask) -> None:
         if not self.is_windows or task.pid <= 0:
             return
+        ft = _win_job.pid_creation_time_100ns(task.pid)
+        if ft:
+            task.leader_start_ticks = ft
         handle = _win_job.create_job(kill_on_close=task.cleanup_group_on_exit)
         if handle:
             task.win_job = handle
@@ -168,9 +172,6 @@ class TerminalAndTaskMixin:
                 task.win_job = 0
                 return
             self._record_win_child_ft(task)
-        ft = _win_job.pid_creation_time_100ns(task.pid)
-        if ft:
-            task.leader_start_ticks = ft
 
     def _close_windows_job_if_done(self, task: BackgroundTask) -> None:
         if self.is_windows and task.win_job and not self._task_group_alive(task):
@@ -191,6 +192,8 @@ class TerminalAndTaskMixin:
                     if pid == task.pid:
                         return start_ticks == task.leader_start_ticks and state != "Z"
                 return False
+            if sys.platform == "darwin" and task.pgid > 1 and task.leader_start_ticks > 0:
+                return task.pid in self._macos_group_pids_verified(task.pgid, float(task.leader_start_ticks))
             if self.is_windows and task.leader_start_ticks > 0:
                 return _win_job.pid_alive_verified(task.pid, task.leader_start_ticks)
             return False
@@ -204,24 +207,26 @@ class TerminalAndTaskMixin:
         self_cg = self._read_self_cgroup()
         if not self_cg:
             return True
+        matched_any = False
         for pid, _pgrp, _st, _state in members:
             try:
                 mc = Path(f"/proc/{pid}/cgroup").read_text(encoding="utf-8", errors="replace").strip()
+            except FileNotFoundError:
+                continue
             except OSError:
                 return False
             if mc != self_cg:
                 return False
-        return True
+            matched_any = True
+        return matched_any
 
     def _macos_group_pids_verified(self, pgid: int, min_start_epoch: float) -> list[int]:
         if pgid <= 1 or (hasattr(os, "getpgrp") and pgid == os.getpgrp()):
             return []
         try:
             os.killpg(pgid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError, OSError):
             return []
-        except PermissionError:
-            return [pgid]
         env = dict(os.environ, LC_ALL="C")
         try:
             p = subprocess.run(
@@ -341,39 +346,41 @@ class TerminalAndTaskMixin:
             if not self._task_registry_dirty:
                 return
             with self._tasks_lock:
-                records: list[dict[str, Any]] = []
-                for t in self._tasks.values():
-                    has_identity = (bool(t.win_job) or bool(t.win_child_ft)) if self.is_windows else (t.pgid > 1)
-                    if not has_identity:
-                        continue
-                    if not (self._task_leader_running(t) or self._task_group_alive(t)):
-                        continue
-                    if self.is_windows and t.win_job:
-                        self._record_win_child_ft(t)
-                    win_pairs = (
-                        sorted((int(k), int(v)) for k, v in list(t.win_child_ft.items()))
-                        if self.is_windows
-                        else []
-                    )
-                    rec_out: dict[str, Any] = {
-                        "task_id": t.task_id,
-                        "pid": t.pid,
-                        "pgid": t.pgid,
-                        "leader_start_ticks": t.leader_start_ticks,
-                        "command": t.command[:500],
-                        "shell": t.shell,
-                        "backend": t.backend,
-                        "cwd": t.cwd,
-                        "started_at": t.started_at,
-                        "ended_at": t.ended_at,
-                        "exit_code": t.exit_code,
-                        "session_id": t.session_id,
-                        "cleanup_group_on_exit": t.cleanup_group_on_exit,
-                    }
-                    if self.is_windows:
-                        rec_out["win_pids"] = win_pairs
-                    records.append(rec_out)
-            self._task_registry_dirty = False
+                tasks_snapshot = list(self._tasks.values())
+            records: list[dict[str, Any]] = []
+            for t in tasks_snapshot:
+                has_identity = (bool(t.win_job) or bool(t.win_child_ft)) if self.is_windows else (t.pgid > 1)
+                if not has_identity:
+                    continue
+                if not (self._task_leader_running(t) or self._task_group_alive(t)):
+                    continue
+                if self.is_windows and t.win_job:
+                    self._record_win_child_ft(t)
+                win_pairs = (
+                    sorted((int(k), int(v)) for k, v in list(t.win_child_ft.items()))
+                    if self.is_windows
+                    else []
+                )
+                rec_out: dict[str, Any] = {
+                    "task_id": t.task_id,
+                    "pid": t.pid,
+                    "pgid": t.pgid,
+                    "leader_start_ticks": t.leader_start_ticks,
+                    "command": t.command[:500],
+                    "shell": t.shell,
+                    "backend": t.backend,
+                    "cwd": t.cwd,
+                    "started_at": t.started_at,
+                    "ended_at": t.ended_at,
+                    "exit_code": t.exit_code,
+                    "session_id": t.session_id,
+                    "cleanup_group_on_exit": t.cleanup_group_on_exit,
+                }
+                if self.is_windows:
+                    rec_out["win_pids"] = win_pairs
+                records.append(rec_out)
+            with self._tasks_lock:
+                self._task_registry_dirty = False
             payload = {"version": 1, "groups": records}
             serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             if serialized == getattr(self, "_last_registry_json", None):
@@ -394,6 +401,9 @@ class TerminalAndTaskMixin:
         """SIGTERM then SIGKILL every non-zombie member of a POSIX process group (even if its leader exited)."""
         if self.is_windows or pgid <= 1 or (hasattr(os, "getpgrp") and pgid == os.getpgrp()):
             return False
+        if sys.platform == "darwin" and leader_start_ticks > 0:
+            if not self._macos_group_pids_verified(pgid, float(leader_start_ticks)):
+                return True
         if not self._posix_group_pids(pgid, min_start_ticks=leader_start_ticks, ttl=0.0):
             return True
         try:
@@ -417,7 +427,7 @@ class TerminalAndTaskMixin:
         return not self._posix_group_pids(pgid, min_start_ticks=leader_start_ticks, ttl=0.0)
 
     def _after_reader_exit(self, task: BackgroundTask) -> None:
-        if task.cleanup_group_on_exit and self._task_group_alive(task):
+        if task.cleanup_group_on_exit and self._task_group_alive(task, fresh=True):
             if self.is_windows:
                 self._terminate_process_tree(task)
             else:
@@ -657,7 +667,17 @@ class TerminalAndTaskMixin:
                 }
                 if spill_rel:
                     res_dict["full_output_log"] = spill_rel
-                surviving_group = self._task_group_alive(bg_task)
+                if bg_task.cleanup_group_on_exit and self._task_group_alive(bg_task, fresh=True):
+                    if self.is_windows:
+                        self._terminate_process_tree(bg_task)
+                    else:
+                        self._terminate_posix_group(
+                            bg_task.pgid,
+                            leader_start_ticks=bg_task.leader_start_ticks,
+                            timeout_sec=0.8,
+                        )
+                    self._cleanup_task_handles(bg_task)
+                surviving_group = self._task_group_alive(bg_task, fresh=True)
                 if surviving_group:
                     with self._tasks_lock:
                         self._tasks[task_id] = bg_task
@@ -665,9 +685,15 @@ class TerminalAndTaskMixin:
                     self._flush_task_registry()
                     res_dict["surviving_process_group"] = True
                     res_dict["task_id"] = task_id
-                    res_dict["pgid"] = bg_task.pgid
+                    if bg_task.pgid > 0:
+                        res_dict["pgid"] = bg_task.pgid
+                    grp_desc = (
+                        f"process group pgid={bg_task.pgid}"
+                        if bg_task.pgid > 0
+                        else f"job/process tree (leader pid={bg_task.pid})"
+                    )
                     res_dict["hint"] = (
-                        f"Shell exited, but process group pgid={bg_task.pgid} still has live child process(es) "
+                        f"Shell exited, but {grp_desc} still has live child process(es) "
                         f"(tracked under task_id='{task_id}'). Terminate them with "
                         f"manage_task(action='kill', task_id='{task_id}'), or pass cleanup_group_on_exit=True on execute_bash."
                     )
@@ -885,13 +911,40 @@ class TerminalAndTaskMixin:
         if task.process is not None and task.process.stdout is not None:
             out_fd = task.process.stdout.fileno()
             while True:
-                try:
-                    chunk = os.read(out_fd, 4096)
-                    if not chunk:
+                if not self.is_windows:
+                    try:
+                        ready, _, _ = select.select([out_fd], [], [], 0.1)
+                    except (ValueError, OSError):
                         break
-                    task.append_output(chunk)
-                except OSError:
-                    break
+                    if ready:
+                        try:
+                            chunk = os.read(out_fd, 4096)
+                            if not chunk:
+                                break
+                            task.append_output(chunk)
+                        except OSError:
+                            break
+                    elif task.poll() is not None:
+                        try:
+                            while True:
+                                r2, _, _ = select.select([out_fd], [], [], 0.02)
+                                if not r2:
+                                    break
+                                chunk = os.read(out_fd, 4096)
+                                if not chunk:
+                                    break
+                                task.append_output(chunk)
+                        except OSError:
+                            pass
+                        break
+                else:
+                    try:
+                        chunk = os.read(out_fd, 4096)
+                        if not chunk:
+                            break
+                        task.append_output(chunk)
+                    except OSError:
+                        break
         task.poll()
         task.mark_exited()
         self._after_reader_exit(task)
@@ -1010,9 +1063,17 @@ class TerminalAndTaskMixin:
         completed: list[tuple[str, BackgroundTask]] = []
         for tid, t in list(self._tasks.items()):
             rc = t.poll()
-            if rc is not None and self._task_leader_running(t):
+            leader_running = self._task_leader_running(t)
+            if rc is not None and leader_running:
                 rc = None
-            if rc is not None and not self._task_group_alive(t):
+            is_dead_adopted = (
+                rc is None
+                and t.adopted
+                and t.process is None
+                and t.winpty_proc is None
+                and not leader_running
+            )
+            if (rc is not None or is_dead_adopted) and not self._task_group_alive(t):
                 if t.ended_at is None:
                     t.ended_at = now
                 self._cleanup_task_handles(t)
@@ -1202,7 +1263,7 @@ class TerminalAndTaskMixin:
                     watched_tasks = [
                         t
                         for t in self._tasks.values()
-                        if t.poll() is None and (scope_sid is None or t.session_id == scope_sid)
+                        if self._task_leader_running(t) and (scope_sid is None or t.session_id == scope_sid)
                     ]
                     if not watched_tasks:
                         return {
@@ -1455,7 +1516,7 @@ class TerminalAndTaskMixin:
         if action == "kill":
             self._terminate_process_tree(task)
             self._cleanup_task_handles(task)
-            group_alive_after = self._task_group_alive(task)
+            group_alive_after = self._task_group_alive(task, fresh=True)
             with self._tasks_lock:
                 self._task_registry_dirty = True
             self._flush_task_registry()

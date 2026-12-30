@@ -820,13 +820,14 @@ def _collect_preexisting_orphan_scan(
             }
         )
     protected = _protected_tree_pids(rows, protected_roots)
+    eff_pattern_re = pattern_re if use_cgroup_mode else (pattern_re or re.compile(DEFAULT_ORPHAN_PATTERN, re.I))
     groups = _select_preexisting_orphan_groups(
         rows,
         protected_pids=protected,
         self_pgrp=(os.getpgrp() if hasattr(os, "getpgrp") else 0),
         cgroup_scoped=use_cgroup_mode,
         use_pg=True,
-        pattern_re=pattern_re,
+        pattern_re=eff_pattern_re,
         explicit_pids=explicit_pids,
     )
     cg_disp = target_cg.replace("\n", " | ")
@@ -1068,25 +1069,31 @@ def _collect_code_drift_warnings(
     warnings_out: list[str] = []
     update_hint = "Run `python3 remote-access/harness_ctl.py update` (or reload via sentinel) to apply."
     if include_server:
+        s_stat = _read_json_obj(log_dir / "server-status.json")
+        _s_pid, s_runner_alive = read_pid_status(log_dir / "server.pid")
         live_fp = str((health_json or {}).get("code_fingerprint") or "")
         live_commit = str((health_json or {}).get("commit") or "")
         if not live_fp:
-            s_stat = _read_json_obj(log_dir / "server-status.json")
             spid = s_stat.get("child_pid")
             if isinstance(spid, int) and is_pid_alive(spid) and s_stat.get("code_fingerprint"):
                 live_fp = str(s_stat.get("code_fingerprint"))
                 live_commit = str(s_stat.get("commit") or live_commit)
+        try:
+            disk_fp = compute_server_fingerprint(PROJECT_ROOT)
+        except OSError:
+            disk_fp = ""
         if live_fp:
-            try:
-                disk_fp = compute_server_fingerprint(PROJECT_ROOT)
-            except OSError:
-                disk_fp = ""
             if disk_fp and live_fp != disk_fp:
                 warnings_out.append(
                     f"MCP server is running stale code (running fp={live_fp}, commit={live_commit or '?'}; "
                     f"disk fp={disk_fp}). {update_hint}"
                 )
-        s_stat = _read_json_obj(log_dir / "server-status.json")
+        elif health_json and disk_fp:
+            live_ver = str(health_json.get("version") or "legacy")
+            warnings_out.append(
+                f"MCP server is running pre-upgrade code without build fingerprint (running v{live_ver}, "
+                f"disk v{HARNESS_VERSION} fp={disk_fp}). {update_hint}"
+            )
         s_sup_pid = s_stat.get("runner_pid")
         s_sup_fp = str(s_stat.get("supervisor_fingerprint") or "")
         if isinstance(s_sup_pid, int) and is_pid_alive(s_sup_pid) and s_sup_fp:
@@ -1099,12 +1106,20 @@ def _collect_code_drift_warnings(
                     f"server_runner supervisor is running stale code (fp={s_sup_fp}, disk fp={disk_s_sup_fp}; "
                     "child-only reload cannot update supervisor code). Restart local-harness-mcp.service or run `update`."
                 )
+        elif s_runner_alive and not s_sup_fp:
+            warnings_out.append(
+                "server_runner supervisor is running without a recorded build fingerprint (pre-upgrade supervisor); "
+                "restart `local-harness-mcp.service` or run `python3 remote-access/harness_ctl.py update`."
+            )
 
     if include_tunnel and active_tcfg and active_tcfg.get("provider") == "vps-ws":
         t_stat = _read_json_obj(log_dir / "tunnel-status.json")
         _c_pid, child_alive = read_pid_status(log_dir / "tunnel-child.pid")
+        _t_pid, runner_alive = read_pid_status(log_dir / "tunnel.pid")
         t_child = t_stat.get("child_pid")
         status_child_alive = isinstance(t_child, int) and is_pid_alive(t_child)
+        t_sup_pid = t_stat.get("runner_pid")
+        status_runner_alive = isinstance(t_sup_pid, int) and is_pid_alive(t_sup_pid)
         t_run_fp = str(t_stat.get("code_fingerprint") or "")
         if status_child_alive and t_run_fp:
             try:
@@ -1116,18 +1131,23 @@ def _collect_code_drift_warnings(
                     f"vps-ws tunnel client is running stale tunnel code (running fp={t_run_fp}, state={t_stat.get('state')}; "
                     f"disk fp={disk_t_fp}). {update_hint}"
                 )
-            sup_fp = str(t_stat.get("supervisor_fingerprint") or "")
-            if sup_fp and sup_fp != compute_tunnel_supervisor_fingerprint(RUN_DIR):
-                warnings_out.append(
-                    f"tunnel_runner supervisor is running stale code (fp={sup_fp} != disk fp="
-                    f"{compute_tunnel_supervisor_fingerprint(RUN_DIR)}; child reload does not update supervisor code). "
-                    "Restart `local-harness-relay.service` or run `python3 remote-access/harness_ctl.py update`."
-                )
-        elif child_alive and not t_run_fp:
+        elif (child_alive or runner_alive) and not t_run_fp:
             warnings_out.append(
                 "vps-ws tunnel child is running without a recorded build fingerprint (pre-upgrade supervisor/client); "
                 "restart `local-harness-relay` or run `python3 remote-access/harness_ctl.py update` to load current tunnel code."
             )
+        sup_fp = str(t_stat.get("supervisor_fingerprint") or "")
+        if (status_runner_alive or status_child_alive) and sup_fp:
+            try:
+                disk_t_sup_fp = compute_tunnel_supervisor_fingerprint(RUN_DIR)
+            except OSError:
+                disk_t_sup_fp = ""
+            if disk_t_sup_fp and sup_fp != disk_t_sup_fp:
+                warnings_out.append(
+                    f"tunnel_runner supervisor is running stale code (fp={sup_fp} != disk fp={disk_t_sup_fp}; "
+                    "child reload does not update supervisor code). "
+                    "Restart `local-harness-relay.service` or run `python3 remote-access/harness_ctl.py update`."
+                )
     return warnings_out
 
 
@@ -1234,7 +1254,18 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Repo Commit     : {format_build_label(gh, git_dirty)}")
     t_stat = _read_json_obj(log_dir / "tunnel-status.json")
     if t_stat.get("state") and active_or_none_state_ok(tcfg, t_stat):
-        extra_state = f" (last_exit={t_stat.get('last_exit_code')}, retry_in={t_stat.get('retry_in_sec')}s)" if t_stat.get("state") in ("auth_blocked", "backoff", "superseded_wait") else ""
+        st_parts: list[str] = []
+        if t_stat.get("last_exit_code") is not None:
+            st_parts.append(f"last_exit={t_stat.get('last_exit_code')}")
+        if t_stat.get("retry_in_sec") is not None:
+            st_parts.append(f"retry_in={t_stat.get('retry_in_sec')}s")
+        if t_stat.get("detail"):
+            st_parts.append(str(t_stat.get("detail")))
+        extra_state = (
+            f" ({', '.join(st_parts)})"
+            if st_parts and t_stat.get("state") in ("auth_blocked", "backoff", "superseded_wait")
+            else ""
+        )
         print(f"Tunnel State    : {t_stat.get('state')}{extra_state}")
     for w in _collect_env_meta_advisories():
         print(f"Advisory        : {w}")
@@ -1903,24 +1934,30 @@ def cmd_set_workspace(args: argparse.Namespace) -> int:
 
     synced_files: list[str] = []
     if not getattr(args, "no_sync_clients", False):
-        candidate_jsons = [
-            Path.home() / ".workbuddy" / "mcp.json",
-            Path.home() / ".gemini" / "config" / "mcp_config.json",
-        ]
+        is_default_env = env_path == DEFAULT_ENV_FILE.resolve()
+        candidate_jsons: list[Path] = []
+        if is_default_env:
+            candidate_jsons.extend(
+                [
+                    Path.home() / ".workbuddy" / "mcp.json",
+                    Path.home() / ".gemini" / "config" / "mcp_config.json",
+                ]
+            )
         for extra_p in getattr(args, "client_json", None) or []:
             candidate_jsons.append(Path(extra_p).expanduser().resolve())
         for jp in candidate_jsons:
             if _sync_workspace_in_client_json(jp, resolved_ws):
                 synced_files.append(str(jp))
 
-        default_launcher = Path.home() / ".local" / "bin" / (
-            "local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp"
-        )
-        if default_launcher.is_file():
-            txt_ln = default_launcher.read_text(encoding="utf-8", errors="replace")
-            if "--workspace 'auto'" not in txt_ln and '--workspace "auto"' not in txt_ln:
-                install_local_launcher(default_launcher.parent, env_path=env_path, workspace_mode="env")
-                synced_files.append(str(default_launcher))
+        if is_default_env:
+            default_launcher = Path.home() / ".local" / "bin" / (
+                "local-coding-harness-mcp.cmd" if os.name == "nt" else "local-coding-harness-mcp"
+            )
+            if default_launcher.is_file():
+                txt_ln = default_launcher.read_text(encoding="utf-8", errors="replace")
+                if not re.search(r"--workspace\s+['\"]?auto['\"]?(?:\s|$)", txt_ln):
+                    install_local_launcher(default_launcher.parent, env_path=env_path, workspace_mode="env")
+                    synced_files.append(str(default_launcher))
 
     if synced_files:
         print("Synced client config(s): " + ", ".join(synced_files))
@@ -3544,7 +3581,7 @@ def cmd_fleet(args: argparse.Namespace) -> int:
         ver_txt = str(n.get("version") or "-")
         cmt_txt = str(n.get("commit") or "").strip()
         ver_cell = f"{ver_txt} ({cmt_txt})" if cmt_txt else f"{ver_txt} (-)"
-        if n.get("online") and (not cmt_txt or cmt_txt.replace("-dirty", "") != local_gh):
+        if n.get("online") and local_gh != "unknown" and (not cmt_txt or cmt_txt.replace("-dirty", "") != local_gh):
             needs_node_update = True
         print(
             f"{'vps-ws':<10} {str(n.get('route') or ''):<26} {st:<13} "
@@ -3717,12 +3754,18 @@ def cmd_update(args: argparse.Namespace) -> int:
             sync_env = os.environ.copy()
             sync_env.pop("VIRTUAL_ENV", None)
             sync_env["UV_PROJECT_ENVIRONMENT"] = str(PROJECT_ROOT / ".venv")
-            for uv_cmd in (["uv", "lock"], ["uv", "sync", "--locked"]):
-                r = _run_step_logged([uv_bin] + uv_cmd[1:], cwd=PROJECT_ROOT, env=sync_env, timeout=600.0)
-                if r.returncode != 0:
-                    print(f"Error: `{' '.join(uv_cmd)}` failed:", file=sys.stderr)
-                    print(_scrub_url_userinfo((r.stderr or r.stdout or "").strip())[-2000:], file=sys.stderr)
-                    return 1
+            has_lock = (PROJECT_ROOT / "uv.lock").is_file()
+            sync_cmd = [uv_bin, "sync", "--locked"] if has_lock else [uv_bin, "sync"]
+            r = _run_step_logged(sync_cmd, cwd=PROJECT_ROOT, env=sync_env, timeout=600.0)
+            if r.returncode != 0 and has_lock:
+                err_txt = (r.stderr or r.stdout or "").lower()
+                if "needs to be updated" in err_txt or "out of date" in err_txt or "locked" in err_txt:
+                    print("  uv.lock differs from local pyproject.toml; retrying with `uv sync` ...")
+                    r = _run_step_logged([uv_bin, "sync"], cwd=PROJECT_ROOT, env=sync_env, timeout=600.0)
+            if r.returncode != 0:
+                print(f"Error: `{' '.join(sync_cmd)}` failed:", file=sys.stderr)
+                print(_scrub_url_userinfo((r.stderr or r.stdout or "").strip())[-2000:], file=sys.stderr)
+                return 1
         else:
             r = _run_step_logged([str(py_exe), "-m", "pip", "install", "-e", str(PROJECT_ROOT)], cwd=PROJECT_ROOT, timeout=600.0)
             if r.returncode != 0:
@@ -3911,14 +3954,27 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
         svc_rc = 0
         if mode == "systemd":
             units = ["local-harness-mcp.service"]
-            chk = subprocess.run(
-                ["systemctl", "--user", "list-unit-files", "local-harness-relay.service"],
+            t_cfg_cur = resolve_active_tunnel_config(
+                Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve(),
+                Path(args.relay_file).resolve(),
+            )
+            chk_act = subprocess.run(
+                ["systemctl", "--user", "is-active", "local-harness-relay.service"],
                 capture_output=True,
                 text=True,
                 timeout=10,
                 check=False,
             )
-            if "local-harness-relay.service" in (chk.stdout or ""):
+            chk_en = subprocess.run(
+                ["systemctl", "--user", "is-enabled", "local-harness-relay.service"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            relay_active = (chk_act.stdout or "").strip() in ("active", "activating", "reloading")
+            relay_enabled = (chk_en.stdout or "").strip() == "enabled"
+            if relay_active or (relay_enabled and t_cfg_cur is not None):
                 units.append("local-harness-relay.service")
             p = subprocess.run(
                 ["systemctl", "--user", "restart", *units],
@@ -4014,7 +4070,7 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
             )
             if code == 200 and isinstance(payload, dict):
                 last_fp = str(payload.get("code_fingerprint") or "")
-                if not last_fp or last_fp == disk_fp:
+                if (disk_fp and last_fp == disk_fp) or (not disk_fp):
                     ready = True
                     break
             time.sleep(0.5)
@@ -4078,7 +4134,7 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
         return 1
     finally:
         self_task = str(getattr(args, "self_task", "") or "")
-        if self_task and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self_task):
+        if self_task and mode == "win_task" and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self_task):
             try:
                 subprocess.run(
                     ["schtasks", "/Delete", "/TN", self_task, "/F"],

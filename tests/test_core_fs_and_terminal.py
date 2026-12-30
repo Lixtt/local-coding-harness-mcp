@@ -1008,6 +1008,33 @@ class TerminalGroupLifecycleTests(unittest.TestCase):
         r2 = eng2.execute_bash(cmd, wait_ms_before_async=4000, cleanup_group_on_exit=True)
         self.assertFalse(r2.get("surviving_process_group"), r2)
 
+        # Even without redirecting stdout/stderr, pipe reader must not hang on grandchild inheriting stdout,
+        # and cleanup_group_on_exit=True must kill the grandchild cleanly.
+        cmd_inherit = f'{py} -c "import time; time.sleep(45)" & echo inherited_ok'
+        r3 = eng2.execute_bash(cmd_inherit, wait_ms_before_async=4000, cleanup_group_on_exit=True)
+        self.assertEqual(r3["status"], "completed")
+        self.assertIn("inherited_ok", r3["output"])
+        self.assertFalse(r3.get("surviving_process_group"), r3)
+
+        # Dead adopted task with exit_code=None must be prunable (not stuck forever in _tasks).
+        dead_adopted = BackgroundTask(
+            task_id="t_dead_adopted",
+            command="sleep 1",
+            shell="sh",
+            backend="pipe",
+            cwd=".",
+            pid=999999,
+            pgid=999999,
+            leader_start_ticks=12345,
+            adopted=True,
+            started_at=time.time() - 60,
+            exit_code=None,
+        )
+        eng2._tasks[dead_adopted.task_id] = dead_adopted
+        pr = eng2.manage_task("prune", session_id="*")
+        self.assertIn("t_dead_adopted", pr["pruned_task_ids"])
+        self.assertNotIn("t_dead_adopted", eng2._tasks)
+
     def test_spill_log_dedup_and_bounded_tail_window(self) -> None:
         eng = CodingHarnessEngine(self.ws, session_store_path=None)
         sess = eng._get_session()
@@ -1050,6 +1077,37 @@ class TerminalGroupLifecycleTests(unittest.TestCase):
         self.assertIn("HEAD_BANNER_OK", out)
         self.assertIn("TAIL_TRACEBACK_OK", out)
         self.assertLessEqual(len(out), 4000)
+
+        # Long single-line tail followed by tiny final line must not discard the tail before '\n'.
+        long_tail = BackgroundTask(
+            task_id="t_long_line",
+            command="bigline",
+            shell="sh",
+            backend="pipe",
+            cwd=".",
+            pid=0,
+            started_at=time.time(),
+            max_buffer_bytes=2_000_000,
+        )
+        long_tail.append_output(b"HEAD\n" + b"x" * 200_000 + b"CRITICAL_TAIL_MARKER" + b"z" * 100 + b"\nok")
+        out_ll = long_tail.read_all_output(max_chars=2000, strip_ansi=True)
+        self.assertIn("CRITICAL_TAIL_MARKER", out_ll)
+        self.assertIn("ok", out_ll)
+
+        # Windows formatting when pgid=0/None must never render 'pgid=0' or 'pgid:None'.
+        from local_harness.formatting import format_tool_result
+
+        win_exec_fmt = format_tool_result(
+            "execute_bash",
+            {"status": "completed", "exit_code": 0, "shell": "cmd", "backend": "pipe", "cwd": ".", "duration_ms": 5, "output": "", "surviving_process_group": True, "task_id": "t_w1"},
+        )
+        self.assertNotIn("pgid=None", win_exec_fmt)
+        self.assertNotIn("pgid=0", win_exec_fmt)
+        win_stat_fmt = format_tool_result(
+            "manage_task",
+            {"action": "status", "task_id": "t_w1", "status": "completed", "exit_code": 0, "shell": "cmd", "backend": "pipe", "new_output": "", "recent_output": "", "orphaned_group": True},
+        )
+        self.assertNotIn("pgid:None", win_stat_fmt)
 
 
 class WindowsJobAndRegistryTests(unittest.TestCase):

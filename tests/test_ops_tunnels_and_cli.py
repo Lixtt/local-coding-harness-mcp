@@ -1378,6 +1378,23 @@ class TunnelAndDeploymentHardeningTests(unittest.TestCase):
                     r_none = await client.call_tool("grep_search", {}, raise_on_error=False)
                     self.assertTrue(r_none.is_error)
                     self.assertIn("query", r_none.content[0].text)
+                    # Whitespace literal search must be preserved (not stripped to empty).
+                    Path(td, "indent.py").write_text("    indented = 1\n", encoding="utf-8")
+                    r_ws = await client.call_tool(
+                        "grep_search",
+                        {"query": "    ", "is_regex": False},
+                        raise_on_error=False,
+                    )
+                    self.assertFalse(r_ws.is_error, r_ws.content)
+                    # Common LLM alias typo suggestions (file_path -> path, old_string -> old_text)
+                    r_alias = await client.call_tool(
+                        "edit_file",
+                        {"file_path": "a.py", "old_string": "x", "new_string": "y"},
+                        raise_on_error=False,
+                    )
+                    self.assertTrue(r_alias.is_error)
+                    self.assertIn("'file_path' -> 'path'", r_alias.content[0].text)
+                    self.assertIn("'old_string' -> 'old_text'", r_alias.content[0].text)
 
         asyncio.run(_mcp_checks())
 
@@ -1498,6 +1515,132 @@ class TunnelAndDeploymentHardeningTests(unittest.TestCase):
                 active_tcfg={"provider": "vps-ws"},
             )
             self.assertEqual(w_clean, [])
+
+            # Pre-upgrade server without code_fingerprint in /healthz must warn (not stay silent!)
+            w_legacy_srv = harness_ctl._collect_code_drift_warnings(
+                8765,
+                log_dir,
+                health_json={"status": "ok", "version": "0.9.0"},
+                active_tcfg={"provider": "vps-ws"},
+                include_tunnel=False,
+            )
+            self.assertTrue(any("pre-upgrade code" in w for w in w_legacy_srv), w_legacy_srv)
+
+            # Stale tunnel_runner supervisor must be detected even while child is down (e.g. during backoff)
+            (log_dir / "tunnel-status.json").write_text(
+                json.dumps(
+                    {
+                        "runner_pid": os.getpid(),
+                        "child_pid": 999999,
+                        "state": "backoff",
+                        "code_fingerprint": fresh_t_fp,
+                        "supervisor_fingerprint": "stale_sup_fp",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            w_stale_sup = harness_ctl._collect_code_drift_warnings(
+                8765,
+                log_dir,
+                active_tcfg={"provider": "vps-ws"},
+                include_server=False,
+            )
+            self.assertTrue(any("tunnel_runner supervisor is running stale code" in w for w in w_stale_sup), w_stale_sup)
+
+            # _apply-update-reload must NOT treat a legacy server (empty code_fingerprint) as ready!
+            legacy_log_dir = base / "logs_legacy"
+            legacy_log_dir.mkdir()
+            with mock.patch.object(harness_ctl, "read_pid_status", return_value=(None, False)), mock.patch.object(
+                harness_ctl.time, "sleep", return_value=None
+            ), mock.patch.object(
+                harness_ctl, "fetch_json_or_status", return_value=(200, {"status": "ok", "version": "0.9.0"}, None)
+            ), mock.patch.object(
+                harness_ctl, "_run_step_logged", return_value=subprocess.CompletedProcess([], 0, stdout="ok", stderr="")
+            ):
+                # Shorten monotonic deadline by passing tiny wait_sec & ticking monotonic fast
+                t_ticks = iter([0.0, 0.0, 5.0, 20.0, 40.0])
+                with mock.patch.object(harness_ctl.time, "monotonic", side_effect=lambda: next(t_ticks, 100.0)):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        rc_legacy = harness_ctl.main(
+                            [
+                                "_apply-update-reload",
+                                "--mode",
+                                "sentinel",
+                                "--token",
+                                "tok_legacy",
+                                "--log-dir",
+                                str(legacy_log_dir),
+                                "--wait-sec",
+                                "10",
+                            ]
+                        )
+            self.assertEqual(rc_legacy, 1)
+            st_legacy = json.loads((legacy_log_dir / "update-reload-status.json").read_text(encoding="utf-8"))
+            self.assertFalse(st_legacy["health_ready"])
+
+            # Non-cgroup Linux scan must fall back to DEFAULT_ORPHAN_PATTERN (not return empty!)
+            with mock.patch.object(harness_ctl, "read_pid_status", return_value=(None, False)), mock.patch.object(
+                harness_ctl.os.path, "isdir", return_value=True
+            ), mock.patch.object(harness_ctl.os, "scandir", return_value=[]):
+                # Test direct selection path via patched _select_preexisting_orphan_groups argument inspection
+                seen_kwargs: dict = {}
+
+                def _spy_sel(*_a, **kw):
+                    seen_kwargs.update(kw)
+                    return []
+
+                with mock.patch.object(harness_ctl, "_select_preexisting_orphan_groups", side_effect=_spy_sel):
+                    harness_ctl._collect_preexisting_orphan_scan(log_dir, platform_override="linux")
+                self.assertFalse(seen_kwargs.get("cgroup_scoped"))
+                self.assertIsNotNone(seen_kwargs.get("pattern_re"))
+
+            # vps_relay_server PendingStream.drain() unblocks full queue immediately without deadlock
+            _, tunnel_runner, vps_relay_server, ws_relay_proto, _ = self._ra_modules()
+            ps = vps_relay_server.PendingStream(req_id="req_drain_test", queue=asyncio.Queue(maxsize=2))
+            ps.queue.put_nowait(("chunk", b"1"))
+            ps.queue.put_nowait(("chunk", b"2"))
+            self.assertTrue(ps.queue.full())
+            ps.drain()
+            self.assertTrue(ps.queue.empty())
+
+            # tunnel_runner._sleep_until_reload wakes immediately on sentinel touch
+            rel_f_test = log_dir / "sleep-reload.request"
+            with mock.patch.object(tunnel_runner, "RELOAD_FILE", rel_f_test):
+                stamp0 = tunnel_runner._file_stamp(rel_f_test)
+                rel_f_test.write_text("wake\n", encoding="utf-8")
+                self.assertTrue(tunnel_runner._sleep_until_reload(30.0, stamp0, poll_sec=0.05))
+
+            # AsyncWebSocket.abort() uses transport.abort() and recv_message preserves pre-set last_close_reason
+            async def _ws_abort_reason_check() -> tuple[bool, str]:
+                aborted_flag = {"called": False}
+
+                class _FakeTransport:
+                    def abort(self) -> None:
+                        aborted_flag["called"] = True
+
+                class _FakeWriter:
+                    transport = _FakeTransport()
+
+                    def get_extra_info(self, _k: str):
+                        return None
+
+                    def close(self) -> None:
+                        pass
+
+                class _FakeReader:
+                    async def readexactly(self, _n: int) -> bytes:
+                        raise asyncio.IncompleteReadError(b"", 2)
+
+                ws = ws_relay_proto.AsyncWebSocket(_FakeReader(), _FakeWriter(), is_client=True)
+                ws.last_close_reason = "heartbeat_write_failed(BrokenPipeError)"
+                ws.abort()
+                res = await ws.recv_message()
+                self.assertIsNone(res)
+                return aborted_flag["called"], ws.last_close_reason
+
+            t_aborted, kept_reason = asyncio.run(_ws_abort_reason_check())
+            self.assertTrue(t_aborted)
+            self.assertEqual(kept_reason, "heartbeat_write_failed(BrokenPipeError)")
 
             tun_f = base / "tunnel.json"
             rel_f = base / "relay.json"

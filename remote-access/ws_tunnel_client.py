@@ -96,6 +96,7 @@ class WsTunnelClient:
         self.recv_timeout_sec = recv_timeout_sec
         self.last_close_code: int | None = None
         self.last_close_text: str = ""
+        self.last_close_reason: str = ""
         self._active_reqs: dict[str, tuple[asyncio.Queue[bytes | None], asyncio.Task[None]]] = {}
 
     async def _probe_local_health(self) -> dict[str, Any]:
@@ -229,6 +230,11 @@ class WsTunnelClient:
                 pass
         finally:
             self._active_reqs.pop(req_id, None)
+            while True:
+                try:
+                    body_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             if local_writer is not None:
                 try:
                     local_writer.close()
@@ -266,6 +272,27 @@ class WsTunnelClient:
                     ws.abort()
                     return
 
+        async def _enqueue_body(rid: str, chunk: bytes | None) -> None:
+            rec = self._active_reqs.get(rid)
+            if rec is None:
+                return
+            q, task = rec
+            try:
+                q.put_nowait(chunk)
+                return
+            except asyncio.QueueFull:
+                pass
+            try:
+                await asyncio.wait_for(q.put(chunk), timeout=15.0)
+            except asyncio.TimeoutError:
+                self._active_reqs.pop(rid, None)
+                task.cancel()
+                while True:
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+
         hb_task = asyncio.create_task(_heartbeat())
         stop_waiter: asyncio.Task[bool] | None = (
             asyncio.create_task(stop_event.wait()) if stop_event is not None else None
@@ -279,13 +306,18 @@ class WsTunnelClient:
                 done, _ = await asyncio.wait(wait_set, return_when=asyncio.FIRST_COMPLETED)
                 if stop_waiter is not None and stop_waiter in done:
                     recv_task.cancel()
+                    try:
+                        await recv_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                     break
                 msg = recv_task.result()
                 if msg is None:
                     self.last_close_code = ws.last_close_code
                     self.last_close_text = ws.last_close_text
+                    self.last_close_reason = ws.last_close_reason or "eof"
                     print(
-                        f"RELAY_DISCONNECTED node={self.node_slug} reason={ws.last_close_reason or 'eof'}",
+                        f"RELAY_DISCONNECTED node={self.node_slug} reason={self.last_close_reason}",
                         flush=True,
                     )
                     break
@@ -312,13 +344,16 @@ class WsTunnelClient:
                         )
                         self._active_reqs[rid] = (q, task)
                     elif etype == "req_end":
-                        rec = self._active_reqs.get(rid)
-                        if rec is not None:
-                            await rec[0].put(None)
+                        await _enqueue_body(rid, None)
                     elif etype == "req_cancel":
                         rec = self._active_reqs.pop(rid, None)
                         if rec is not None:
                             rec[1].cancel()
+                            while True:
+                                try:
+                                    rec[0].get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
                     elif etype == "health_ping":
                         async def _reply_health(ping_id: str) -> None:
                             h = await self._probe_local_health()
@@ -334,13 +369,21 @@ class WsTunnelClient:
                     except ProtocolError:
                         continue
                     if kind == BIN_KIND_REQ_BODY:
-                        rec = self._active_reqs.get(rid)
-                        if rec is not None:
-                            await rec[0].put(data)
+                        await _enqueue_body(rid, data)
         finally:
+            if not self.last_close_reason and ws.last_close_reason:
+                self.last_close_reason = ws.last_close_reason
             hb_task.cancel()
+            try:
+                await hb_task
+            except (asyncio.CancelledError, Exception):
+                pass
             if stop_waiter is not None and not stop_waiter.done():
                 stop_waiter.cancel()
+                try:
+                    await stop_waiter
+                except (asyncio.CancelledError, Exception):
+                    pass
             for _, (_, t) in list(self._active_reqs.items()):
                 t.cancel()
             self._active_reqs.clear()
@@ -425,7 +468,7 @@ async def _main_async(args: argparse.Namespace) -> int:
             return EXIT_SUPERSEDED
         return EXIT_TRANSIENT
     except Exception as exc:
-        detail = str(exc) or "handshake or recv timeout"
+        detail = str(exc) or client.last_close_reason or "handshake or recv timeout"
         print(f"RELAY_ERROR: {type(exc).__name__}: {detail}", file=sys.stderr, flush=True)
         if getattr(exc, "status_code", None) in (401, 403):
             return EXIT_AUTH_FAILED

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from typing import Any
 
 PROCESS_TERMINATE = 0x0001
 PROCESS_SET_QUOTA = 0x0100
@@ -74,9 +75,15 @@ class _FILETIME(ctypes.Structure):
     _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
 
+_KERNEL32_CACHE: Any = None
+
+
 def _kernel32():
+    global _KERNEL32_CACHE
     if os.name != "nt":
         return None
+    if _KERNEL32_CACHE is not None:
+        return _KERNEL32_CACHE
     k = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
     k.CreateJobObjectW.restype = ctypes.c_void_p
     k.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
@@ -98,6 +105,9 @@ def _kernel32():
     k.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(_FILETIME)] * 4
     k.GetExitCodeProcess.restype = ctypes.c_int
     k.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k.WaitForSingleObject.restype = ctypes.c_uint32
+    k.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    _KERNEL32_CACHE = k
     return k
 
 
@@ -216,10 +226,13 @@ def pid_alive_verified(pid: int, expected_create_ft: int | None = None) -> bool:
     try:
         if expected_create_ft:
             ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
-            if k.GetProcessTimes(ctypes.c_void_p(int(ph)), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
-                cur_ft = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
-                if cur_ft != int(expected_create_ft):
-                    return False
+            if not k.GetProcessTimes(ctypes.c_void_p(int(ph)), ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                return False
+            cur_ft = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            if cur_ft != int(expected_create_ft):
+                return False
+        if hasattr(k, "WaitForSingleObject"):
+            return int(k.WaitForSingleObject(ctypes.c_void_p(int(ph)), 0)) == WAIT_TIMEOUT
         code = ctypes.c_uint32(0)
         if k.GetExitCodeProcess(ctypes.c_void_p(int(ph)), ctypes.byref(code)):
             return int(code.value) == STILL_ACTIVE

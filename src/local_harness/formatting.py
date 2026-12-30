@@ -520,8 +520,9 @@ def _fmt_execute_bash(res: dict[str, Any]) -> str:
         )
         out = res.get("output") or ""
         if res.get("surviving_process_group"):
+            grp_lbl = f"Process group pgid={res.get('pgid')}" if res.get("pgid") else "Child process tree"
             warn = (
-                f"[WARN] Process group pgid={res.get('pgid')} still running under task_id={res.get('task_id')}. "
+                f"[WARN] {grp_lbl} still running under task_id={res.get('task_id')}. "
                 "Use manage_task(action='kill', task_id=...) to stop it."
             )
             parts = [hdr, out, warn] if out else [hdr, warn]
@@ -576,7 +577,10 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
 
     if act == "status" or ("new_output" in res and "recent_output" in res):
         spill_tag = f" | full_log={res['full_output_log']}" if res.get("full_output_log") else ""
-        orphan_tag = f" | orphaned_group=pgid:{res.get('pgid')}" if res.get("orphaned_group") else ""
+        if res.get("orphaned_group"):
+            orphan_tag = f" | orphaned_group=pgid:{res.get('pgid')}" if res.get("pgid") else " | orphaned_group=true"
+        else:
+            orphan_tag = ""
         hdr = (
             f"[TASK {res.get('task_id')} | status={res.get('status')} | "
             f"exit_code={res.get('exit_code')} | shell={res.get('shell')} ({res.get('backend')}){spill_tag}{orphan_tag}]"

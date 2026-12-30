@@ -159,24 +159,7 @@ def _stop_child_proc(proc: subprocess.Popen[bytes], timeout: float = 5.0) -> Non
 def _cleanup() -> None:
     global _active_child
     if _active_child is not None and _active_child.poll() is None:
-        if os.name == "nt":
-            try:
-                subprocess.run(
-                    ["taskkill", "/PID", str(_active_child.pid), "/T", "/F"],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                )
-            except Exception:
-                pass
-        try:
-            _active_child.terminate()
-            _active_child.wait(timeout=3)
-        except Exception:
-            try:
-                _active_child.kill()
-            except Exception:
-                pass
+        _stop_child_proc(_active_child, timeout=3.0)
     remove_pid(CHILD_PID_FILE)
     remove_pid(PID_FILE)
 
@@ -323,7 +306,12 @@ def main() -> int:
         write_log(
             f"Server exited with code {code} after {uptime_s:.1f}s; restarting in 3s"
         )
-        time.sleep(3)
+        sleep_end = time.monotonic() + 3.0
+        while time.monotonic() < sleep_end:
+            if _file_stamp(RELOAD_FILE) != initial_reload_stamp:
+                write_log("Reload sentinel detected during backoff; restarting immediately")
+                break
+            time.sleep(0.5)
 
 
 if __name__ == "__main__":

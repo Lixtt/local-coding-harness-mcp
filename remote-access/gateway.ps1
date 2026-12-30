@@ -244,11 +244,12 @@ if ($Action -eq 'Restart') {
     Start-Sleep -Seconds 2
     Remove-Item -LiteralPath $UrlFile -Force -ErrorAction SilentlyContinue
     Start-ScheduledTask -TaskName $ServerTask
-    if ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile)) {
+    $HasTunnelTask = $null -ne (Get-ScheduledTask -TaskName $TunnelTask -ErrorAction SilentlyContinue)
+    if ($HasTunnelTask -and ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile))) {
         Start-ScheduledTask -TaskName $TunnelTask
         Write-Host "Started '$ServerTask' and '$TunnelTask'."
     } else {
-        Write-Host "Started '$ServerTask' (local-only mode; no tunnel.json or relay.json configured)." -ForegroundColor Yellow
+        Write-Host "Started '$ServerTask' (local-only mode or tunnel task not installed)." -ForegroundColor Yellow
     }
     Start-Sleep -Seconds 2
 }
@@ -263,7 +264,8 @@ if ($Action -eq 'Stop') {
 if ($Action -eq 'Start') {
     Remove-ResidualLegacyTasksIfMigrated
     Start-ScheduledTask -TaskName $ServerTask
-    if ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile)) {
+    $HasTunnelTask = $null -ne (Get-ScheduledTask -TaskName $TunnelTask -ErrorAction SilentlyContinue)
+    if ($HasTunnelTask -and ((Test-Path -LiteralPath $TunnelFile) -or (Test-Path -LiteralPath $RelayFile))) {
         Start-ScheduledTask -TaskName $TunnelTask
         Write-Host "Started '$ServerTask' and '$TunnelTask'."
     } else {

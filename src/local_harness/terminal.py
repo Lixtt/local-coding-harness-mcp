@@ -155,13 +155,13 @@ class BackgroundTask:
             truncated = self._truncated_head_bytes
 
         if raw_len > head_chars * 4 + tail_chars * 4 + 32_768 and max_chars > 0:
-            head_raw_len = head_chars * 2 + 4_096
+            head_raw_len = head_chars * 4 + 8_192
             tail_raw_len = tail_chars * 4 + 16_384
             with self._lock:
                 head_raw = bytes(self._chunks[:head_raw_len])
                 tail_raw = bytes(self._chunks[-tail_raw_len:]) if tail_raw_len < raw_len else bytes(self._chunks)
             nl_pos = tail_raw.find(b"\n")
-            if 0 <= nl_pos < len(tail_raw) - 1:
+            if 0 <= nl_pos < len(tail_raw) - tail_chars:
                 tail_raw = tail_raw[nl_pos + 1 :]
             head_txt = head_raw.decode("utf-8", errors="replace")
             tail_txt = tail_raw.decode("utf-8", errors="replace")

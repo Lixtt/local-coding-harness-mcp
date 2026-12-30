@@ -164,6 +164,15 @@ class TokenRegistry:
 class PendingStream:
     req_id: str
     queue: asyncio.Queue[tuple[str, Any]] = field(default_factory=lambda: asyncio.Queue(maxsize=128))
+    cancelled: bool = False
+
+    def drain(self) -> None:
+        """Drain queued items so any producer blocked on a full queue unblocks immediately."""
+        while True:
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
 
 
 @dataclass
@@ -456,6 +465,36 @@ class VpsRelayServer:
         asyncio.create_task(self._node_read_loop(session))
         return True
 
+    async def _enqueue_stream_event(
+        self,
+        session: NodeSession,
+        ps: PendingStream,
+        item: tuple[str, Any],
+    ) -> None:
+        """Enqueue a response event without ever letting one stalled HTTP client deadlock the WS loop."""
+        if ps.cancelled:
+            return
+        try:
+            ps.queue.put_nowait(item)
+            return
+        except asyncio.QueueFull:
+            pass
+        try:
+            await asyncio.wait_for(ps.queue.put(item), timeout=15.0)
+        except asyncio.TimeoutError:
+            ps.cancelled = True
+            session.streams.pop(ps.req_id, None)
+            ps.drain()
+            try:
+                ps.queue.put_nowait(("err", (504, "Downstream client stalled reading stream")))
+            except asyncio.QueueFull:
+                pass
+            if not session.closed:
+                try:
+                    await session.ws.send_json({"t": "req_cancel", "id": ps.req_id})
+                except Exception:
+                    pass
+
     async def _node_read_loop(self, session: NodeSession) -> None:
         try:
             while not session.closed:
@@ -483,7 +522,9 @@ class VpsRelayServer:
                     if ps is None:
                         continue
                     if etype == "res_start":
-                        await ps.queue.put(
+                        await self._enqueue_stream_event(
+                            session,
+                            ps,
                             (
                                 "start",
                                 (
@@ -491,13 +532,15 @@ class VpsRelayServer:
                                     str(evt.get("reason", "OK")),
                                     evt.get("headers") or [],
                                 ),
-                            )
+                            ),
                         )
                     elif etype == "res_end":
-                        await ps.queue.put(("end", None))
+                        await self._enqueue_stream_event(session, ps, ("end", None))
                     elif etype == "res_err":
-                        await ps.queue.put(
-                            ("err", (int(evt.get("status", 502)), str(evt.get("message", "Bad Gateway"))))
+                        await self._enqueue_stream_event(
+                            session,
+                            ps,
+                            ("err", (int(evt.get("status", 502)), str(evt.get("message", "Bad Gateway")))),
                         )
                 elif opcode == OP_BINARY:
                     try:
@@ -507,7 +550,7 @@ class VpsRelayServer:
                     if kind == BIN_KIND_RES_CHUNK:
                         ps = session.streams.get(rid)
                         if ps is not None:
-                            await ps.queue.put(("chunk", data))
+                            await self._enqueue_stream_event(session, ps, ("chunk", data))
         except Exception as exc:
             self._log(f"Node '{session.node_slug}' loop ended: {type(exc).__name__}: {exc}")
         finally:
@@ -677,7 +720,9 @@ class VpsRelayServer:
                 except Exception:
                     pass
         finally:
+            ps.cancelled = True
             sess.streams.pop(req_id, None)
+            ps.drain()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
