@@ -132,7 +132,7 @@ def is_pid_alive(pid: int) -> bool:
             proc = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=3,
                 check=False,
             )

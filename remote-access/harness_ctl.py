@@ -215,7 +215,7 @@ def is_pid_alive(pid: int) -> bool:
             proc = subprocess.run(
                 ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=4,
                 check=False,
             )
@@ -1201,7 +1201,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             pg = subprocess.run(
                 ["pgrep", "-f", "harness_server.py.*--transport stdio"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=2,
                 check=False,
             )
@@ -1866,16 +1866,16 @@ def _restart_local_http_service_if_active() -> str | None:
     if sys.platform == "darwin" and shutil.which("launchctl"):
         uid = os.getuid()
         lbl = f"gui/{uid}/com.local.coding-harness-mcp"
-        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, check=False)
+        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, errors="replace", check=False)
         if chk.returncode == 0:
-            rk = subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, check=False)
+            rk = subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, errors="replace", check=False)
             if rk.returncode == 0:
                 return f"restarted macOS LaunchAgent ({lbl})"
     elif os.name != "nt" and shutil.which("systemctl"):
         chk = subprocess.run(
             ["systemctl", "--user", "is-active", "local-harness-mcp.service"],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             check=False,
         )
         if chk.returncode == 0 and chk.stdout.strip() == "active":
@@ -1892,7 +1892,7 @@ def _restart_local_http_service_if_active() -> str | None:
                         "local-harness-mcp.service",
                     ],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     check=False,
                 )
                 return "scheduled 1s hot-reload of systemd local-harness-mcp.service"
@@ -2826,9 +2826,9 @@ def _restart_local_relay_service_if_installed() -> str | None:
     if sys.platform == "darwin" and shutil.which("launchctl"):
         uid = os.getuid()
         lbl = f"gui/{uid}/com.local.harness-relay"
-        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, check=False)
+        chk = subprocess.run(["launchctl", "print", lbl], capture_output=True, text=True, errors="replace", check=False)
         if chk.returncode == 0:
-            subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, check=False)
+            subprocess.run(["launchctl", "kickstart", "-k", lbl], capture_output=True, text=True, errors="replace", check=False)
             return f"restarted macOS LaunchAgent ({lbl})"
     elif os.name == "nt":
         chk = subprocess.run(
@@ -2849,7 +2849,7 @@ def _restart_local_relay_service_if_installed() -> str | None:
         chk = subprocess.run(
             ["systemctl", "--user", "list-unit-files", "local-harness-relay.service"],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             check=False,
         )
         if "local-harness-relay.service" in (chk.stdout or ""):
@@ -3632,7 +3632,7 @@ def _detect_reload_mode(os_name: str | None = None) -> str:
                         "Get-ScheduledTask -TaskName LocalCodingHarnessServer -ErrorAction Stop | Out-Null",
                     ],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=8,
                     check=False,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -3648,7 +3648,7 @@ def _detect_reload_mode(os_name: str | None = None) -> str:
             chk = subprocess.run(
                 ["launchctl", "print", f"gui/{uid}/com.local.coding-harness-mcp"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -3662,7 +3662,7 @@ def _detect_reload_mode(os_name: str | None = None) -> str:
             chk = subprocess.run(
                 ["systemctl", "--user", "is-active", "local-harness-mcp.service"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=4,
                 check=False,
             )
@@ -3695,7 +3695,7 @@ def _schedule_windows_reload_task(task_name: str, cmd: list[str]) -> bool:
         r = subprocess.run(
             [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", b64],
             capture_output=True,
-            text=True,
+            text=True, errors="replace",
             timeout=30,
             check=False,
             **kw,
@@ -3871,7 +3871,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                     *cmd,
                 ],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=20,
                 check=False,
             )
@@ -3961,14 +3961,14 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
             chk_act = subprocess.run(
                 ["systemctl", "--user", "is-active", "local-harness-relay.service"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=10,
                 check=False,
             )
             chk_en = subprocess.run(
                 ["systemctl", "--user", "is-enabled", "local-harness-relay.service"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=10,
                 check=False,
             )
@@ -3979,7 +3979,7 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
             p = subprocess.run(
                 ["systemctl", "--user", "restart", *units],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=60,
                 check=False,
             )
@@ -4013,7 +4013,7 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
             chk = subprocess.run(
                 ["launchctl", "print", f"gui/{uid}/com.local.harness-relay"],
                 capture_output=True,
-                text=True,
+                text=True, errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -4024,7 +4024,7 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
                 p = subprocess.run(
                     ["launchctl", "kickstart", "-k", lbl],
                     capture_output=True,
-                    text=True,
+                    text=True, errors="replace",
                     timeout=30,
                     check=False,
                 )

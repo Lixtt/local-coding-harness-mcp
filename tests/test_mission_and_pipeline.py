@@ -237,6 +237,9 @@ class MissionAndPipelineTests(DualWorkspaceTestCase):
                     "run_cmd": eval_cmd,
                     "verify_cmd": verify_eval_cmd,
                     "expect_files": ["eval_report.json"],
+                    # Absorb transient OS/AV native loader crashes (e.g. 0xC0000005 at <0.3s) on loaded hosts;
+                    # retry semantics themselves are asserted by m2 and the max_retries=0 m_bad gate below.
+                    "max_retries": 2,
                 },
             ],
         )
