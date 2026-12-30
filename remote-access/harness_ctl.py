@@ -4001,12 +4001,14 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=90,
                 check=False,
             )
             svc_rc = p.returncode
         elif mode == "launchd":
-            uid = os.getuid()
+            uid = os.getuid() if hasattr(os, "getuid") else 0
             labels = [f"gui/{uid}/com.local.coding-harness-mcp"]
             chk = subprocess.run(
                 ["launchctl", "print", f"gui/{uid}/com.local.harness-relay"],
@@ -4329,7 +4331,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--ssh-target", help="VPS SSH target for `--with-relay` (user@ip or alias)")
     p_upd.add_argument("--local-only", action="store_true", help="run only local checks in post-reload doctor")
     p_upd.add_argument("--no-wait", action="store_true", help="return immediately after scheduling the detached reload")
-    p_upd.add_argument("--wait-sec", type=float, default=30.0, help="post-restart health readiness budget in seconds (default: 30)")
+    p_upd.add_argument("--wait-sec", type=float, default=60.0, help="post-restart health readiness budget in seconds (default: 60)")
 
     p_iur = sub.add_parser("_apply-update-reload", parents=[common], help=argparse.SUPPRESS)
     p_iur.add_argument("--mode", choices=("systemd", "win_task", "launchd", "sentinel"), required=True)
@@ -4337,7 +4339,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_iur.add_argument("--token", required=True)
     p_iur.add_argument("--local-only", action="store_true")
     p_iur.add_argument("--clean-orphans", action="store_true")
-    p_iur.add_argument("--wait-sec", type=float, default=30.0)
+    p_iur.add_argument("--wait-sec", type=float, default=60.0)
 
     p_co = sub.add_parser(
         "cleanup-orphans",

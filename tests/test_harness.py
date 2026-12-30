@@ -46,7 +46,12 @@ class CrossPlatformHarnessTests(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
-        self.tmp.cleanup()
+        from tests._helpers import cleanup_engine_processes, cleanup_temp_dir
+
+        cleanup_engine_processes(self.engine)
+        for eng in getattr(self, "_extra_engines", []):
+            cleanup_engine_processes(eng)
+        cleanup_temp_dir(self.tmp)
 
     def test_01_init_and_runtime_metadata(self) -> None:
         info = self.engine.harness_init()
@@ -214,10 +219,28 @@ class CrossPlatformHarnessTests(unittest.TestCase):
                 default_mode="code_writer",
                 prefer_pipe_backend=prefer_pipe,
             )
+            self._extra_engines = getattr(self, "_extra_engines", []) + [eng]
             task_ids: list[str] = []
             try:
                 py_exe = f'& "{sys.executable}"' if eng.is_windows else f'"{sys.executable}"'
-                sync_res = eng.execute_bash(f"{py_exe} -c \"print('UTF8_测试_' + str(6*7))\"")
+                sync_res = eng.execute_bash(
+                    f"{py_exe} -c \"print('UTF8_测试_' + str(6*7))\"",
+                    wait_ms_before_async=12_000,
+                )
+                if sync_res.get("task_id"):
+                    task_ids.append(sync_res["task_id"])
+                if sync_res["status"] != "completed":
+                    st_sync: dict[str, object] = {}
+                    deadline = time.monotonic() + 25.0
+                    while time.monotonic() < deadline:
+                        st_sync = eng.manage_task("status", task_id=sync_res["task_id"], max_output_chars=4000)
+                        if st_sync["status"] != "running":
+                            break
+                        time.sleep(0.1)
+                    sync_res = {
+                        "status": st_sync.get("status"),
+                        "output": st_sync.get("recent_output") or "",
+                    }
                 self.assertEqual(sync_res["status"], "completed")
                 self.assertIn("UTF8_测试_42", sync_res["output"])
 

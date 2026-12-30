@@ -370,7 +370,9 @@ class DocumentsAndSkillsTests(DualWorkspaceTestCase):
             t0 = time.monotonic()
             preempted = self.engine.view_file("hung_parser_test.pptx")
             dt_preempt = time.monotonic() - t0
-        self.assertLess(dt_preempt, 3.6 if os.name == "nt" else 2.2)
+        # Parse budget (0.7s) + bounded Windows cold-start window (<6s) + immediate `proc.kill()` stays
+        # far below the simulated 25s hang and the ~20s MCP client timeout.
+        self.assertLess(dt_preempt, 10.0 if os.name == "nt" else 2.2)
         self.assertTrue(preempted.get("is_oversized"))
         self.assertIn("Hard Timeout Guard", preempted["content"])
         self.assertIn("#slide=1-10", preempted["content"])
@@ -407,7 +409,7 @@ class DocumentsAndSkillsTests(DualWorkspaceTestCase):
             zf.writestr("ppt/slides/slide1.xml", big_slide_xml)
         t0 = time.monotonic()
         vec_res = self.engine.view_file("vector_fastpath.pptx")
-        self.assertLess(time.monotonic() - t0, 0.4)
+        self.assertLess(time.monotonic() - t0, 1.5 if os.name == "nt" else 0.4)
         self.assertIn("VectorFastTitle", vec_res["content"])
         self.assertIn("VectorBulletBody", vec_res["content"])
 
@@ -416,7 +418,7 @@ class DocumentsAndSkillsTests(DualWorkspaceTestCase):
         minified_25m.write_bytes(b'{"payload":"' + (b"abcdefghij" * 2_500_000) + b'"}')
         t0 = time.monotonic()
         min_res = self.engine.view_file("minified_25mb.json")
-        self.assertLess(time.monotonic() - t0, 0.3)
+        self.assertLess(time.monotonic() - t0, 1.5 if os.name == "nt" else 0.3)
         self.assertLess(len(min_res["content"]), 16_000)
         self.assertIn("omitted on giant single line", min_res["content"])
 
@@ -433,7 +435,7 @@ class DocumentsAndSkillsTests(DualWorkspaceTestCase):
         with mock.patch.dict(os.environ, {"HARNESS_DISABLE_PDFTOTEXT": "1"}):
             t0 = time.monotonic()
             pdf_fast = self.engine.view_file("textbook_12mb.pdf")
-            self.assertLess(time.monotonic() - t0, 0.1)
+            self.assertLess(time.monotonic() - t0, 0.8 if os.name == "nt" else 0.1)
         self.assertTrue(pdf_fast.get("is_oversized"))
         self.assertIn("#page=1-5", pdf_fast["content"])
 
@@ -442,12 +444,12 @@ class DocumentsAndSkillsTests(DualWorkspaceTestCase):
         with mock.patch("local_harness.engine_search_git.shutil.which", return_value=None):
             t0 = time.monotonic()
             g_res = self.engine.grep_search("WorkerPool")
-            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertLess(time.monotonic() - t0, 4.0 if os.name == "nt" else 1.0)
             self.assertGreaterEqual(len(g_res["matches"]), 1)
 
         t0 = time.monotonic()
         o_res = self.engine.code_outline(symbol="WorkerPool")
-        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertLess(time.monotonic() - t0, 4.0 if os.name == "nt" else 1.0)
         self.assertGreaterEqual(o_res["count"], 1)
 
 

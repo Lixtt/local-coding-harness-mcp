@@ -68,7 +68,10 @@ class CoreFsTerminalAndSecurityTests(unittest.TestCase):
         )
 
     def tearDown(self) -> None:
-        self.tmp.cleanup()
+        from tests._helpers import cleanup_engine_processes, cleanup_temp_dir
+
+        cleanup_engine_processes(self.engine)
+        cleanup_temp_dir(self.tmp)
 
     def test_read_files_batch_and_edit_lock_registration(self) -> None:
         batch = self.engine.read_files(
@@ -706,7 +709,21 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         res_exec = self.engine.execute_bash(
             f'{py_exe} -c "for i in range(600): print(f\'LINE_{{i:04d}}_PAYLOAD_DATA\')"',
             max_output_chars=2500,
+            wait_ms_before_async=12_000,
         )
+        if res_exec["status"] != "completed":
+            tid = res_exec["task_id"]
+            for _ in range(4):
+                w = self.engine.manage_task("wait", task_id=tid, timeout_ms=12_000)
+                if not w["still_running"]:
+                    break
+            st_done = self.engine.manage_task("status", task_id=tid, max_output_chars=2500)
+            res_exec = {
+                "status": st_done["status"],
+                "output": st_done["recent_output"],
+            }
+            if st_done.get("full_output_log"):
+                res_exec["full_output_log"] = st_done["full_output_log"]
         self.assertEqual(res_exec["status"], "completed")
         self.assertIn("LINE_0000_PAYLOAD_DATA", res_exec["output"])
         self.assertIn("LINE_0599_PAYLOAD_DATA", res_exec["output"])
@@ -799,14 +816,19 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         # 3. `manage_task(action="status")` bounds huge `new_output` bursts (anti-context-bomb)
         py_exe = f'& "{sys.executable}"' if self.engine.is_windows else f'"{sys.executable}"'
         bg = self.engine.execute_bash(
-            f'{py_exe} -c "import time; time.sleep(0.3); print(\'X\' * 15000); time.sleep(1.5)"',
+            f'{py_exe} -c "import time; time.sleep(0.3); print(\'X\' * 15000); time.sleep(30)"',
             wait_ms_before_async=100,
         )
         self.assertEqual(bg["status"], "running")
         tid = bg["task_id"]
         try:
-            time.sleep(0.7)
-            st = self.engine.manage_task("status", task_id=tid, max_output_chars=2400)
+            deadline = time.monotonic() + 25.0
+            st: dict[str, object] = {}
+            while time.monotonic() < deadline:
+                time.sleep(0.2)
+                st = self.engine.manage_task("status", task_id=tid, max_output_chars=2400)
+                if "omitted" in st["new_output"] or st["status"] != "running":
+                    break
             self.assertLess(len(st["new_output"]), 3200)
             self.assertIn("omitted", st["new_output"])
             self.assertTrue(st.get("full_output_log"))

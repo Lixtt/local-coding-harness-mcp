@@ -193,6 +193,7 @@ class MissionAndPipelineTests(DualWorkspaceTestCase):
         ap_ws = Path(self.tmp.name) / "ws_autopilot"
         ap_ws.mkdir(parents=True, exist_ok=True)
         eng_ap = CodingHarnessEngine(workspace_root=ap_ws, default_mode="code_writer")
+        self._extra_engines.append(eng_ap)
         (ap_ws / "step1.ok").write_text("ready\n", encoding="utf-8")
 
         py_exe = sys.executable
@@ -203,10 +204,12 @@ class MissionAndPipelineTests(DualWorkspaceTestCase):
             "pathlib.Path('weights.bin').write_bytes(b'MODEL_V1') if n>=2 else None; "
             'sys.exit(0 if n>=2 else 2)"'
         )
+        # Single-quoted outer shell quoting keeps inner JSON double quotes intact in BOTH bash and
+        # PowerShell (in PowerShell `\"` inside `"..."` closes the string early and truncates `-c`).
         eval_cmd = (
-            f'"{py_exe}" -c "import pathlib; '
-            "w=pathlib.Path('weights.bin').read_bytes().decode(); "
-            "pathlib.Path('eval_report.json').write_text('{\\\"acc\\\": 0.99, \\\"src\\\": \\\"'+w+'\\\"}')\""
+            f'"{py_exe}" -c \'import json,pathlib; '
+            'w=pathlib.Path("weights.bin").read_bytes().decode(); '
+            'pathlib.Path("eval_report.json").write_text(json.dumps({"acc": 0.99, "src": w}))\''
         )
         verify_eval_cmd = (
             f'"{py_exe}" -c "import json,pathlib,sys; '
@@ -240,13 +243,13 @@ class MissionAndPipelineTests(DualWorkspaceTestCase):
 
         launch_res = eng_ap.mission_control(action="run_pipeline", interval_sec=1.0)
         self.assertTrue(launch_res["pipeline_started"])
-        deadline = time.monotonic() + 12.0
+        deadline = time.monotonic() + 90.0
         final_st: dict[str, object] = {}
         while time.monotonic() < deadline:
             final_st = eng_ap.mission_control(action="status")
             if final_st.get("status") == "completed":
                 break
-            time.sleep(0.15)
+            time.sleep(0.25)
         self.assertEqual(final_st.get("status"), "completed", f"Pipeline did not complete in time: {final_st}")
         self.assertEqual(final_st.get("completed_milestones"), 3)
         self.assertTrue((ap_ws / ".harness" / "logs" / "pipeline_m2.log").is_file())

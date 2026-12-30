@@ -6,9 +6,10 @@ to inspect PDF and OpenXML Office documents without adding extra MCP tools — w
 MCP client hard timeouts (`MCPError code=4`) mathematically impossible:
 1. Pre-`open()` `os.stat()` fast thresholds: oversized PDFs (>10 MB without `#page=` when C++
    `pdftotext` is absent) return `<1ms` metadata + pagination recipes instead of stalling in Python.
-2. Hard OS-killed subprocess sandbox (`--worker-json` + process-group `SIGKILL` at `<=2.8s` default
-   via `HARNESS_DOC_TIMEOUT_SEC`) for any document >512 KB, preempting even uninterruptible single-page
-   `pypdf` XRef/vector stalls, `zlib` bombs, or blocked filesystem reads.
+2. Hard OS-killed subprocess sandbox (`--worker-json` + process-group kill at `<=2.8s` default parse
+   budget via `HARNESS_DOC_TIMEOUT_SEC`, after a bounded cold-start readiness window) for any document
+   >512 KB, preempting even uninterruptible single-page `pypdf` XRef/vector stalls, `zlib` bombs, or
+   blocked filesystem reads.
 3. Demand-driven early stopping (`target_end_line`), zero-geometry PPTX XML walking + C-regex fast
    path for vector-heavy slides, streaming `ET.iterparse` for large XLSX/DOCX, and Tier-1 C++
    `pdftotext` execution before pure-Python `pypdf`.
@@ -17,18 +18,14 @@ MCP client hard timeouts (`MCPError code=4`) mathematically impossible:
 from __future__ import annotations
 
 from collections import OrderedDict
-import html
 import io
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
-import shutil
 import signal
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -366,6 +363,8 @@ def _find_pptx_slide_title(sp_tree: ET.Element) -> str | None:
 
 def _extract_vector_heavy_slide_fast(xml_bytes: bytes) -> list[str]:
     """C-regex text extractor for >384 KiB vector-art slide XMLs (<2ms vs 500ms+ DOM construction)."""
+    import html
+
     out_lines: list[str] = []
     for tx_m in _TXBODY_BLOCK_RE.finditer(xml_bytes):
         tx_block = tx_m.group(1)
@@ -1067,6 +1066,9 @@ def _try_pdftotext_fast(
     large_size_bytes: int | None,
 ) -> dict[str, Any] | None:
     """Native C++ `pdftotext` (`poppler-utils`) fast path: 50x-150x faster than pure-Python `pypdf`."""
+    import shutil
+    import subprocess
+
     pdftotext_bin = shutil.which("pdftotext")
     if not pdftotext_bin:
         return None
@@ -1446,24 +1448,38 @@ def _parse_local_document_direct(
     raise ValueError(f"Unsupported document extension: {ext}")
 
 
-def _kill_worker_tree(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
+def _kill_worker_tree(proc: Any) -> None:
+    import subprocess
+
     if os.name == "nt":
+        # Fast path: terminate the direct worker handle in-process (no extra `taskkill.exe` spawn,
+        # which can itself take seconds on Windows Defender-monitored hosts).
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.communicate(timeout=0.5)
+            return
+        except Exception:
+            pass
+        # Fallback: a surviving grandchild (e.g. `pdftotext`) still holds stdout/stderr open.
         try:
             subprocess.run(
                 ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                 capture_output=True,
-                timeout=2.0,
+                timeout=3.0,
                 check=False,
             )
         except Exception:
             pass
         try:
-            proc.kill()
+            proc.communicate(timeout=0.5)
         except Exception:
             pass
-    else:
+        return
+    if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except Exception:
@@ -1491,10 +1507,12 @@ def _run_document_worker_subprocess(
     Execute document parsing in an isolated child process with a hard OS-level `SIGKILL`
     wall-clock deadline, guaranteeing 100% preemption of stalled `pypdf`, `zlib`, or I/O calls.
     """
-    src_root = str(Path(__file__).resolve().parent.parent)
+    import subprocess
+
     child_env = os.environ.copy()
-    existing_pp = child_env.get("PYTHONPATH", "")
-    child_env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    # Avoid shared/redirected bytecode cache contention and `.pyc` write scans in short-lived workers.
+    child_env.pop("PYTHONPYCACHEPREFIX", None)
+    child_env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     req_payload = json.dumps(
         {
@@ -1507,11 +1525,17 @@ def _run_document_worker_subprocess(
         }
     ).encode("utf-8")
 
-    # Skip site-packages startup (`-S`) for stdlib-only OpenXML formats (`.pptx`/`.docx`/`.xlsx`) -> ~10ms spawn!
-    py_args = [sys.executable]
+    # Run `documents.py` directly by file path (never `-m local_harness.documents`, which executes the
+    # package `__init__.py` and imports the entire engine/MCP stack before parsing even starts).
+    # Also skip site-packages (`-S`) for stdlib-only OpenXML formats.
+    py_exe = sys.executable
+    py_args = [py_exe]
     if ext in (".pptx", ".docx", ".xlsx"):
+        # Stdlib-only `-S` worker does not need venv site-packages; bypass the Windows venv launcher
+        # shim (which spawns a second python process) via the base interpreter for faster startup.
+        py_args[0] = str(getattr(sys, "_base_executable", "") or sys.executable)
         py_args.append("-S")
-    py_args.extend(["-m", "local_harness.documents", "--worker-json"])
+    py_args.extend([str(Path(__file__).resolve()), "--worker-json"])
 
     popen_kw: dict[str, Any] = {
         "stdin": subprocess.PIPE,
@@ -1525,8 +1549,30 @@ def _run_document_worker_subprocess(
         popen_kw["start_new_session"] = True
 
     hard_kill_sec = max(0.4, budget_sec + 0.45)
+    # Startup grace is tracked separately from the parse budget so slow OS/Python cold starts
+    # (AV/EDR module scanning) never consume the parse budget before the worker begins reading input.
+    # Total wall-clock stays strictly bounded (`startup_timeout` + `hard_kill_sec`), well under MCP timeouts.
+    startup_timeout = (max(6.0, budget_sec + 3.0) if os.name == "nt" else max(0.8, budget_sec))
     proc = subprocess.Popen(py_args, **popen_kw)
     try:
+        import queue
+
+        ready_q: queue.Queue[bytes] = queue.Queue(maxsize=1)
+
+        def _read_ready_line() -> None:
+            try:
+                line = proc.stderr.readline() if proc.stderr is not None else b""
+            except Exception:
+                line = b""
+            ready_q.put(line)
+
+        threading.Thread(target=_read_ready_line, daemon=True).start()
+        try:
+            ready_q.get(timeout=startup_timeout)
+        except queue.Empty:
+            _kill_worker_tree(proc)
+            return _build_oversized_doc_notice(ext, size_b, rel_hint, timed_out_sec=budget_sec)
+
         out_b, err_b = proc.communicate(input=req_payload, timeout=hard_kill_sec)
     except subprocess.TimeoutExpired:
         _kill_worker_tree(proc)
@@ -1617,8 +1663,10 @@ def render_document_file(
 
     # Pre-open `<1ms` size guardrails:
     # 1. PDF > 10 MB WITHOUT `#page=N-M` when native C++ `pdftotext` is unavailable -> instant `<1ms` card!
-    has_pdftotext = shutil.which("pdftotext") is not None and os.environ.get("HARNESS_DISABLE_PDFTOTEXT") != "1"
     if ext == ".pdf":
+        import shutil
+
+        has_pdftotext = shutil.which("pdftotext") is not None and os.environ.get("HARNESS_DISABLE_PDFTOTEXT") != "1"
         if size_b > min(MAX_PDF_SLICE_HARD_CAP_BYTES, MAX_PDF_FAST_PREVIEW_BYTES):
             return _build_oversized_doc_notice(ext, size_b, disp_name)
         if unit_spec is None and size_b > MAX_PDF_AUTO_PARSE_BYTES and not has_pdftotext:
@@ -1797,6 +1845,10 @@ def render_document_view(
 
 
 def _worker_cli_main() -> int:
+    # Signal readiness on stderr AFTER module imports are complete and BEFORE blocking on stdin JSON.
+    # Parent consumes exactly this single line from `proc.stderr` before `proc.communicate(...)`.
+    sys.stderr.buffer.write(b"HARNESS_WORKER_READY\n")
+    sys.stderr.buffer.flush()
     raw_in = sys.stdin.buffer.read()
     req = json.loads(raw_in.decode("utf-8"))
     if os.environ.get("_HARNESS_TEST_WORKER_SLEEP_SEC"):

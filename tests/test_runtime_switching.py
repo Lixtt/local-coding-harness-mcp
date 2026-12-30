@@ -26,7 +26,10 @@ class RuntimeSwitchingTests(unittest.TestCase):
         self.engine = CodingHarnessEngine(workspace_root=self.root_a, default_mode="code_writer")
 
     def tearDown(self) -> None:
-        self.tmp.cleanup()
+        from tests._helpers import cleanup_engine_processes, cleanup_temp_dir
+
+        cleanup_engine_processes(self.engine)
+        cleanup_temp_dir(self.tmp)
 
     def test_switch_mode_and_workspace(self) -> None:
         result = self.engine.switch_mode("architect")

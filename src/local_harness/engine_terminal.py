@@ -1495,9 +1495,35 @@ class TerminalAndTaskMixin:
             else:
                 raise HarnessError("Stdin channel is closed for this task.")
 
-            time.sleep(0.25)
+            # Bounded output-settle window: return early once output goes quiet (instead of a fixed
+            # sleep that misses slow-spawning shells/interpreters and drops the echoed response).
+            t0_in = time.monotonic()
+            max_in_wait = 5.0 if self.is_windows else 2.0
+            quiet_sec = 0.15
+            last_out_at: float | None = None
+            out_chunks: list[str] = []
+            initial_out = task.read_new_output(strip_ansi=strip_ansi)
+            if initial_out:
+                out_chunks.append(initial_out)
+                last_out_at = time.monotonic()
+            while True:
+                now = time.monotonic()
+                if task.poll() is not None:
+                    tail_out = task.read_new_output(strip_ansi=strip_ansi)
+                    if tail_out:
+                        out_chunks.append(tail_out)
+                    break
+                if last_out_at is not None and (now - last_out_at) >= quiet_sec:
+                    break
+                if (now - t0_in) >= max_in_wait:
+                    break
+                time.sleep(0.04)
+                chunk_out = task.read_new_output(strip_ansi=strip_ansi)
+                if chunk_out:
+                    out_chunks.append(chunk_out)
+                    last_out_at = time.monotonic()
             rc = task.poll()
-            new_out = task.read_new_output(strip_ansi=strip_ansi)
+            new_out = "".join(out_chunks)
             self._audit(
                 "manage_task_input",
                 {"task_id": task_id, "control_key": control_key, "bytes": len(payload)},

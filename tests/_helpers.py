@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
+
+# Isolate tests from ambient git command-config injection (e.g. IDE shells exporting
+# `GIT_CONFIG_COUNT` with empty values that `cmd.exe` strips from child env blocks).
+for _env_k in list(os.environ):
+    if _env_k.startswith("GIT_CONFIG_") or _env_k in ("GIT_DIR", "GIT_WORK_TREE"):
+        os.environ.pop(_env_k, None)
+os.environ.setdefault("GIT_TERMINAL_PROMPT", "0")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -89,6 +98,55 @@ class DualWorkspaceTestCase(unittest.TestCase):
             default_mode="code_writer",
             node_name="test-harness-node",
         )
+        self._extra_engines: list[CodingHarnessEngine] = []
+
+    def _cleanup_engine_children(self, eng: CodingHarnessEngine) -> None:
+        cleanup_engine_processes(eng)
 
     def tearDown(self) -> None:
-        self.tmp.cleanup()
+        for eng in [self.engine, *self._extra_engines]:
+            cleanup_engine_processes(eng)
+        cleanup_temp_dir(self.tmp)
+
+
+def cleanup_engine_processes(eng: CodingHarnessEngine) -> None:
+    """Best-effort teardown of background pipelines and live terminal tasks owned by `eng`."""
+    try:
+        eng.mission_control(action="stop_pipeline")
+    except Exception:
+        pass
+    tasks = list(getattr(eng, "_tasks", {}).values())
+    for t in tasks:
+        try:
+            is_live = t.poll() is None or bool(eng._task_leader_running(t))  # type: ignore[attr-defined]
+        except Exception:
+            is_live = False
+        if not is_live:
+            continue
+        try:
+            eng._terminate_process_tree(t)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        try:
+            eng._cleanup_task_handles(t)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    for t in tasks:
+        if t.process is not None:
+            try:
+                t.process.wait(timeout=3)
+            except Exception:
+                pass
+
+
+def cleanup_temp_dir(tmp: tempfile.TemporaryDirectory, timeout_sec: float = 20.0) -> None:
+    """Retry `tmp.cleanup()` while Windows releases child cwd / log handles after process exit."""
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        try:
+            tmp.cleanup()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.4)

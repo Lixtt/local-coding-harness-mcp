@@ -445,8 +445,10 @@ def build_shell_invocation(
             re.IGNORECASE,
         ):
             ps_cmd = f"& {ps_cmd}"
+        # `powershell/pwsh -Command` otherwise collapses native non-zero exit codes (e.g. 2, 4) to 1.
+        exit_prop = "\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n"
         return (
-            [exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", utf8_prelude + ps_cmd],
+            [exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", utf8_prelude + ps_cmd + exit_prop],
             chosen,
         )
 

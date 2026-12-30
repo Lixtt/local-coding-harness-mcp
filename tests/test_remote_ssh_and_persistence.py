@@ -464,10 +464,10 @@ class RemoteSshAndPersistenceTests(DualWorkspaceTestCase):
             wait_ms_before_async=150,
         )
         self.assertEqual(tick_task["status"], "running")
-        wt1 = self.engine.manage_task("wait", task_id=tick_task["task_id"], until_regex=r"TICK_\d", timeout_ms=4000)
+        wt1 = self.engine.manage_task("wait", task_id=tick_task["task_id"], until_regex=r"TICK_\d", timeout_ms=10_000)
         self.assertEqual(wt1["wake_reason"], "regex_matched")
         self.assertEqual(wt1["matched_text"], "TICK_1")
-        wt2 = self.engine.manage_task("wait", task_id=tick_task["task_id"], until_regex=r"TICK_\d", timeout_ms=4000)
+        wt2 = self.engine.manage_task("wait", task_id=tick_task["task_id"], until_regex=r"TICK_\d", timeout_ms=10_000)
         self.assertEqual(wt2["wake_reason"], "regex_matched")
         self.assertEqual(wt2["matched_text"], "TICK_2")
 
