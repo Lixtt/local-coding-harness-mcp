@@ -64,8 +64,8 @@ def compute_relay_bytes_fingerprint(server_bytes: bytes, proto_bytes: bytes) -> 
     return hashlib.sha256(server_bytes + b"\x00" + proto_bytes).hexdigest()[:16]
 
 
-@lru_cache(maxsize=8)
 def git_head_info(project_root: str | Path | None = None) -> tuple[str, bool]:
+    """Query git HEAD and dirty state fresh on each call (supervisors call this per child spawn)."""
     root = Path(project_root).resolve() if project_root is not None else default_project_root()
     short_sha = "unknown"
     dirty = False

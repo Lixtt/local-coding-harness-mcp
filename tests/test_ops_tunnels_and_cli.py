@@ -1411,6 +1411,20 @@ class TunnelAndDeploymentHardeningTests(unittest.TestCase):
             fp2 = build_info.compute_server_fingerprint(root)
             self.assertTrue(fp1 and fp2 and fp1 != fp2)
 
+            fake_heads = ["a" * 40, "b" * 40]
+            dirty_flags = [False, True]
+
+            def fake_git_run(argv, **_kw):
+                if "rev-parse" in argv:
+                    return subprocess.CompletedProcess(argv, 0, stdout=fake_heads.pop(0) + "\n", stderr="")
+                return subprocess.CompletedProcess(argv, 0, stdout="M dirty\n" if dirty_flags.pop(0) else "", stderr="")
+
+            with mock.patch("local_harness.build_info.subprocess.run", side_effect=fake_git_run):
+                gh1, gd1 = build_info.git_head_info(root)
+                gh2, gd2 = build_info.git_head_info(root)
+            self.assertEqual((gh1, gd1), ("aaaaaaaaaaaa", False))
+            self.assertEqual((gh2, gd2), ("bbbbbbbbbbbb", True))
+
         async def _probe_health(headers: list[tuple[bytes, bytes]]) -> dict:
             sent: list[dict] = []
 
