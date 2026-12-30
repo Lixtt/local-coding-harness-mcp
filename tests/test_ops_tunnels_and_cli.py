@@ -1720,6 +1720,89 @@ class CrossPlatformOrphanCleanupTests(unittest.TestCase):
             self.assertEqual(rc_bad_re, 2)
             self.assertEqual(rc_bad_pids, 2)
 
+    def test_update_win_task_and_launchd_reload_modes(self) -> None:
+        harness_ctl, *_ = TunnelAndDeploymentHardeningTests._ra_modules()
+
+        def fake_sys_run(argv, **kw):
+            s = " ".join(str(x) for x in argv)
+            if "systemctl" in argv and "is-active" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="active\n", stderr="")
+            if "Get-ScheduledTask -TaskName LocalCodingHarnessServer" in s:
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            if "com.local.coding-harness-mcp" in s and "print" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch.object(harness_ctl.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}"), mock.patch.object(
+            harness_ctl.subprocess, "run", side_effect=fake_sys_run
+        ):
+            self.assertEqual(harness_ctl._detect_reload_mode(os_name="nt"), "win_task")
+            if harness_ctl.sys.platform.startswith("linux"):
+                self.assertEqual(harness_ctl._detect_reload_mode(os_name="posix"), "systemd")
+
+        captured: list[str] = []
+
+        def capture_ps(argv, **_kw):
+            captured.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch.object(harness_ctl.shutil, "which", return_value="C:\\Windows\\System32\\powershell.exe"), mock.patch.object(
+            harness_ctl.subprocess, "run", side_effect=capture_ps
+        ), mock.patch.object(harness_ctl.os, "name", "nt"):
+            ok = harness_ctl._schedule_windows_reload_task("LocalHarnessSelfUpdate_test", ["C:\\venv\\python.exe", "script.py", "a b"])
+        self.assertTrue(ok)
+        import base64 as _b64
+
+        ps_decoded = _b64.b64decode(captured[0]).decode("utf-16-le")
+        self.assertIn("Start-ScheduledTask", ps_decoded)
+        self.assertIn("LocalHarnessSelfUpdate_test", ps_decoded)
+        self.assertIn("C:\\venv\\python.exe", ps_decoded)
+        self.assertIn("a b", ps_decoded)
+
+        for mode, expect_frag in (("win_task", "gateway.ps1"), ("launchd", "kickstart")):
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                (base / ".env").write_text("HARNESS_PORT=18765\nHARNESS_URL_SECRET=sec_test_dummy\n", encoding="utf-8")
+                log_dir = base / "logs"
+                log_dir.mkdir()
+                seen_cmds: list[list[str]] = []
+
+                def run_dispatch(argv, **kw):
+                    seen_cmds.append([str(x) for x in argv])
+                    return subprocess.CompletedProcess(argv, 0, stdout="Result: ALL CHECKS PASSED.", stderr="")
+
+                fresh_fp = harness_ctl.compute_server_fingerprint(harness_ctl.PROJECT_ROOT)
+                with mock.patch.object(harness_ctl.subprocess, "run", side_effect=run_dispatch), mock.patch.object(
+                    harness_ctl.time, "sleep", return_value=None
+                ), mock.patch.object(
+                    harness_ctl, "fetch_json_or_status", return_value=(200, {"status": "ok", "code_fingerprint": fresh_fp}, None)
+                ), mock.patch.object(harness_ctl, "_run_step_logged", return_value=subprocess.CompletedProcess([], 0, stdout="Result: ALL CHECKS PASSED.", stderr="")), mock.patch.object(
+                    harness_ctl, "_chmod_private", return_value=None
+                ):
+                    rc = harness_ctl.main(
+                        [
+                            "_apply-update-reload",
+                            "--mode",
+                            mode,
+                            "--token",
+                            "tok_mode",
+                            "--self-task",
+                            f"LocalHarnessSelfUpdate_{mode}",
+                            "--env-file",
+                            str(base / ".env"),
+                            "--log-dir",
+                            str(log_dir),
+                        ]
+                    )
+                self.assertEqual(rc, 0, mode)
+                all_s = " | ".join(" ".join(c) for c in seen_cmds)
+                self.assertIn(expect_frag, all_s)
+                if mode == "win_task":
+                    self.assertIn("schtasks", all_s)
+                    self.assertIn("/Delete", all_s)
+                st_final = json.loads((log_dir / "update-reload-status.json").read_text(encoding="utf-8"))
+                self.assertEqual(st_final["status"], "ok")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

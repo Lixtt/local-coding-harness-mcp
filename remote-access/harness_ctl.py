@@ -3580,8 +3580,47 @@ def _scrub_url_userinfo(text: str) -> str:
     return re.sub(r"(https?://)[^/@\s]+@", r"\1<redacted>@", text or "")
 
 
-def _detect_reload_mode() -> str:
-    if os.name != "nt" and shutil.which("systemctl"):
+def _detect_reload_mode(os_name: str | None = None) -> str:
+    eff_os = os.name if os_name is None else os_name
+    if eff_os == "nt":
+        ps_bin = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps_bin:
+            try:
+                chk = subprocess.run(
+                    [
+                        ps_bin,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "Get-ScheduledTask -TaskName LocalCodingHarnessServer -ErrorAction Stop | Out-Null",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=8,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if chk.returncode == 0:
+                    return "win_task"
+            except Exception:
+                pass
+        return "sentinel"
+    if sys.platform == "darwin" and shutil.which("launchctl"):
+        try:
+            uid = os.getuid()
+            chk = subprocess.run(
+                ["launchctl", "print", f"gui/{uid}/com.local.coding-harness-mcp"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if chk.returncode == 0:
+                return "launchd"
+        except Exception:
+            pass
+        return "sentinel"
+    if eff_os != "nt" and shutil.which("systemctl"):
         try:
             chk = subprocess.run(
                 ["systemctl", "--user", "is-active", "local-harness-mcp.service"],
@@ -3595,6 +3634,38 @@ def _detect_reload_mode() -> str:
         except Exception:
             pass
     return "sentinel"
+
+
+def _schedule_windows_reload_task(task_name: str, cmd: list[str]) -> bool:
+    if not cmd:
+        return False
+    ps_bin = shutil.which("powershell.exe") or shutil.which("powershell") or "powershell.exe"
+    exe_q = str(cmd[0]).replace("'", "''")
+    args_q = subprocess.list2cmdline([str(x) for x in cmd[1:]]).replace("'", "''")
+    task_q = task_name.replace("'", "''")
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$a = New-ScheduledTaskAction -Execute '{exe_q}' -Argument '{args_q}'\n"
+        "$t = New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)\n"
+        f"Register-ScheduledTask -TaskName '{task_q}' -Action $a -Trigger $t -Force | Out-Null\n"
+        f"Start-ScheduledTask -TaskName '{task_q}'\n"
+    )
+    b64 = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+    kw: dict[str, Any] = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        r = subprocess.run(
+            [ps_bin, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", b64],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            **kw,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
 
 
 def _venv_python_path() -> Path:
@@ -3709,33 +3780,39 @@ def cmd_update(args: argparse.Namespace) -> int:
     st_path = log_dir / "update-reload-status.json"
     _write_json_private(st_path, {"token": token, "status": "queued", "mode": mode, "created_at": time.time()})
 
-    cmd = [
-        str(py_exe),
-        "-X",
-        "utf8",
-        str(RUN_DIR / "harness_ctl.py"),
-        "_apply-update-reload",
-        "--mode",
-        mode,
-        "--token",
-        token,
-        "--env-file",
-        str(Path(args.env_file).resolve()),
-        "--relay-file",
-        str(Path(args.relay_file).resolve()),
-        "--tunnel-file",
-        str(Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()),
-        "--url-file",
-        str(Path(args.url_file).resolve()),
-        "--log-dir",
-        str(log_dir),
-        "--wait-sec",
-        str(args.wait_sec),
-    ]
-    if args.local_only:
-        cmd.append("--local-only")
-    if args.clean_orphans:
-        cmd.append("--clean-orphans")
+    def _build_apply_cmd(effective_mode: str, self_task: str = "") -> list[str]:
+        c = [
+            str(py_exe),
+            "-X",
+            "utf8",
+            str(RUN_DIR / "harness_ctl.py"),
+            "_apply-update-reload",
+            "--mode",
+            effective_mode,
+            "--token",
+            token,
+            "--env-file",
+            str(Path(args.env_file).resolve()),
+            "--relay-file",
+            str(Path(args.relay_file).resolve()),
+            "--tunnel-file",
+            str(Path(getattr(args, "tunnel_file", DEFAULT_TUNNEL_FILE)).resolve()),
+            "--url-file",
+            str(Path(args.url_file).resolve()),
+            "--log-dir",
+            str(log_dir),
+            "--wait-sec",
+            str(args.wait_sec),
+        ]
+        if args.local_only:
+            c.append("--local-only")
+        if args.clean_orphans:
+            c.append("--clean-orphans")
+        if self_task:
+            c += ["--self-task", self_task]
+        return c
+
+    cmd = _build_apply_cmd(mode)
 
     scheduled_via = ""
     if mode == "systemd" and shutil.which("systemd-run"):
@@ -3758,6 +3835,15 @@ def cmd_update(args: argparse.Namespace) -> int:
             if sr.returncode == 0:
                 scheduled_via = f"systemd transient timer local-harness-update-{token}.timer"
                 break
+
+    if not scheduled_via and mode == "win_task":
+        win_task_name = f"LocalHarnessSelfUpdate_{token}"
+        cmd_for_task = _build_apply_cmd("win_task", self_task=win_task_name)
+        if _schedule_windows_reload_task(win_task_name, cmd_for_task):
+            scheduled_via = f"Windows transient Scheduled Task '{win_task_name}'"
+        else:
+            cmd = _build_apply_cmd("sentinel")
+            mode = "sentinel"
 
     if not scheduled_via:
         reload_log_path = log_dir / "update-reload.log"
@@ -3842,6 +3928,50 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
                 check=False,
             )
             svc_rc = p.returncode
+        elif mode == "win_task":
+            gateway = RUN_DIR / "gateway.ps1"
+            pwsh = shutil.which("powershell.exe") or shutil.which("pwsh") or "powershell.exe"
+            p = subprocess.run(
+                [
+                    pwsh,
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(gateway),
+                    "-Action",
+                    "Restart",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                check=False,
+            )
+            svc_rc = p.returncode
+        elif mode == "launchd":
+            uid = os.getuid()
+            labels = [f"gui/{uid}/com.local.coding-harness-mcp"]
+            chk = subprocess.run(
+                ["launchctl", "print", f"gui/{uid}/com.local.harness-relay"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if chk.returncode == 0:
+                labels.append(f"gui/{uid}/com.local.harness-relay")
+            rcs: list[int] = []
+            for lbl in labels:
+                p = subprocess.run(
+                    ["launchctl", "kickstart", "-k", lbl],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                rcs.append(p.returncode)
+            svc_rc = 0 if all(rc == 0 for rc in rcs) else 1
         else:
             old_server_child, _ = read_pid_status(log_dir / "server-child.pid")
             old_tunnel_child, _ = read_pid_status(log_dir / "tunnel-child.pid")
@@ -3946,6 +4076,18 @@ def cmd_apply_update_reload(args: argparse.Namespace) -> int:
     except Exception as exc:
         _st("failed", error=f"{type(exc).__name__}: {exc}")
         return 1
+    finally:
+        self_task = str(getattr(args, "self_task", "") or "")
+        if self_task and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self_task):
+            try:
+                subprocess.run(
+                    ["schtasks", "/Delete", "/TN", self_task, "/F"],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                pass
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4120,7 +4262,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument(
         "--via-sentinel",
         action="store_true",
-        help="reload child processes through supervisor reload sentinels instead of restarting systemd units",
+        help="reload child processes through supervisor reload sentinels instead of restarting systemd units / scheduled tasks / launchd jobs",
     )
     p_upd.add_argument("--with-relay", action="store_true", help="also run deploy-relay to update the VPS relay server")
     p_upd.add_argument(
@@ -4134,7 +4276,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--wait-sec", type=float, default=30.0, help="post-restart health readiness budget in seconds (default: 30)")
 
     p_iur = sub.add_parser("_apply-update-reload", parents=[common], help=argparse.SUPPRESS)
-    p_iur.add_argument("--mode", choices=("systemd", "sentinel"), required=True)
+    p_iur.add_argument("--mode", choices=("systemd", "win_task", "launchd", "sentinel"), required=True)
+    p_iur.add_argument("--self-task", default="", help=argparse.SUPPRESS)
     p_iur.add_argument("--token", required=True)
     p_iur.add_argument("--local-only", action="store_true")
     p_iur.add_argument("--clean-orphans", action="store_true")

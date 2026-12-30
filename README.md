@@ -219,7 +219,7 @@ python3 remote-access/harness_ctl.py autopilot [status|once|start|stop] [--backg
 python3 remote-access/harness_ctl.py provision-vps --ssh-target my-vps
 # 一键查看同一台 VPS 上挂载的所有开发机（端口、Caddy 路由、在线状态、版本/commit、relay 端代码一致性）
 python3 remote-access/harness_ctl.py fleet
-# 一键升级本机到最新代码：git pull --ff-only → uv lock/sync（无 uv 时回退 pip -e）→ 全量单测门禁 → 独立定时器重载并通过 doctor 验收
+# 一键升级本机到最新代码（Linux/macOS/Windows）：git pull --ff-only → uv lock/sync → 全量单测门禁 → 独立重载通道（Linux systemd-run 临时单元 / Windows 一次性计划任务 / macOS launchctl / 通用哨兵）重启监督进程与子进程并通过 doctor 验收
 # 本机已有未提交改动时用 --no-pull；跨平台仅热重载子进程用 --via-sentinel；顺带更新 VPS relay 服务端加 --with-relay
 python3 remote-access/harness_ctl.py update
 python3 remote-access/harness_ctl.py update --no-pull
