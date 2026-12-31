@@ -94,6 +94,12 @@ _PROXY_ENV_KEYS = (
     "all_proxy",
 )
 
+_DIRECT_PROXY_SENTINELS = frozenset({"direct", "none", "off", "false", "no"})
+
+
+def is_direct_proxy_value(val: str | None) -> bool:
+    return (val or "").strip().lower() in _DIRECT_PROXY_SENTINELS
+
 _active_child: subprocess.Popen[Any] | None = None
 _SUPERVISOR_FP_AT_IMPORT = compute_tunnel_supervisor_fingerprint(RUN_DIR)
 _CURRENT_BUILD_META: dict[str, Any] = {}
@@ -461,12 +467,17 @@ def build_provider_command(
     child_env = dict(env)
 
     # Propagate explicit `HARNESS_TUNNEL_PROXY` (or `cfg['proxy']`) into standard proxy env vars
+    # (or strip inherited system proxies when explicitly set to `direct`/`none`/`off`),
     # AND always protect local loopback (`127.0.0.1,localhost,::1`) in `NO_PROXY` so `cloudflared`
     # proxies outbound edge traffic (e.g. via Clash 127.0.0.1:7897) without proxying local origin!
     explicit_proxy = (
         str(cfg.get("proxy") or env.get("HARNESS_TUNNEL_PROXY") or "").strip()
     )
-    if explicit_proxy and norm not in ("ngrok", "vps-ssh"):
+    if is_direct_proxy_value(explicit_proxy):
+        for pk in _PROXY_ENV_KEYS:
+            child_env.pop(pk, None)
+        child_env["HARNESS_TUNNEL_PROXY"] = "direct"
+    elif explicit_proxy and norm not in ("ngrok", "vps-ssh"):
         for pk in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
             child_env[pk] = explicit_proxy
 
@@ -821,18 +832,24 @@ def main() -> int:
             return 2
 
         rotate_log_if_needed(STDOUT_LOG)
+        force_direct = is_direct_proxy_value(child_env.get("HARNESS_TUNNEL_PROXY"))
         active_proxy = (
-            child_env.get("HTTPS_PROXY")
-            or child_env.get("https_proxy")
-            or child_env.get("ALL_PROXY")
-            or child_env.get("HTTP_PROXY")
-            or ""
-        ).strip()
-        proxy_tag = (
-            f" (outbound_proxy={active_proxy}, NO_PROXY={child_env.get('NO_PROXY', '')})"
-            if active_proxy
-            else " (direct connection; set HARNESS_TUNNEL_PROXY in .env if outbound proxy is needed)"
+            ""
+            if force_direct
+            else (
+                child_env.get("HTTPS_PROXY")
+                or child_env.get("https_proxy")
+                or child_env.get("ALL_PROXY")
+                or child_env.get("HTTP_PROXY")
+                or ""
+            ).strip()
         )
+        if active_proxy:
+            proxy_tag = f" (outbound_proxy={active_proxy}, NO_PROXY={child_env.get('NO_PROXY', '')})"
+        elif force_direct:
+            proxy_tag = " (direct connection; HARNESS_TUNNEL_PROXY=direct, bypassing system proxy)"
+        else:
+            proxy_tag = " (direct connection; set HARNESS_TUNNEL_PROXY in .env if outbound proxy is needed)"
         log(
             f"Starting tunnel provider='{provider}' -> local port {env.get('HARNESS_PORT', '8765')}{proxy_tag}",
             secrets_to_hide,

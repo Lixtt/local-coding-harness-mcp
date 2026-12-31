@@ -1967,6 +1967,75 @@ class CrossPlatformOrphanCleanupTests(unittest.TestCase):
                 st_final = json.loads((log_dir / "update-reload-status.json").read_text(encoding="utf-8"))
                 self.assertEqual(st_final["status"], "ok")
 
+    def test_tunnel_proxy_direct_mode_bypasses_system_proxies(self) -> None:
+        import tunnel_runner
+        import ws_tunnel_client
+        import harness_ctl
+
+        cfg = {
+            "provider": "vps-ws",
+            "relay_url": "wss://relay.example.com/_relay/connect",
+            "node_slug": "dev-node",
+        }
+        env_with_sys_proxy = {
+            "HARNESS_PORT": "8765",
+            "HARNESS_RELAY_TOKEN": "tok_test_123456",
+            "HARNESS_TUNNEL_PROXY": "direct",
+            "HTTPS_PROXY": "http://127.0.0.1:7897",
+            "HTTP_PROXY": "http://127.0.0.1:7897",
+            "ALL_PROXY": "http://127.0.0.1:7897",
+            "https_proxy": "http://127.0.0.1:7897",
+            "http_proxy": "http://127.0.0.1:7897",
+        }
+        _, child_env, _ = tunnel_runner.build_provider_command("vps-ws", cfg, env_with_sys_proxy)
+        self.assertEqual(child_env.get("HARNESS_TUNNEL_PROXY"), "direct")
+        for pk in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            self.assertNotIn(pk, child_env)
+
+        self.assertTrue(ws_tunnel_client._is_direct_proxy_value("direct"))
+        self.assertTrue(ws_tunnel_client._is_direct_proxy_value("NONE"))
+        self.assertFalse(ws_tunnel_client._is_direct_proxy_value("http://127.0.0.1:7897"))
+
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7897"}, clear=False):
+            p, _ = harness_ctl._detect_outbound_proxy({"HARNESS_TUNNEL_PROXY": "direct"})
+            self.assertIsNone(p)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            env_file = base / ".env"
+            tunnel_file = base / "tunnel.json"
+            env_file.write_text(
+                "HARNESS_PORT=8765\n"
+                "HARNESS_RELAY_TOKEN=tok_test_123456\n"
+                "HARNESS_TUNNEL_PROXY=http://127.0.0.1:7897\n"
+                "HTTPS_PROXY=http://127.0.0.1:7897\n"
+                "HTTP_PROXY=http://127.0.0.1:7897\n",
+                encoding="utf-8",
+            )
+            rc = harness_ctl.main(
+                [
+                    "use-tunnel",
+                    "--provider",
+                    "vps-ws",
+                    "--relay-url",
+                    "wss://relay.example.com/_relay/connect",
+                    "--node-slug",
+                    "dev-node",
+                    "--proxy",
+                    "direct",
+                    "--env-file",
+                    str(env_file),
+                    "--tunnel-file",
+                    str(tunnel_file),
+                    "--no-restart",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            parsed = harness_ctl.parse_env_file(env_file)
+            self.assertEqual(parsed.get("HARNESS_TUNNEL_PROXY"), "direct")
+            self.assertNotIn("HTTPS_PROXY", parsed)
+            self.assertNotIn("HTTP_PROXY", parsed)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

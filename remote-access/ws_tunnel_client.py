@@ -52,6 +52,11 @@ EXIT_AUTH_FAILED = 3
 EXIT_SUPERSEDED = 4
 CLOSE_CODE_TOKEN_REVOKED = 4003
 CLOSE_REASON_REPLACED = "replaced by newer"
+_DIRECT_PROXY_SENTINELS = frozenset({"direct", "none", "off", "false", "no"})
+
+
+def _is_direct_proxy_value(val: str | None) -> bool:
+    return (val or "").strip().lower() in _DIRECT_PROXY_SENTINELS
 
 
 def utc_now_iso() -> str:
@@ -427,15 +432,18 @@ async def _main_async(args: argparse.Namespace) -> int:
         )
         return 2
 
-    proxy = (
-        args.proxy
-        or os.environ.get("HARNESS_TUNNEL_PROXY")
-        or os.environ.get("HTTPS_PROXY")
-        or os.environ.get("https_proxy")
-        or os.environ.get("HTTP_PROXY")
-        or os.environ.get("http_proxy")
-        or ""
-    ).strip() or None
+    raw_explicit_proxy = (args.proxy or os.environ.get("HARNESS_TUNNEL_PROXY") or "").strip()
+    if _is_direct_proxy_value(raw_explicit_proxy):
+        proxy = None
+    else:
+        proxy = (
+            raw_explicit_proxy
+            or os.environ.get("HTTPS_PROXY")
+            or os.environ.get("https_proxy")
+            or os.environ.get("HTTP_PROXY")
+            or os.environ.get("http_proxy")
+            or ""
+        ).strip() or None
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

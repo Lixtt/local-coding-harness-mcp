@@ -276,7 +276,7 @@ def fetch_json_or_status(
     body_bytes: bytes | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[int | None, dict[str, Any] | None, str | None]:
-    if bypass_proxy:
+    if bypass_proxy or _is_direct_proxy_value(proxy_url):
         attempt_handlers: list[list[Any]] = [[urllib.request.ProxyHandler({})]]
     elif proxy_url and proxy_url.strip():
         p_clean = proxy_url.strip()
@@ -1327,6 +1327,23 @@ def cmd_show_url(args: argparse.Namespace) -> int:
     return 0
 
 
+_DIRECT_PROXY_SENTINELS = frozenset({"direct", "none", "off", "false", "no"})
+
+
+def _is_direct_proxy_value(val: str | None) -> bool:
+    return (val or "").strip().lower() in _DIRECT_PROXY_SENTINELS
+
+
+def _remove_env_keys(env_path: Path, keys: tuple[str, ...]) -> None:
+    if not env_path.is_file():
+        return
+    prefixes = tuple(f"{k}=" for k in keys)
+    lines = env_path.read_text(encoding="utf-8-sig").splitlines()
+    out = [ln for ln in lines if not ln.strip().startswith(prefixes)]
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    _chmod_private(env_path)
+
+
 def _upsert_single_env_key(env_path: Path, key: str, value: str) -> None:
     if not env_path.is_file():
         env_path.write_text(f"{key}={value}\n", encoding="utf-8")
@@ -1377,10 +1394,14 @@ def cmd_use_tunnel(args: argparse.Namespace) -> int:
         _upsert_single_env_key(env_path, "HARNESS_RELAY_TOKEN", str(args.relay_token).strip())
     if getattr(args, "proxy", None) is not None:
         p_val = str(args.proxy).strip()
-        _upsert_single_env_key(env_path, "HARNESS_TUNNEL_PROXY", p_val)
-        _upsert_single_env_key(env_path, "HTTPS_PROXY", p_val)
-        _upsert_single_env_key(env_path, "HTTP_PROXY", p_val)
-        _upsert_single_env_key(env_path, "NO_PROXY", "127.0.0.1,localhost,::1")
+        if not p_val or _is_direct_proxy_value(p_val):
+            _upsert_single_env_key(env_path, "HARNESS_TUNNEL_PROXY", "direct")
+            _remove_env_keys(env_path, ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"))
+        else:
+            _upsert_single_env_key(env_path, "HARNESS_TUNNEL_PROXY", p_val)
+            _upsert_single_env_key(env_path, "HTTPS_PROXY", p_val)
+            _upsert_single_env_key(env_path, "HTTP_PROXY", p_val)
+            _upsert_single_env_key(env_path, "NO_PROXY", "127.0.0.1,localhost,::1")
 
     is_default_cfg = tunnel_path == DEFAULT_TUNNEL_FILE.resolve() and env_path == DEFAULT_ENV_FILE.resolve()
     if prov == "none":
@@ -2127,6 +2148,15 @@ def _detect_moved_venv_mismatch(project_root: Path) -> str | None:
 
 
 def _detect_outbound_proxy(env: dict[str, str]) -> tuple[str | None, str]:
+    no_proxy = (
+        env.get("NO_PROXY")
+        or env.get("no_proxy")
+        or os.environ.get("NO_PROXY")
+        or os.environ.get("no_proxy")
+        or ""
+    ).strip()
+    if _is_direct_proxy_value(env.get("HARNESS_TUNNEL_PROXY")):
+        return None, no_proxy
     proxy = (
         env.get("HARNESS_TUNNEL_PROXY")
         or env.get("HTTPS_PROXY")
@@ -2139,13 +2169,6 @@ def _detect_outbound_proxy(env: dict[str, str]) -> tuple[str | None, str]:
         or os.environ.get("HTTP_PROXY")
         or ""
     ).strip() or None
-    no_proxy = (
-        env.get("NO_PROXY")
-        or env.get("no_proxy")
-        or os.environ.get("NO_PROXY")
-        or os.environ.get("no_proxy")
-        or ""
-    ).strip()
     return proxy, no_proxy
 
 
@@ -2304,6 +2327,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         return 0 if failures == 0 else 1
 
     # Step 3: Active tunnel provider & outbound proxy prerequisites (zero-VPS or VPS SSH)
+    force_direct_proxy = _is_direct_proxy_value(env.get("HARNESS_TUNNEL_PROXY"))
     detected_proxy, detected_no_proxy = _detect_outbound_proxy(env)
     proxy_info = (
         f"proxy={detected_proxy}, NO_PROXY={detected_no_proxy or '(auto-added by tunnel_runner)'}"
@@ -2377,7 +2401,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             relay_hz = f"{http_scheme}://{pu.netloc}/_relay/healthz"
             rh_code, rh_json, rh_err = fetch_json_or_status(
                 relay_hz,
-                bypass_proxy=False,
+                bypass_proxy=force_direct_proxy,
                 proxy_url=detected_proxy,
                 timeout=8.0,
             )
@@ -2535,7 +2559,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         p_deadline = time.monotonic() + wait_budget
         p_code, p_json, p_err = fetch_json_or_status(
             pub_health_url,
-            bypass_proxy=False,
+            bypass_proxy=force_direct_proxy,
             proxy_url=detected_proxy,
             timeout=10.0,
         )
@@ -2543,7 +2567,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             time.sleep(min(0.6, max(0.05, p_deadline - time.monotonic())))
             p_code, p_json, p_err = fetch_json_or_status(
                 pub_health_url,
-                bypass_proxy=False,
+                bypass_proxy=force_direct_proxy,
                 proxy_url=detected_proxy,
                 timeout=10.0,
             )
@@ -2563,7 +2587,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         pub_mcp_url = f"{public_base}/mcp"
         u_code, _, u_err = fetch_json_or_status(
             pub_mcp_url,
-            bypass_proxy=False,
+            bypass_proxy=force_direct_proxy,
             proxy_url=detected_proxy,
             timeout=10.0,
         )
@@ -2600,7 +2624,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         ).encode("utf-8")
         i_code, i_json, i_err = fetch_json_or_status(
             auth_mcp_url,
-            bypass_proxy=False,
+            bypass_proxy=force_direct_proxy,
             proxy_url=detected_proxy,
             timeout=12.0,
             method="POST",
@@ -4220,7 +4244,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tun.add_argument("--ngrok-authtoken", help="ngrok authtoken (saved privately to .env)")
     p_tun.add_argument(
         "--proxy",
-        help="outbound HTTP/SOCKS5 proxy URL for cloudflared/vps-ws/doctor (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1)",
+        help="outbound HTTP/SOCKS5 proxy URL (e.g. http://127.0.0.1:7897; auto-sets NO_PROXY=127.0.0.1,localhost,::1) or `direct` to force direct connection bypassing system proxies",
     )
     p_tun.add_argument("--no-restart", action="store_true", help="do not auto-restart local relay/tunnel service")
 
