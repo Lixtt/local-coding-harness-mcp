@@ -154,6 +154,7 @@ class LimitsConfig:
     max_grep_results_cap: int = 300
     max_grep_context_lines: int = 10
     max_grep_line_chars: int = 300
+    max_grep_output_chars: int = 64_000
     max_find_files_cap: int = 1_000
     max_find_scan_limit: int = 5_000
     max_outline_files_cap: int = 120

@@ -24,6 +24,7 @@ from typing import Any
 from .config import LIMITS, TIMEOUTS
 from .encoding import decode_text_bytes
 from .exceptions import IGNORED_METADATA_FILES, IS_WINDOWS, is_ignored_dir_name
+from .fs_utils import find_enclosing_project_root
 from .platform_utils import format_posix_relpath
 
 try:
@@ -58,6 +59,21 @@ def _sanitize_ipython_cell_source(src: str) -> str:
     return "\n".join(cleaned)
 
 
+def _build_syntax_snippet(text_lf: str, err_line: int, radius: int = 2) -> str:
+    """Render a compact numbered 5-line window centered on `err_line` for instant post-write fixes."""
+    all_lines = text_lf.splitlines()
+    if not all_lines:
+        return ""
+    center = max(1, min(int(err_line or 1), len(all_lines)))
+    s_ln = max(1, center - radius)
+    e_ln = min(len(all_lines), center + radius)
+    rows: list[str] = []
+    for ln_no in range(s_ln, e_ln + 1):
+        mark = ">" if ln_no == center else " "
+        rows.append(f"  {mark} {ln_no:>4} | {all_lines[ln_no - 1][:140]}")
+    return "\n".join(rows)
+
+
 def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]:
     """
     Fast (<2ms), zero-subprocess syntax validation for `.py`/`.pyi`, `.ipynb`, `.json`, `.toml`, and `.xml`.
@@ -76,51 +92,60 @@ def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]
         try:
             ast.parse(text, filename=rel_path)
         except SyntaxError as exc:
-            return [
-                {
-                    "path": rel_path,
-                    "line": int(exc.lineno or 1),
-                    "col": int(exc.offset or 1),
-                    "severity": "error",
-                    "source": "python-ast",
-                    "code": "SyntaxError",
-                    "message": str(exc.msg or exc),
-                }
-            ]
+            ln = int(exc.lineno or 1)
+            item: dict[str, Any] = {
+                "path": rel_path,
+                "line": ln,
+                "col": int(exc.offset or 1),
+                "severity": "error",
+                "source": "python-ast",
+                "code": "SyntaxError",
+                "message": str(exc.msg or exc),
+            }
+            snip = _build_syntax_snippet(text, ln)
+            if snip:
+                item["snippet"] = snip
+            return [item]
         return []
 
     if ext == ".json":
         try:
             json.loads(text)
         except json.JSONDecodeError as exc:
-            return [
-                {
-                    "path": rel_path,
-                    "line": int(exc.lineno or 1),
-                    "col": int(exc.colno or 1),
-                    "severity": "error",
-                    "source": "json",
-                    "code": "JSONDecodeError",
-                    "message": exc.msg,
-                }
-            ]
+            ln = int(exc.lineno or 1)
+            item = {
+                "path": rel_path,
+                "line": ln,
+                "col": int(exc.colno or 1),
+                "severity": "error",
+                "source": "json",
+                "code": "JSONDecodeError",
+                "message": exc.msg,
+            }
+            snip = _build_syntax_snippet(text, ln)
+            if snip:
+                item["snippet"] = snip
+            return [item]
         return []
 
     if ext == ".ipynb":
         try:
             nb = json.loads(text)
         except json.JSONDecodeError as exc:
-            return [
-                {
-                    "path": rel_path,
-                    "line": int(exc.lineno or 1),
-                    "col": int(exc.colno or 1),
-                    "severity": "error",
-                    "source": "ipynb-json",
-                    "code": "JSONDecodeError",
-                    "message": exc.msg,
-                }
-            ]
+            ln = int(exc.lineno or 1)
+            item = {
+                "path": rel_path,
+                "line": ln,
+                "col": int(exc.colno or 1),
+                "severity": "error",
+                "source": "ipynb-json",
+                "code": "JSONDecodeError",
+                "message": exc.msg,
+            }
+            snip = _build_syntax_snippet(text, ln)
+            if snip:
+                item["snippet"] = snip
+            return [item]
         if not isinstance(nb, dict):
             return []
         meta = nb.get("metadata") or {}
@@ -142,17 +167,20 @@ def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]
             try:
                 ast.parse(sanitized, filename=f"{rel_path}#cell_{idx}")
             except SyntaxError as exc:
-                diags.append(
-                    {
-                        "path": f"{rel_path}#cell[{idx}]",
-                        "line": int(exc.lineno or 1),
-                        "col": int(exc.offset or 1),
-                        "severity": "error",
-                        "source": "ipynb-ast",
-                        "code": "SyntaxError",
-                        "message": str(exc.msg or exc),
-                    }
-                )
+                ln = int(exc.lineno or 1)
+                c_item: dict[str, Any] = {
+                    "path": f"{rel_path}#cell[{idx}]",
+                    "line": ln,
+                    "col": int(exc.offset or 1),
+                    "severity": "error",
+                    "source": "ipynb-ast",
+                    "code": "SyntaxError",
+                    "message": str(exc.msg or exc),
+                }
+                snip = _build_syntax_snippet(src.replace("\r\n", "\n"), ln)
+                if snip:
+                    c_item["snippet"] = snip
+                diags.append(c_item)
         return diags
 
     if ext == ".toml" and tomllib is not None:
@@ -163,17 +191,19 @@ def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]
             m = re.search(r"at line (\d+), column (\d+)", msg)
             ln = int(m.group(1)) if m else 1
             col = int(m.group(2)) if m else 1
-            return [
-                {
-                    "path": rel_path,
-                    "line": ln,
-                    "col": col,
-                    "severity": "error",
-                    "source": "toml",
-                    "code": "TOMLDecodeError",
-                    "message": msg,
-                }
-            ]
+            item = {
+                "path": rel_path,
+                "line": ln,
+                "col": col,
+                "severity": "error",
+                "source": "toml",
+                "code": "TOMLDecodeError",
+                "message": msg,
+            }
+            snip = _build_syntax_snippet(text, ln)
+            if snip:
+                item["snippet"] = snip
+            return [item]
         return []
 
     if ext == ".xml":
@@ -181,17 +211,20 @@ def check_buffer_syntax(rel_path: str, raw_bytes: bytes) -> list[dict[str, Any]]
             ET.fromstring(text)
         except ET.ParseError as exc:
             pos = getattr(exc, "position", None) or (1, 1)
-            return [
-                {
-                    "path": rel_path,
-                    "line": int(pos[0] or 1),
-                    "col": int(pos[1] or 1),
-                    "severity": "error",
-                    "source": "xml",
-                    "code": "XMLParseError",
-                    "message": str(exc),
-                }
-            ]
+            ln = int(pos[0] or 1)
+            item = {
+                "path": rel_path,
+                "line": ln,
+                "col": int(pos[1] or 1),
+                "severity": "error",
+                "source": "xml",
+                "code": "XMLParseError",
+                "message": str(exc),
+            }
+            snip = _build_syntax_snippet(text, ln)
+            if snip:
+                item["snippet"] = snip
+            return [item]
         return []
 
     return []
@@ -285,10 +318,18 @@ def run_local_diagnostics(
     eff_budget = float(budget_sec if budget_sec is not None else TIMEOUTS.diagnostics_budget_sec)
     deadline = time.monotonic() + max(1.5, eff_budget)
     rel_target = format_posix_relpath(target_path, ws_root)
+    proj_root = find_enclosing_project_root(target_path, ws_root)
+
+    def _find_tool(name: str) -> str | None:
+        if proj_root != ws_root:
+            hit = _find_workspace_tool(proj_root, name)
+            if hit is not None:
+                return hit
+        return _find_workspace_tool(ws_root, name)
 
     available_linters: list[str] = ["syntax"]
     for tool_name in ("ruff", "pyright", "mypy", "tsc", "cargo", "go"):
-        if _find_workspace_tool(ws_root, tool_name) is not None:
+        if _find_tool(tool_name) is not None:
             available_linters.append(tool_name)
 
     checkers_run: list[str] = []
@@ -359,20 +400,20 @@ def run_local_diagnostics(
         target_path.suffix.lower() in (".py", ".pyi")
         if target_path.is_file()
         else any(
-            (ws_root / m).exists()
+            (proj_root / m).exists() or (ws_root / m).exists()
             for m in ("pyproject.toml", "requirements.txt", "setup.py")
         )
         or any(p.suffix.lower() == ".py" for p in _iter_source_files_for_syntax(target_path, limit=40))
     )
 
     if (has_python and choice == "auto") or choice == "ruff":
-        ruff_bin = _find_workspace_tool(ws_root, "ruff")
+        ruff_bin = _find_tool("ruff")
         if ruff_bin:
             checkers_run.append("ruff")
             proc = _run_checker_subprocess(
                 "ruff",
                 [ruff_bin, "check", "--output-format", "json", "--no-cache", str(target_path)],
-                cwd=ws_root,
+                cwd=proj_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -381,10 +422,11 @@ def run_local_diagnostics(
                     try:
                         for rec in json.loads(proc.stdout):
                             fname = rec.get("filename") or str(target_path)
+                            fp_obj = Path(fname) if Path(fname).is_absolute() else (proj_root / fname)
                             loc = rec.get("location") or {}
                             _add_diag(
                                 {
-                                    "path": format_posix_relpath(Path(fname), ws_root),
+                                    "path": format_posix_relpath(fp_obj, ws_root),
                                     "line": int(loc.get("row") or 1),
                                     "col": int(loc.get("column") or 1),
                                     "severity": "warning" if str(rec.get("code") or "").startswith("W") else "error",
@@ -399,13 +441,13 @@ def run_local_diagnostics(
                     checker_warnings.append(f"ruff exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
     if (has_python and choice == "auto" and "ruff" not in checkers_run) or choice == "pyright":
-        pyright_bin = _find_workspace_tool(ws_root, "pyright")
+        pyright_bin = _find_tool("pyright")
         if pyright_bin:
             checkers_run.append("pyright")
             proc = _run_checker_subprocess(
                 "pyright",
                 [pyright_bin, "--outputjson", str(target_path)],
-                cwd=ws_root,
+                cwd=proj_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -415,11 +457,12 @@ def run_local_diagnostics(
                         pdata = json.loads(proc.stdout)
                         for rec in pdata.get("generalDiagnostics") or []:
                             fname = rec.get("file") or str(target_path)
+                            fp_obj = Path(fname) if Path(fname).is_absolute() else (proj_root / fname)
                             rng = (rec.get("range") or {}).get("start") or {}
                             sev_raw = str(rec.get("severity") or "error").lower()
                             _add_diag(
                                 {
-                                    "path": format_posix_relpath(Path(fname), ws_root),
+                                    "path": format_posix_relpath(fp_obj, ws_root),
                                     "line": int(rng.get("line", 0)) + 1,
                                     "col": int(rng.get("character", 0)) + 1,
                                     "severity": "warning" if "warn" in sev_raw else "error",
@@ -434,7 +477,7 @@ def run_local_diagnostics(
                     checker_warnings.append(f"pyright exited with code {proc.returncode}: {(proc.stderr or proc.stdout).strip()[:200]}")
 
     if choice == "mypy":
-        mypy_bin = _find_workspace_tool(ws_root, "mypy")
+        mypy_bin = _find_tool("mypy")
         if mypy_bin:
             checkers_run.append("mypy")
             proc = _run_checker_subprocess(
@@ -447,7 +490,7 @@ def run_local_diagnostics(
                     "--show-error-codes",
                     str(target_path),
                 ],
-                cwd=ws_root,
+                cwd=proj_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -457,9 +500,11 @@ def run_local_diagnostics(
                     m = re.match(r"^(.+?):(\d+):(?:(\d+):)?\s*(error|warning|note):\s*(.+?)(?:\s+\[([^\]]+)\])?$", ln)
                     if m and m.group(4) != "note":
                         parsed_any = True
+                        raw_fp = Path(m.group(1))
+                        fp_obj = raw_fp if raw_fp.is_absolute() else (proj_root / raw_fp)
                         _add_diag(
                             {
-                                "path": format_posix_relpath(Path(ws_root / m.group(1)), ws_root),
+                                "path": format_posix_relpath(fp_obj, ws_root),
                                 "line": int(m.group(2)),
                                 "col": int(m.group(3) or 1),
                                 "severity": m.group(4),
@@ -481,17 +526,18 @@ def run_local_diagnostics(
         return norm == rel_target or norm.startswith(prefix)
 
     # 3. TypeScript (`tsc --noEmit --pretty false`)
-    has_ts = (ws_root / "tsconfig.json").is_file() and (
+    ts_root = proj_root if (proj_root / "tsconfig.json").is_file() else ws_root
+    has_ts = (ts_root / "tsconfig.json").is_file() and (
         not target_path.is_file() or target_path.suffix.lower() in (".ts", ".tsx", ".js", ".jsx")
     )
     if (has_ts and choice == "auto") or choice == "tsc":
-        tsc_bin = _find_workspace_tool(ws_root, "tsc")
+        tsc_bin = _find_tool("tsc")
         if tsc_bin:
             checkers_run.append("tsc")
             proc = _run_checker_subprocess(
                 "tsc",
                 [tsc_bin, "--noEmit", "--pretty", "false"],
-                cwd=ws_root,
+                cwd=ts_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -499,7 +545,9 @@ def run_local_diagnostics(
                 for ln in proc.stdout.splitlines():
                     m = re.match(r"^(.+?)\((\d+),(\d+)\):\s*(error|warning)\s+(TS\d+):\s*(.+)$", ln)
                     if m:
-                        frel = format_posix_relpath(Path(ws_root / m.group(1)), ws_root)
+                        raw_fp = Path(m.group(1))
+                        fp_obj = raw_fp if raw_fp.is_absolute() else (ts_root / raw_fp)
+                        frel = format_posix_relpath(fp_obj, ws_root)
                         if not _diag_in_target_scope(frel):
                             continue
                         _add_diag(
@@ -515,14 +563,15 @@ def run_local_diagnostics(
                         )
 
     # 4. Rust (`cargo check`) / Go (`go vet`) when explicitly selected or repo root matches
-    if choice == "cargo" or (choice == "auto" and (ws_root / "Cargo.toml").is_file()):
-        cargo_bin = _find_workspace_tool(ws_root, "cargo")
+    cargo_root = proj_root if (proj_root / "Cargo.toml").is_file() else ws_root
+    if choice == "cargo" or (choice == "auto" and (cargo_root / "Cargo.toml").is_file()):
+        cargo_bin = _find_tool("cargo")
         if cargo_bin:
             checkers_run.append("cargo")
             proc = _run_checker_subprocess(
                 "cargo",
                 [cargo_bin, "check", "--message-format=json"],
-                cwd=ws_root,
+                cwd=cargo_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -544,7 +593,9 @@ def run_local_diagnostics(
                     if not spans:
                         continue
                     sp = spans[0]
-                    frel = str(sp.get("file_name") or "").replace("\\", "/")
+                    raw_fn = Path(str(sp.get("file_name") or ""))
+                    fp_obj = raw_fn if raw_fn.is_absolute() else (cargo_root / raw_fn)
+                    frel = format_posix_relpath(fp_obj, ws_root)
                     if not _diag_in_target_scope(frel):
                         continue
                     _add_diag(
@@ -559,14 +610,15 @@ def run_local_diagnostics(
                         }
                     )
 
-    if choice == "go" or (choice == "auto" and (ws_root / "go.mod").is_file()):
-        go_bin = _find_workspace_tool(ws_root, "go")
+    go_root = proj_root if (proj_root / "go.mod").is_file() else ws_root
+    if choice == "go" or (choice == "auto" and (go_root / "go.mod").is_file()):
+        go_bin = _find_tool("go")
         if go_bin:
             checkers_run.append("go")
             proc = _run_checker_subprocess(
                 "go",
                 [go_bin, "vet", "./..."],
-                cwd=ws_root,
+                cwd=go_root,
                 deadline=deadline,
                 warnings_out=checker_warnings,
             )
@@ -574,7 +626,9 @@ def run_local_diagnostics(
                 for ln in (proc.stderr + "\n" + proc.stdout).splitlines():
                     m = re.match(r"^(.+?\.go):(\d+):(?:(\d+):)?\s*(.+)$", ln.strip())
                     if m:
-                        frel = format_posix_relpath(Path(ws_root / m.group(1)), ws_root)
+                        raw_fp = Path(m.group(1))
+                        fp_obj = raw_fp if raw_fp.is_absolute() else (go_root / raw_fp)
+                        frel = format_posix_relpath(fp_obj, ws_root)
                         if not _diag_in_target_scope(frel):
                             continue
                         _add_diag(

@@ -12,7 +12,100 @@ import time
 from typing import Any, Callable
 
 from .config import LIMITS
-from .exceptions import IS_WINDOWS
+from .exceptions import IS_WINDOWS, is_ignored_dir_name
+
+_PROJECT_ROOT_MARKERS: tuple[str, ...] = (
+    "pyproject.toml",
+    "tsconfig.json",
+    "Cargo.toml",
+    "go.mod",
+    "package.json",
+    "requirements.txt",
+    "setup.py",
+    ".venv",
+    "venv",
+    ".git",
+)
+
+
+def find_enclosing_git_root(start_path: Path, ceiling: Path | None = None) -> Path | None:
+    """Walk upward from `start_path` to locate the nearest ancestor containing `.git`."""
+    cur = start_path if start_path.is_dir() else start_path.parent
+    try:
+        cur = cur.resolve()
+    except OSError:
+        pass
+    ceil_resolved: Path | None = None
+    if ceiling is not None:
+        try:
+            ceil_resolved = ceiling.resolve()
+        except OSError:
+            ceil_resolved = ceiling
+
+    visited: set[str] = set()
+    while True:
+        key = str(cur)
+        if key in visited:
+            break
+        visited.add(key)
+        try:
+            if (cur / ".git").exists():
+                return cur
+        except OSError:
+            pass
+        if ceil_resolved is not None and cur == ceil_resolved:
+            # Still check parents above `ws_root` in case workspace is a subdir of a monorepo
+            ceil_resolved = None
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def find_enclosing_project_root(start_path: Path, ws_root: Path) -> Path:
+    """Find the nearest sub-project root enclosing `start_path` without escaping `ws_root`."""
+    try:
+        ws_res = ws_root.resolve()
+    except OSError:
+        ws_res = ws_root
+    cur = start_path if start_path.is_dir() else start_path.parent
+    try:
+        cur = cur.resolve()
+    except OSError:
+        pass
+    if cur != ws_res and ws_res not in cur.parents:
+        return ws_root
+    while True:
+        try:
+            if any((cur / marker).exists() for marker in _PROJECT_ROOT_MARKERS):
+                return cur
+        except OSError:
+            pass
+        if cur == ws_res or cur.parent == cur:
+            break
+        cur = cur.parent
+    return ws_root
+
+
+def discover_child_git_repos(ws_root: Path, max_repos: int = 32) -> list[str]:
+    """Fast stat-only scan of immediate subdirectories containing `.git` (for multi-repo parent workspaces)."""
+    repos: list[str] = []
+    try:
+        entries = sorted(os.scandir(ws_root), key=lambda e: e.name)
+    except OSError:
+        return repos
+    for ent in entries:
+        if ent.name.startswith(".") or is_ignored_dir_name(ent.name):
+            continue
+        try:
+            if ent.is_dir(follow_symlinks=False) and (Path(ent.path) / ".git").exists():
+                repos.append(ent.name)
+                if len(repos) >= max_repos:
+                    break
+        except OSError:
+            continue
+    return repos
 
 
 def chmod_private(path: Path, mode: int = 0o600) -> None:
@@ -270,4 +363,7 @@ __all__ = [
     "compute_line_window",
     "slice_numbered_lines",
     "parse_env_entries",
+    "find_enclosing_git_root",
+    "find_enclosing_project_root",
+    "discover_child_git_repos",
 ]

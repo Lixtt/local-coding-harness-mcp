@@ -15,23 +15,69 @@ from typing import Any, Literal
 from .config import LIMITS, NAMING, TIMEOUTS
 from .encoding import decode_text_bytes
 from .exceptions import IGNORED_METADATA_FILES, HarnessError, is_ignored_dir_name
-from .fs_utils import compute_line_window
-from .platform_utils import format_posix_relpath, parse_windows_wsl_unc_path, strip_windows_unc_prefix
+from .fs_utils import compute_line_window, find_enclosing_git_root
+from .platform_utils import format_posix_relpath, is_path_within, parse_windows_wsl_unc_path, strip_windows_unc_prefix
 
 _SAFE_GIT_REV_RE = re.compile(r"^[A-Za-z0-9._/@^~:{}-]+$")
 
 
-def _compile_smart_glob(pat: str, *, case_insensitive: bool = False) -> tuple[re.Pattern[str], bool]:
-    """
-    Compile a VS Code / gitignore-style glob supporting `**/`, `/**/`, `/**`, `{a,b}`, `*`, `?`, `[abc]`
-    into `(compiled_regex, match_full_relpath)`.
-    """
+def _split_top_level_globs(raw_glob: str, *, strip_negation: bool = False) -> list[str]:
+    """Split comma-separated globs outside `{...}`/`[...]` and trim spaces inside `{a, b}`."""
+    parts: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    in_brackets = False
+    i = 0
+    n = len(raw_glob)
+    while i < n:
+        ch = raw_glob[i]
+        if ch == "[" and not in_brackets:
+            in_brackets = True
+            buf.append(ch)
+        elif ch == "]" and in_brackets:
+            in_brackets = False
+            buf.append(ch)
+        elif ch == "{" and not in_brackets:
+            close = raw_glob.find("}", i + 1)
+            if close != -1 and "," in raw_glob[i + 1 : close]:
+                brace_depth += 1
+            buf.append(ch)
+        elif ch == "}" and not in_brackets and brace_depth > 0:
+            brace_depth -= 1
+            buf.append(ch)
+        elif ch == "," and not in_brackets:
+            if brace_depth == 0:
+                tok = "".join(buf).strip()
+                if strip_negation:
+                    tok = tok.lstrip("!").strip()
+                if tok:
+                    parts.append(tok)
+                buf = []
+                i += 1
+                continue
+            while buf and buf[-1] == " ":
+                buf.pop()
+            buf.append(",")
+            while i + 1 < n and raw_glob[i + 1] == " ":
+                i += 1
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if strip_negation:
+        tail = tail.lstrip("!").strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _compile_single_smart_glob_body(pat: str) -> tuple[str, bool]:
     norm = pat.strip().replace("\\", "/")
     if norm.startswith("./"):
         norm = norm[2:]
     has_slash = "/" in norm
 
-    out: list[str] = ["^"]
+    out: list[str] = []
     i = 0
     n = len(norm)
     in_braces = 0
@@ -89,9 +135,31 @@ def _compile_smart_glob(pat: str, *, case_insensitive: bool = False) -> tuple[re
     while in_braces > 0:
         out.append(")")
         in_braces -= 1
-    out.append("$")
+    return "".join(out), has_slash
+
+
+def _compile_smart_glob(
+    pat: str,
+    *,
+    case_insensitive: bool = False,
+    strip_negation: bool = False,
+) -> tuple[re.Pattern[str], bool]:
+    """
+    Compile a VS Code / gitignore-style glob supporting `**/`, `/**/`, `/**`, `{a,b}`,
+    comma-separated multi-globs (`*.py, *.ts`), `*`, `?`, `[abc]` into `(compiled_regex, match_full_relpath)`.
+    """
+    sub_pats = _split_top_level_globs(pat, strip_negation=strip_negation)
     flags = re.IGNORECASE if case_insensitive else 0
-    return re.compile("".join(out), flags), has_slash
+    if len(sub_pats) <= 1:
+        single = sub_pats[0] if sub_pats else pat
+        body, has_slash = _compile_single_smart_glob_body(single)
+        return re.compile(f"^{body}$", flags), has_slash
+
+    alts: list[str] = []
+    for sp in sub_pats:
+        body, hs = _compile_single_smart_glob_body(sp)
+        alts.append(body if hs else f"(?:.+/)?{body}")
+    return re.compile(f"^(?:{'|'.join(alts)})$", flags), True
 
 
 class SearchAndGitMixin:
@@ -134,7 +202,13 @@ class SearchAndGitMixin:
             )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
         if not search_root.exists():
-            raise HarnessError(f"Search path does not exist: {self._rel(search_root, session_id=session_id)}")
+            raise HarnessError(
+                self._format_not_found_error(
+                    "Search path does not exist",
+                    self._rel(search_root, session_id=session_id),
+                    session_id=session_id,
+                )
+            )
         max_results = max(1, min(int(max_results), LIMITS.max_grep_results_cap))
         target_cap = eff_offset + max_results
         ctx = 0 if files_only else max(0, min(int(context_lines or 0), LIMITS.max_grep_context_lines))
@@ -164,10 +238,11 @@ class SearchAndGitMixin:
             if ctx > 0:
                 cmd.extend(["-C", str(ctx)])
             if include_glob:
-                cmd.extend(["--glob", include_glob])
+                for g_inc in _split_top_level_globs(include_glob):
+                    cmd.extend(["--glob", g_inc])
             if exclude_glob:
-                excl = exclude_glob.lstrip("!")
-                cmd.extend(["--glob", f"!{excl}"])
+                for g_exc in _split_top_level_globs(exclude_glob, strip_negation=True):
+                    cmd.extend(["--glob", f"!{g_exc}"])
             cmd.extend(["--", query, str(search_root)])
 
             per_file_lines: dict[str, dict[int, str]] = {}
@@ -282,8 +357,10 @@ class SearchAndGitMixin:
                 raise HarnessError(f"grep_search failed (rg exit code {rc}): {detail}")
 
             if not files_only:
+                used_grep_chars = 0
                 for rel_p, lno, ltxt in raw_hits[eff_offset : eff_offset + max_results]:
                     entry: dict[str, Any] = {"path": rel_p, "line": lno, "text": ltxt}
+                    est_chars = len(rel_p) + len(ltxt) + 12
                     if ctx > 0:
                         fmap = per_file_lines.get(rel_p, {})
                         entry["before"] = [
@@ -296,6 +373,13 @@ class SearchAndGitMixin:
                             for k in range(lno + 1, lno + ctx + 1)
                             if k in fmap
                         ]
+                        est_chars += sum(len(x["text"]) + 10 for x in entry["before"]) + sum(
+                            len(x["text"]) + 10 for x in entry["after"]
+                        )
+                    if matches and (used_grep_chars + est_chars) > LIMITS.max_grep_output_chars:
+                        truncated = True
+                        break
+                    used_grep_chars += est_chars
                     matches.append(entry)
             engine_used = "ripgrep"
         else:
@@ -488,6 +572,14 @@ class SearchAndGitMixin:
                 sess, pattern, path, exclude_pattern, sort_by, max_results, respect_gitignore
             )
         search_root = self.resolve_path(path, for_write=False, session_id=session_id)
+        if not search_root.exists():
+            raise HarnessError(
+                self._format_not_found_error(
+                    "Search directory does not exist",
+                    self._rel(search_root, session_id=session_id),
+                    session_id=session_id,
+                )
+            )
         max_results = max(1, min(int(max_results), LIMITS.max_find_files_cap))
         scan_limit = LIMITS.max_find_scan_limit if sort_by == "mtime" else (max_results + 1)
         files = self._walk_workspace_files(
@@ -570,7 +662,7 @@ class SearchAndGitMixin:
             else None
         )
         exc_compiled = (
-            _compile_smart_glob(norm_excl, case_insensitive=ci)
+            _compile_smart_glob(norm_excl, case_insensitive=ci, strip_negation=True)
             if norm_excl
             else None
         )
@@ -674,7 +766,17 @@ class SearchAndGitMixin:
     def git_inspect(
         self,
         subcommand: Literal[
-            "status", "diff", "staged_diff", "log", "show", "branches", "blame", "stash"
+            "status",
+            "diff",
+            "staged_diff",
+            "log",
+            "show",
+            "branches",
+            "blame",
+            "stash",
+            "tags",
+            "remotes",
+            "worktrees",
         ] = "status",
         target: str | None = None,
         stat_only: bool = False,
@@ -690,6 +792,7 @@ class SearchAndGitMixin:
             )
         with self._state_lock:
             ws_root = sess.workspace_root
+            cur_cwd = sess.current_cwd
 
         wsl_unc = (
             parse_windows_wsl_unc_path(str(ws_root))
@@ -700,19 +803,39 @@ class SearchAndGitMixin:
         if not use_wsl_git and shutil.which("git") is None:
             raise HarnessError("`git` binary is not installed on this machine.")
 
-        def _is_git_rev_or_range(raw_target: str) -> bool:
+        active_git_dir = (
+            ws_root
+            if use_wsl_git
+            else (
+                find_enclosing_git_root(cur_cwd, ws_root)
+                or find_enclosing_git_root(ws_root, ws_root)
+                or cur_cwd
+            )
+        )
+
+        def _try_resolve_workspace_path(raw_target: str) -> Path | None:
+            try:
+                return self.resolve_path(raw_target, for_write=False, session_id=session_id)
+            except HarnessError:
+                return None
+
+        def _adopt_git_root_for(cand: Path) -> None:
+            nonlocal active_git_dir
+            if use_wsl_git:
+                return
+            found = find_enclosing_git_root(cand, ws_root)
+            if found is not None:
+                active_git_dir = found
+
+        def _is_git_rev_or_range(raw_target: str, git_dir: Path) -> bool:
             t_clean = raw_target.strip()
             if not t_clean or t_clean.startswith("-"):
                 return False
             if not _SAFE_GIT_REV_RE.match(t_clean):
                 return False
-            # If an actual path exists on disk inside the workspace, prefer pathspec
-            try:
-                cand_p = self.resolve_path(t_clean, for_write=False, session_id=session_id)
-                if cand_p.exists():
-                    return False
-            except HarnessError:
-                pass
+            cand_p = _try_resolve_workspace_path(t_clean)
+            if cand_p is not None and cand_p.exists():
+                return False
             if ".." in t_clean:
                 return True
             if t_clean == "HEAD" or t_clean.startswith(("HEAD~", "HEAD^")):
@@ -722,7 +845,7 @@ class SearchAndGitMixin:
             try:
                 chk = subprocess.run(
                     ["git", "-c", "core.quotepath=false", "rev-parse", "--verify", "--quiet", f"{t_clean}^{{commit}}"],
-                    cwd=str(ws_root),
+                    cwd=str(git_dir),
                     capture_output=True,
                     text=True,
                     timeout=TIMEOUTS.git_quick_timeout_sec,
@@ -731,6 +854,19 @@ class SearchAndGitMixin:
             except (OSError, subprocess.SubprocessError):
                 return False
 
+        def _pathspec_arg(resolved: Path) -> str | None:
+            if not use_wsl_git:
+                try:
+                    if resolved.exists() and resolved.resolve() == active_git_dir.resolve():
+                        return None
+                except OSError:
+                    pass
+                if is_path_within(resolved, active_git_dir, windows_semantics=self.is_windows):
+                    return format_posix_relpath(resolved, active_git_dir)
+                return str(resolved)
+            return format_posix_relpath(resolved, ws_root)
+
+        targeted_repo_root_only = False
         git_args = ["git", "-c", "core.quotepath=false"]
         if subcommand == "status":
             git_args.extend(["status", "-sb"])
@@ -739,8 +875,12 @@ class SearchAndGitMixin:
                 if t_str.startswith("-"):
                     raise HarnessError("Invalid git status target.")
                 resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
-                rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                git_args.extend(["--", rel_t])
+                _adopt_git_root_for(resolved)
+                ps = _pathspec_arg(resolved)
+                if ps is not None:
+                    git_args.extend(["--", ps])
+                else:
+                    targeted_repo_root_only = True
         elif subcommand == "diff":
             git_args.append("diff")
             if stat_only:
@@ -749,12 +889,16 @@ class SearchAndGitMixin:
                 t_str = target.strip()
                 if t_str.startswith("-"):
                     raise HarnessError("Invalid git diff target.")
-                if _is_git_rev_or_range(t_str):
+                if _is_git_rev_or_range(t_str, active_git_dir):
                     git_args.append(t_str)
                 else:
                     resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
-                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                    git_args.extend(["--", rel_t])
+                    _adopt_git_root_for(resolved)
+                    ps = _pathspec_arg(resolved)
+                    if ps is not None:
+                        git_args.extend(["--", ps])
+                    else:
+                        targeted_repo_root_only = True
         elif subcommand == "staged_diff":
             git_args.extend(["diff", "--staged"])
             if stat_only:
@@ -763,12 +907,16 @@ class SearchAndGitMixin:
                 t_str = target.strip()
                 if t_str.startswith("-"):
                     raise HarnessError("Invalid git staged_diff target.")
-                if _is_git_rev_or_range(t_str):
+                if _is_git_rev_or_range(t_str, active_git_dir):
                     git_args.append(t_str)
                 else:
                     resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
-                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                    git_args.extend(["--", rel_t])
+                    _adopt_git_root_for(resolved)
+                    ps = _pathspec_arg(resolved)
+                    if ps is not None:
+                        git_args.extend(["--", ps])
+                    else:
+                        targeted_repo_root_only = True
         elif subcommand == "log":
             log_n = 40 if stat_only else max(40, min(int(max_lines), 300))
             git_args.extend(["log", "-n", str(log_n), "--oneline", "--decorate"])
@@ -778,12 +926,16 @@ class SearchAndGitMixin:
                 t_str = target.strip()
                 if t_str.startswith("-"):
                     raise HarnessError("Invalid git log target.")
-                if _is_git_rev_or_range(t_str):
+                if _is_git_rev_or_range(t_str, active_git_dir):
                     git_args.append(t_str)
                 else:
                     resolved = self.resolve_path(t_str, for_write=False, session_id=session_id)
-                    rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
-                    git_args.extend(["--", rel_t])
+                    _adopt_git_root_for(resolved)
+                    ps = _pathspec_arg(resolved)
+                    if ps is not None:
+                        git_args.extend(["--", ps])
+                    else:
+                        targeted_repo_root_only = True
         elif subcommand == "show":
             ref = target or "HEAD"
             if ref.startswith("-"):
@@ -795,9 +947,35 @@ class SearchAndGitMixin:
             else:
                 git_args.extend(["show", "--stat", "--patch", ref])
         elif subcommand == "branches":
+            if target and not target.strip().startswith("-"):
+                cand_b = _try_resolve_workspace_path(target.strip())
+                if cand_b is not None and cand_b.is_dir():
+                    _adopt_git_root_for(cand_b)
             git_args.extend(["branch", "-vv", "--all"])
         elif subcommand == "stash":
+            if target and not target.strip().startswith("-"):
+                cand_s = _try_resolve_workspace_path(target.strip())
+                if cand_s is not None and cand_s.is_dir():
+                    _adopt_git_root_for(cand_s)
             git_args.extend(["stash", "list"])
+        elif subcommand == "tags":
+            if target and not target.strip().startswith("-"):
+                cand_t = _try_resolve_workspace_path(target.strip())
+                if cand_t is not None and cand_t.is_dir():
+                    _adopt_git_root_for(cand_t)
+            git_args.extend(["tag", "-l", "--sort=-creatordate", "-n1"])
+        elif subcommand == "remotes":
+            if target and not target.strip().startswith("-"):
+                cand_r = _try_resolve_workspace_path(target.strip())
+                if cand_r is not None and cand_r.is_dir():
+                    _adopt_git_root_for(cand_r)
+            git_args.extend(["remote", "-v"])
+        elif subcommand == "worktrees":
+            if target and not target.strip().startswith("-"):
+                cand_w = _try_resolve_workspace_path(target.strip())
+                if cand_w is not None and cand_w.is_dir():
+                    _adopt_git_root_for(cand_w)
+            git_args.extend(["worktree", "list"])
         elif subcommand == "blame":
             if not target or not target.strip():
                 raise HarnessError("Provide `target` file path when subcommand='blame'.")
@@ -807,9 +985,18 @@ class SearchAndGitMixin:
                 raise HarnessError(
                     self._format_not_found_error("Blame target is not an existing file", rel_miss, session_id=session_id)
                 )
+            _adopt_git_root_for(resolved)
             s_ln = max(1, int(start_line or 1))
             e_ln = max(s_ln, int(end_line or (s_ln + 199)))
-            rel_t = format_posix_relpath(resolved, ws_root) if use_wsl_git else str(resolved)
+            rel_t = (
+                format_posix_relpath(resolved, ws_root)
+                if use_wsl_git
+                else (
+                    format_posix_relpath(resolved, active_git_dir)
+                    if is_path_within(resolved, active_git_dir, windows_semantics=self.is_windows)
+                    else str(resolved)
+                )
+            )
             git_args.extend(["blame", "--date=short", "-L", f"{s_ln},{e_ln}", "--", rel_t])
         else:
             raise HarnessError(f"Unsupported git subcommand: {subcommand}")
@@ -828,7 +1015,7 @@ class SearchAndGitMixin:
             run_dir = str(Path.home())
         else:
             cmd = git_args
-            run_dir = str(ws_root)
+            run_dir = str(active_git_dir)
 
         proc = subprocess.run(
             cmd,
@@ -840,7 +1027,12 @@ class SearchAndGitMixin:
             timeout=TIMEOUTS.git_cmd_timeout_sec,
         )
         lines = (proc.stdout or proc.stderr).splitlines()
-        if subcommand == "diff" and not target and proc.returncode == 0 and not use_wsl_git:
+        if (
+            subcommand == "diff"
+            and (not target or targeted_repo_root_only)
+            and proc.returncode == 0
+            and not use_wsl_git
+        ):
             try:
                 untracked_proc = subprocess.run(
                     ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
@@ -878,7 +1070,7 @@ class SearchAndGitMixin:
             sliced = lines[s_out - 1 : e_out] if total_lines > 0 else []
             truncated = (e_out < total_lines) or (s_out > 1 and total_lines > 0)
 
-        return {
+        out_git: dict[str, Any] = {
             "subcommand": subcommand,
             "exit_code": proc.returncode,
             "total_lines": total_lines,
@@ -888,3 +1080,8 @@ class SearchAndGitMixin:
             "truncated": truncated,
             "output": "\n".join(sliced),
         }
+        if not use_wsl_git and active_git_dir != ws_root and is_path_within(
+            active_git_dir, ws_root, windows_semantics=self.is_windows
+        ):
+            out_git["repo"] = format_posix_relpath(active_git_dir, ws_root)
+        return out_git

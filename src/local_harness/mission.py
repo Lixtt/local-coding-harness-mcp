@@ -289,16 +289,25 @@ def normalize_milestones_input(raw_milestones: list[Any] | None) -> list[dict[st
             st = str(item.get("status") or "pending").strip().lower()
             if st not in ("pending", "in_progress", "blocked", "completed", "skipped"):
                 st = "pending"
-            raw_exp = item.get("expect_files") or []
+            raw_exp = (
+                item.get("expect_files")
+                if item.get("expect_files") is not None
+                else (item.get("files") or [])
+            )
             if isinstance(raw_exp, str):
                 exp_list = [raw_exp.strip()] if raw_exp.strip() else []
             else:
                 exp_list = [str(x).strip() for x in raw_exp if str(x).strip()]
-            r_cmd = str(item.get("run_cmd") or "").strip() or None
-            v_cmd = str(item.get("verify_cmd") or "").strip() or None
+            r_cmd = str(item.get("run_cmd") or item.get("cmd") or item.get("command") or "").strip() or None
+            v_cmd = str(item.get("verify_cmd") or item.get("check") or item.get("test_cmd") or "").strip() or None
             _validate_command_safety(r_cmd, f"milestones[{raw_id}].run_cmd")
             _validate_command_safety(v_cmd, f"milestones[{raw_id}].verify_cmd")
-            max_ret = max(0, min(10, int(item.get("max_retries") or 0)))
+            raw_retries = (
+                item.get("max_retries")
+                if item.get("max_retries") is not None
+                else (item.get("retries") or 0)
+            )
+            max_ret = max(0, min(10, int(raw_retries)))
             raw_to = item.get("timeout_sec")
             to_sec = max(5, min(86_400, int(raw_to))) if raw_to is not None else None
             normalized.append(

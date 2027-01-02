@@ -183,8 +183,12 @@ class RemoteSshAndPersistenceTests(DualWorkspaceTestCase):
                 new_text="return lr * 0.5",
                 session_id="gpu_sess",
             )
-        r_view = ide_eng.view_file("trainer/loop.py:1-5", session_id="gpu_sess")
+        r_view = ide_eng.view_file("trainer/loop.py@TrainerEngine", session_id="gpu_sess")
         self.assertIn("TrainerEngine", r_view["content"])
+        self.assertIn("Resolved @TrainerEngine", r_view.get("note", ""))
+        r_ff = ide_eng.find_files(pattern="*.py, *.toml", session_id="gpu_sess")
+        self.assertTrue(any(f.endswith(".py") for f in r_ff["files"]))
+        self.assertTrue(any(f.endswith(".toml") for f in r_ff["files"]))
         r_edit = ide_eng.edit_file(
             "trainer/loop.py",
             old_text="return lr * 0.9",
@@ -192,6 +196,7 @@ class RemoteSshAndPersistenceTests(DualWorkspaceTestCase):
             session_id="gpu_sess",
         )
         self.assertEqual(r_edit["replacements"], 1)
+        self.assertEqual(r_edit["line_delta"], 0)
         r_diff = ide_eng.git_inspect("diff", session_id="gpu_sess")
         self.assertIn("lr * 0.5", r_diff["output"])
 

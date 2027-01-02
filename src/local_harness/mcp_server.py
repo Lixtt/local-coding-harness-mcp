@@ -1,4 +1,4 @@
-"""FastMCP 15-tool orthogonal IDE + Long-Horizon Mission + Remote-SSH server definition, ASGI app, and CLI."""
+"""FastMCP 16-tool orthogonal IDE + Context Memory + Long-Horizon Mission + Remote-SSH server definition."""
 
 from __future__ import annotations
 
@@ -47,14 +47,14 @@ MCP_SERVER_DESCRIPTION = (
 )
 
 MCP_SERVER_INSTRUCTIONS = f"""\
-Local Coding Harness MCP (v{HARNESS_VERSION}) — Web-First Local & Remote-SSH IDE Operational Playbook:
-1. ORIENT & REMOTE-SSH IDE SESSIONS: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id` to work concurrently across local repos and remote SSH servers; session bindings and checkpoints persist across restarts). State-only updates (`cwd`/`env`/`mode` on the same workspace) auto-return a token-lean `brief` state summary (pass `brief=False` for full tree/docs). Read auto-discovered `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` and `ssh_hosts` aliases.
-2. IDE NAVIGATION, TAIL READS, REFERENCES & DIAGNOSTICS: Jump to any class/function definition and call sites with `code_outline(symbol='Name', include_references=True)`, map files/directories with `code_outline(path=...)`, and run `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`) before/after edits. Use `grep_search` (`word_match=True`, `offset=N` pagination, `context_lines=2`, `files_only=True`) and batch multi-file slice reads (`["src/a.py:40-120", "app.log:-80", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`) with `read_files`; `view_file` also supports inline slices (`path:10-80`, `path:-80`), negative tail offsets, `.pdf`/`.pptx`/`.docx`/`.xlsx` inside a sub-3s OS-killed timeout sandbox, `.ipynb` cells, and multimodal `ImageContent` (auto-downscaling oversized >5 MB images when Pillow is installed).
-3. SURGICAL EDITS, SYNTAX GUARD & CHECKPOINT UNDO: Always read a file before modifying it. `edit_file` (4-tier adaptive matching + `.ipynb` cells), `apply_patch` (Codex V4A `*** Begin Patch` + Unified Git Diff + structured `operations`), and `write_file` automatically run sub-2ms syntax validation (`.py`, `.ipynb`, `.json`, `.toml`, `.xml`) and persist disk-backed `checkpoint_id`s — rewind anytime via `fs_manage(action='undo', checkpoint_id='cp_...')` (recent checkpoints also appear read-only in `harness_init`).
-4. FILESYSTEM, CROSS-HOST SYNC & GIT: Use `fs_manage` for `stat`/`mkdir`/`copy`/`move`/`delete` as well as `upload`/`download` (and remote-to-remote `ssh://hostA/...` -> `ssh://hostB/...` `copy`), and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`, supporting `stat_only=True`, rev/range targets like `HEAD~3..HEAD`, and `start_line`/`end_line` pagination) for read-only Git review.
-5. IN-TURN SAFE BOUNDED WAIT (<=12s CHUNKS): Use `execute_bash` (automatically remote on `ssh://` sessions, or pass `ssh_target='<host>'` and optional per-call `env=['K=V']`, default 8s sync wait) and call `manage_task(action='wait', timeout_ms=10000, until_regex=...)` repeatedly in safe <=12s chunks to follow builds, servers, or training runs within the active Web turn without triggering 20s MCP client timeouts.
-6. LONG-HORIZON MISSIONS & UNATTENDED PURE-PYTHON PIPELINES (ZERO LOCAL LLM CLI DEPENDENCY): You (the Web AI) are the sole reasoning brain — never rely on local coding CLIs (`claude`/`codex`/`gemini` CLI). Persist goals and executable gates via `mission_control(action='init', goal=..., milestones=[{{'id': 'm1', 'title': '...', 'run_cmd': '...', 'verify_cmd': '...', 'expect_files': [...], 'max_retries': 1}}], timebox_minutes=...)`; launch unattended multi-stage background execution while the browser tab is closed via `mission_control(action='run_pipeline')` (auto-chains `m1 -> m2 -> completed` or pauses in `needs_attention` with `.harness/logs/pipeline_<id>.log` tails for you to fix); record `add_dead_end` lessons and `timer_set` / `watch_task_id` watchdogs surfaced via `[MISSION HUD]`.
-7. LOCAL SKILLS & USER CLIs: Check `Installed Agent Skills` in `harness_init`. When a request matches a local domain skill (e.g. `@skill:lark-doc`, `@skill:lark-im`), call `view_file('@skill:<name>')` (read-only across all workspaces) and invoke its domain CLI binary (such as `lark-cli`, `gh`, `uv`) via `execute_bash` (pass `shell='pwsh'` if tagged `@pwsh` on WSL2).
+Local Coding Harness MCP (v{HARNESS_VERSION}) — Web-First Cross-Platform (Windows/Linux/WSL2/macOS) & Remote-SSH IDE Playbook:
+1. ORIENT, MULTI-REPO & CONTEXT RECOVERY: Call `harness_init` first (pass local `workspace='/path'` OR Remote-SSH `workspace='ssh://<host>/<path>'`, `mode`, persistent `cwd`, `env`, and `session_id`; multi-repo parent workspaces auto-list `child repos` and merge sub-repo `AGENTS.md`/`CLAUDE.md`/`GEMINI.md` when `cwd='subrepo'`). `harness_init` also surfaces any saved `active_context` & `active_mission` so post-compaction or new chat tabs recover instantly.
+2. FIRST-CLASS CONTEXT MANAGEMENT (`context_manage`): Maintain live `focus` & `steps` checklists, persist verified `decisions`, `findings`, and `key_files` in `.harness/context.json`, save scratchpad/plan artifacts via `write_note`/`read_note` (`.harness/notes/`), and generate one-call compaction snapshots via `context_manage(action='handoff')`. Pass `skip_unchanged=True` to `read_files` when re-polling files to avoid re-sending unchanged text.
+3. 1-ROUNDTRIP SYMBOL SLICES, STRUCTURED INSPECTORS & DIAGNOSTICS: Jump to one or multiple definitions & call sites in 1 call via `code_outline(symbol='SymA, ClassB.method', include_references=True)` or read target functions/centered lines directly via `view_file` / `read_files` (`["src/a.py@ClassB.method", "src/b.py:~120", "app.log:-80", "db.sqlite", "pkg.whl", "paper.pdf#page=1-5", "deck.pptx#slide=1-10", "data.xlsx#sheet=1"]`). `view_file` natively renders SQLite schemas/sample rows and ZIP/TAR/WHL archive TOCs read-only without bash. Use `grep_search` & `find_files` (comma-separated multi-globs `'*.py, *.ts'`, `word_match=True`, `offset=N`) and `code_diagnostics` (`syntax`, `ruff`, `pyright`, `mypy`, `tsc`, `cargo`, `go`).
+4. SURGICAL EDITS, NOTEBOOK CELL OPS, SELF-HEALING & UNDO: Always read a file (`view_file` or `read_files`, including `path@Symbol`) before modifying it. `edit_file` supports 4-tier space/tab adaptive matching, smart-quote/escape mismatch diagnostics, and full `.ipynb` cell editing/append/insert/delete (`cell_action`). `edit_file`, `apply_patch`, and `write_file` attach inline 5-line syntax error snippets and persist disk-backed `checkpoint_id`s — rewind anytime via `fs_manage(action='undo', checkpoint_id='cp_...')`.
+5. FILESYSTEM TREE, CROSS-HOST SYNC & MULTI-REPO GIT: Use `fs_manage` for `stat`/`tree`/`mkdir`/`copy`/`move`/`delete` and SSH `upload`/`download`/`copy`, and `git_inspect` (`status`, `diff`, `staged_diff`, `log`, `show`, `branches`, `blame`, `stash`, `tags`, `remotes`, `worktrees`, auto-resolving sub-repos from `cwd` or `target='subrepo'`).
+6. IN-TURN SAFE BOUNDED WAIT (<=12s CHUNKS), AUTO-VENV & RECOVERY HINTS: `execute_bash` auto-prepends the active project's `.venv` and `node_modules/.bin` (shielded against macOS `path_helper`), spotlights middle-of-log errors on truncated test runs, and emits cross-OS `[RECOVERY HINT]` guidance on non-zero exits. Follow long runs via `manage_task(action='wait', timeout_ms=10000, until_regex=...)`.
+7. LONG-HORIZON MISSIONS & LOCAL SKILLS: Use `mission_control` (`init`, `run_pipeline`, `verify`, `add_dead_end`, `timer_set`) for unattended pure-Python background pipelines with zero local coding CLI dependency, and inspect discovered `@skill:<name>` handles via `view_file('@skill:<name>')`.
 """
 
 
@@ -85,6 +85,16 @@ class PatchOperationSpec(TypedDict, total=False):
     src: Annotated[str, Field(description="Source path when op='move' or 'rename'.")]
     dst: Annotated[str, Field(description="Destination path when op='move' or 'rename'.")]
     move_to: Annotated[str, Field(description="Optional destination path to move file after op='edit'.")]
+
+
+class ContextStepSpec(TypedDict, total=False):
+    """Single live checklist item inside `context_manage(action='update', steps=[...])`."""
+
+    title: Annotated[str, Field(description="Short imperative title of the step, e.g. 'Audit auth middleware'.")]
+    status: Annotated[
+        Literal["pending", "in_progress", "done", "skipped", "blocked", "failed"],
+        Field(description="Current step status: pending, in_progress, done, skipped, blocked, or failed."),
+    ]
 
 
 class MilestoneSpec(TypedDict, total=False):
@@ -187,13 +197,24 @@ def _build_argument_hint(
         "file_path": "path",
         "filepath": "path",
         "filename": "path",
+        "file": "path",
+        "file_paths": "paths",
+        "files": "paths",
         "dir": "path",
         "directory": "path",
+        "src": "path",
+        "source": "path",
         "dest": "dst",
         "destination": "dst",
+        "to": "dst",
         "old_string": "old_text",
         "new_string": "new_text",
+        "target": "old_text",
+        "replacement": "new_text",
         "cmd": "command",
+        "cwd_path": "cwd",
+        "working_dir": "cwd",
+        "workdir": "cwd",
         "glob": "include_glob",
         "patch": "patch_text",
         "diff": "patch_text",
@@ -201,19 +222,25 @@ def _build_argument_hint(
         "timeout": "timeout_ms",
         "timeout_ms": "wait_ms_before_async",
         "wait_ms": "wait_ms_before_async",
+        "lines": "max_lines",
         "max_lines": "max_lines_per_file",
         "regex": "until_regex",
         "input": "input_text",
         "command": "run_cmd",
         "status": "milestone_status",
         "seconds": "delay_sec",
+        "subcmd": "subcommand",
+        "linter_name": "linter",
     }
     nested_hints = {
         "old_string": "old_text",
         "new_string": "new_text",
+        "target": "old_text",
+        "replacement": "new_text",
         "file_path": "path",
         "dest": "dst",
         "destination": "dst",
+        "to": "dst",
     }
     tips: list[str] = []
     for key in unexpected:
@@ -229,6 +256,10 @@ def _build_argument_hint(
             alt = "run_cmd"
         elif key == "timeout" and "wait_ms_before_async" in props and "timeout_ms" not in props:
             alt = "wait_ms_before_async"
+        elif key == "target" and "path" in props and "old_text" not in props:
+            alt = "path"
+        elif key == "glob" and "pattern" in props and "include_glob" not in props:
+            alt = "pattern"
         if alt and alt in props and f"'{key}' -> '{alt}'" not in tips:
             tips.append(f"'{key}' -> '{alt}'")
         elif key == "paths" and "path" in props:
@@ -425,9 +456,11 @@ def build_mcp_server(
     def _run_safe(tool_name: str, fn: Callable[..., dict[str, Any]], **kwargs: Any) -> Any:
         try:
             res = fn(**kwargs)
-            if tool_name not in ("harness_init", "mission_control") and isinstance(res, dict):
+            if tool_name not in ("harness_init", "mission_control", "context_manage") and isinstance(res, dict):
                 sid = str(kwargs.get("session_id") or NAMING.default_session_id)
-                hud = engine.collect_ambient_hud(session_id=sid, tool_name=tool_name)
+                hud = engine.collect_ambient_hud(session_id=sid, tool_name=tool_name) or engine.collect_context_hud(
+                    session_id=sid, tool_name=tool_name
+                )
                 if hud:
                     res = {**res, "_ambient_hud": hud}
             return format_tool_result(tool_name, res, output_format=resolved_format)
@@ -491,7 +524,7 @@ def build_mcp_server(
     def view_file(
         path: Annotated[
             str,
-            Field(description="File/dir path, inline slice (`a.py:10-80`, `app.log:-80`), doc selector (`doc.pdf#page=1-5`, `deck.pptx#slide=1-10`, `book.xlsx#sheet=1`, `spec.docx#para=1-60`), or `@skill:<name>`."),
+            Field(description="File/dir path, symbol slice (`a.py@Class.method`), centered slice (`a.py:~120`, `a.py:120~20`), line/tail slice (`a.py:10-80`, `app.log:-80`), doc selector (`doc.pdf#page=1-5`, `deck.pptx#slide=1-10`, `book.xlsx#sheet=1`, `spec.docx#para=1-60`), or `@skill:<name>`."),
         ],
         start_line: Annotated[
             int | None,
@@ -524,7 +557,9 @@ def build_mcp_server(
                 stat_only=stat_only,
                 session_id=session_id,
             )
-            hud = engine.collect_ambient_hud(session_id=session_id, tool_name="view_file")
+            hud = engine.collect_ambient_hud(session_id=session_id, tool_name="view_file") or engine.collect_context_hud(
+                session_id=session_id, tool_name="view_file"
+            )
             if hud and isinstance(res, dict):
                 res = {**res, "_ambient_hud": hud}
             if res.get("is_image") and res.get("image_base64"):
@@ -557,7 +592,7 @@ def build_mcp_server(
     def read_files(
         paths: Annotated[
             list[str],
-            Field(description="Up to 64 paths with optional inline slices (`a.py:10-80`, `app.log:-50`, `doc.pdf#page=1-3`)."),
+            Field(description="Up to 64 paths with optional `@Symbol` (`a.py@MyClass.run`), centered (`a.py:~120`), line/tail (`a.py:10-80`, `app.log:-50`), or doc (`doc.pdf#page=1-3`) slices."),
         ],
         max_lines_per_file: Annotated[
             int,
@@ -567,6 +602,10 @@ def build_mcp_server(
             int,
             Field(description="Default 1-indexed start line for files without an inline slice."),
         ] = 1,
+        skip_unchanged: Annotated[
+            bool,
+            Field(description="Skip re-transmitting full contents of files unchanged since earlier read in this session."),
+        ] = False,
         session_id: Annotated[
             str,
             Field(description="Target session slot."),
@@ -579,6 +618,7 @@ def build_mcp_server(
             paths=paths,
             max_lines_per_file=max_lines_per_file,
             start_line=start_line,
+            skip_unchanged=skip_unchanged,
             session_id=session_id,
         )
 
@@ -590,7 +630,7 @@ def build_mcp_server(
         ] = ".",
         symbol: Annotated[
             str | None,
-            Field(description="Symbol name to jump to definitions across workspace (e.g. 'MyClass' or 'MyClass.')."),
+            Field(description="Symbol name(s) to jump to definitions across workspace (e.g. 'MyClass', 'MyClass.run', or comma-separated 'SymA, SymB')."),
         ] = None,
         max_depth: Annotated[
             int,
@@ -684,11 +724,11 @@ def build_mcp_server(
         ] = False,
         include_glob: Annotated[
             str | None,
-            Field(description="Only search matching files (e.g. '*.py', 'src/**/*.ts')."),
+            Field(description="Only search matching files (supports comma-separated globs like '*.py, *.ts' or 'src/**/*.ts')."),
         ] = None,
         exclude_glob: Annotated[
             str | None,
-            Field(description="Exclude matching files/globs (e.g. '*.lock', 'tests/**')."),
+            Field(description="Exclude matching files/globs (e.g. '*.lock, tests/**')."),
         ] = None,
         context_lines: Annotated[
             int,
@@ -743,7 +783,7 @@ def build_mcp_server(
     def find_files(
         pattern: Annotated[
             str,
-            Field(description="Glob pattern supporting `**/`, `{a,b}`, `*`, `?` (default '*')."),
+            Field(description="Glob pattern supporting comma-separated globs (`*.py, *.ts`), `**/`, `{a,b}`, `*`, `?` (default '*')."),
         ] = "*",
         path: Annotated[
             str,
@@ -786,7 +826,19 @@ def build_mcp_server(
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def git_inspect(
         subcommand: Annotated[
-            Literal["status", "diff", "staged_diff", "log", "show", "branches", "blame", "stash"],
+            Literal[
+                "status",
+                "diff",
+                "staged_diff",
+                "log",
+                "show",
+                "branches",
+                "blame",
+                "stash",
+                "tags",
+                "remotes",
+                "worktrees",
+            ],
             Field(description="Read-only Git query subcommand."),
         ] = "status",
         target: Annotated[
@@ -855,8 +907,16 @@ def build_mcp_server(
         ] = None,
         cell_index: Annotated[
             int | None,
-            Field(description="0-based cell index when editing `.ipynb` Jupyter Notebooks."),
+            Field(description="0-based cell index when editing, inserting, or deleting `.ipynb` Jupyter Notebook cells."),
         ] = None,
+        cell_action: Annotated[
+            Literal["replace", "insert_after", "insert_before", "append", "delete"],
+            Field(description="Jupyter Notebook cell action: replace (default), insert_after, insert_before, append, or delete."),
+        ] = "replace",
+        cell_type: Annotated[
+            Literal["code", "markdown"],
+            Field(description="Jupyter Notebook cell type when inserting or appending a new cell."),
+        ] = "code",
         dry_run: Annotated[
             bool,
             Field(description="Preview diff & syntax check without writing to disk."),
@@ -876,6 +936,8 @@ def build_mcp_server(
             replace_all=replace_all,
             edits=edits,
             cell_index=cell_index,
+            cell_action=cell_action,
+            cell_type=cell_type,
             dry_run=dry_run,
             session_id=session_id,
         )
@@ -951,8 +1013,19 @@ def build_mcp_server(
     @mcp.tool(annotations=DESTRUCTIVE_FS_ANNOTATIONS)
     def fs_manage(
         action: Annotated[
-            Literal["stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"],
-            Field(description="Operation: stat, mkdir, copy, move, delete, upload, download, checkpoints, or undo."),
+            Literal[
+                "stat",
+                "tree",
+                "mkdir",
+                "copy",
+                "move",
+                "delete",
+                "upload",
+                "download",
+                "checkpoints",
+                "undo",
+            ],
+            Field(description="Operation: stat, tree, mkdir, copy, move, delete, upload, download, checkpoints, or undo."),
         ],
         path: Annotated[
             str,
@@ -974,12 +1047,16 @@ def build_mcp_server(
             str | None,
             Field(description="Target checkpoint ID (e.g. 'cp_0002') when action='undo' (defaults to latest checkpoint)."),
         ] = None,
+        max_depth: Annotated[
+            int,
+            Field(description="Max directory nesting depth (1-6) when action='tree'."),
+        ] = 3,
         session_id: Annotated[
             str,
             Field(description="Target session slot."),
         ] = NAMING.default_session_id,
     ) -> Any:
-        """Perform safe filesystem operations (`stat`, `mkdir`, `copy`, `move`, `delete`), cross-host SSH transfers (`upload`, `download`, remote-to-remote `copy`), and IDE checkpoint rewinds (`checkpoints`, `undo` with optional `checkpoint_id`)."""
+        """Perform safe filesystem operations (`stat`, `tree`, `mkdir`, `copy`, `move`, `delete`), cross-host SSH transfers (`upload`, `download`, remote-to-remote `copy`), and IDE checkpoint rewinds (`checkpoints`, `undo` with optional `checkpoint_id`)."""
         return _run_safe(
             "fs_manage",
             engine.fs_manage,
@@ -989,6 +1066,7 @@ def build_mcp_server(
             recursive=recursive,
             overwrite=overwrite,
             checkpoint_id=checkpoint_id,
+            max_depth=max_depth,
             session_id=session_id,
         )
 
@@ -1221,6 +1299,90 @@ def build_mcp_server(
             delay_sec=delay_sec,
             interval_sec=interval_sec,
             watch_task_id=watch_task_id,
+            session_id=session_id,
+        )
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def context_manage(
+        action: Annotated[
+            Literal[
+                "status",
+                "update",
+                "handoff",
+                "write_note",
+                "read_note",
+                "list_notes",
+                "delete_note",
+                "prune_cache",
+                "clear",
+            ],
+            Field(description="Context action: status, update, handoff, write_note/read_note/list_notes/delete_note, prune_cache, or clear."),
+        ] = "status",
+        focus: Annotated[
+            str | None,
+            Field(description="[update/handoff] Concise active high-level task focus phrase."),
+        ] = None,
+        summary: Annotated[
+            str | None,
+            Field(description="[update/handoff] High-level working summary for compaction resilience."),
+        ] = None,
+        steps: Annotated[
+            list[ContextStepSpec | str] | None,
+            Field(description="[update/handoff] Ordered step checklist: list of {title, status} or step strings."),
+        ] = None,
+        decisions: Annotated[
+            list[str] | None,
+            Field(description="[update/handoff] Architectural decisions and rationale to persist across sessions."),
+        ] = None,
+        findings: Annotated[
+            list[str] | None,
+            Field(description="[update/handoff] Verified codebase facts, invariants, and debug findings."),
+        ] = None,
+        key_files: Annotated[
+            list[str] | None,
+            Field(description="[update/handoff] Pinned file or `path@Symbol` handles for instant orientation."),
+        ] = None,
+        open_questions: Annotated[
+            list[str] | None,
+            Field(description="[update/handoff] Unresolved questions or pending user decisions."),
+        ] = None,
+        replace_lists: Annotated[
+            bool,
+            Field(description="[update] Replace decisions/findings/key_files/open_questions instead of appending unique items."),
+        ] = False,
+        note_name: Annotated[
+            str | None,
+            Field(description="[write_note/read_note/delete_note] Scratchpad filename under `.harness/notes/` (e.g. 'plan.md')."),
+        ] = None,
+        content: Annotated[
+            str | None,
+            Field(description="[write_note] Markdown or text content to save into the scratchpad note."),
+        ] = None,
+        append: Annotated[
+            bool,
+            Field(description="[write_note] Append to existing note instead of overwriting."),
+        ] = False,
+        session_id: Annotated[
+            str,
+            Field(description="Target session slot."),
+        ] = NAMING.default_session_id,
+    ) -> Any:
+        """Manage working context, live focus and step checklists, durable architectural decisions and findings, persistent scratchpad notes, and compaction handoff snapshots across Web AI sessions."""
+        return _run_safe(
+            "context_manage",
+            engine.context_manage,
+            action=action,
+            focus=focus,
+            summary=summary,
+            steps=steps,
+            decisions=decisions,
+            findings=findings,
+            key_files=key_files,
+            open_questions=open_questions,
+            replace_lists=replace_lists,
+            note_name=note_name,
+            content=content,
+            append=append,
             session_id=session_id,
         )
 

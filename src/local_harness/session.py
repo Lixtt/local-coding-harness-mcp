@@ -11,6 +11,7 @@ from typing import Any
 from .config import INSTRUCTION_CANDIDATES, NAMING, STACK_MARKERS
 from .encoding import decode_text_bytes
 from .exceptions import HarnessMode
+from .platform_utils import format_posix_relpath
 from .skills import discover_installed_skills
 from .ssh_remote import SshEndpoint, discover_ssh_host_aliases
 
@@ -70,6 +71,9 @@ class WorkspaceSession:
     last_known_checkpoint_seq: int = 0
     cached_mission: dict[str, Any] | None = None
     cached_mission_mtime_ns: int = -1
+    modified_files: dict[str, dict[str, Any]] = field(default_factory=dict)
+    recent_commands: list[dict[str, Any]] = field(default_factory=list)
+    context_hud_tick: int = 0
     created_at: float = field(default_factory=time.time)
     last_accessed: float = field(default_factory=time.time)
 
@@ -115,10 +119,60 @@ class WorkspaceSession:
     def touch(self) -> None:
         self.last_accessed = time.time()
 
+    def record_file_modification(
+        self,
+        rel_path: str,
+        op: str,
+        checkpoint_id: str | None = None,
+    ) -> None:
+        if not rel_path:
+            return
+        now = time.time()
+        ts_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        prev = self.modified_files.get(rel_path) or {}
+        self.modified_files[rel_path] = {
+            "last_op": op,
+            "count": int(prev.get("count") or 0) + 1,
+            "updated_at": ts_iso,
+            "ts_epoch": now,
+            "checkpoint_id": checkpoint_id or prev.get("checkpoint_id"),
+        }
+        if len(self.modified_files) > 128:
+            oldest = min(self.modified_files.items(), key=lambda kv: float(kv[1].get("ts_epoch", 0.0)))[0]
+            self.modified_files.pop(oldest, None)
+
+    def record_command_history(
+        self,
+        command: str,
+        cwd: str,
+        *,
+        status: str,
+        exit_code: int | None = None,
+        duration_ms: int | None = None,
+        task_id: str | None = None,
+    ) -> None:
+        preview = re.sub(r"\s+", " ", command.strip())[:120]
+        entry: dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "command": preview,
+            "cwd": cwd,
+            "status": status,
+        }
+        if exit_code is not None:
+            entry["exit_code"] = exit_code
+        if duration_ms is not None:
+            entry["duration_ms"] = duration_ms
+        if task_id:
+            entry["task_id"] = task_id
+        self.recent_commands.append(entry)
+        if len(self.recent_commands) > 16:
+            del self.recent_commands[:-16]
+
 
 def discover_project_context(
     ws_root: Path,
     *,
+    focus_dir: Path | None = None,
     max_preview_lines: int = 45,
     max_preview_chars: int = 2400,
     is_wsl: bool = False,
@@ -127,38 +181,59 @@ def discover_project_context(
     """
     Auto-discover project instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, etc.)
     and language/build stack markers so remote AI clients orient immediately on Turn 1.
+    When `focus_dir` points to a sub-project inside a multi-repo `ws_root`, its markers and
+    instruction files are merged automatically.
     """
+    scan_roots: list[Path] = [ws_root]
+    if focus_dir is not None:
+        try:
+            if focus_dir.resolve() != ws_root.resolve() and ws_root.resolve() in focus_dir.resolve().parents:
+                scan_roots.append(focus_dir)
+        except OSError:
+            pass
+
     detected_stack: list[str] = []
-    for rel_marker, label in STACK_MARKERS:
-        if (ws_root / rel_marker).exists():
-            detected_stack.append(label)
+    for root_dir in scan_roots:
+        for rel_marker, label in STACK_MARKERS:
+            if label not in detected_stack and (root_dir / rel_marker).exists():
+                detected_stack.append(label)
 
     instruction_files: list[dict[str, Any]] = []
-    for rel_doc in INSTRUCTION_CANDIDATES:
-        p = ws_root / rel_doc
-        if not p.is_file():
-            continue
-        try:
-            raw = p.read_bytes()
-            dec = decode_text_bytes(raw)
-            if dec is None:
+    seen_doc_paths: set[str] = set()
+    for root_dir in scan_roots:
+        for rel_doc in INSTRUCTION_CANDIDATES:
+            p = root_dir / rel_doc
+            if not p.is_file():
                 continue
-            lines = dec.text.replace("\r\n", "\n").splitlines()
-            preview = "\n".join(lines[:max_preview_lines])
-            truncated = len(lines) > max_preview_lines
-            if len(preview) > max_preview_chars:
-                preview = preview[:max_preview_chars] + "\n... [truncated]"
-                truncated = True
-            instruction_files.append(
-                {
-                    "path": rel_doc,
-                    "total_lines": len(lines),
-                    "truncated": truncated,
-                    "preview": preview,
-                }
-            )
-        except OSError:
-            continue
+            try:
+                resolved_key = str(p.resolve())
+            except OSError:
+                resolved_key = str(p)
+            if resolved_key in seen_doc_paths:
+                continue
+            seen_doc_paths.add(resolved_key)
+            disp_rel = rel_doc if root_dir == ws_root else format_posix_relpath(p, ws_root)
+            try:
+                raw = p.read_bytes()
+                dec = decode_text_bytes(raw)
+                if dec is None:
+                    continue
+                lines = dec.text.replace("\r\n", "\n").splitlines()
+                preview = "\n".join(lines[:max_preview_lines])
+                truncated = len(lines) > max_preview_lines
+                if len(preview) > max_preview_chars:
+                    preview = preview[:max_preview_chars] + "\n... [truncated]"
+                    truncated = True
+                instruction_files.append(
+                    {
+                        "path": disp_rel,
+                        "total_lines": len(lines),
+                        "truncated": truncated,
+                        "preview": preview,
+                    }
+                )
+            except OSError:
+                continue
 
     installed_skills = discover_installed_skills(
         ws_root,

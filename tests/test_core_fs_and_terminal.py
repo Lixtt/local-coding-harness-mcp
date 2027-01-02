@@ -300,6 +300,7 @@ class CoreFsTerminalAndSecurityTests(unittest.TestCase):
             "grep_search",
             "find_files",
             "git_inspect",
+            "context_manage",
         }
         expected_mutating = {
             "edit_file",
@@ -752,11 +753,12 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         blocks = mcp_out.content if hasattr(mcp_out, "content") else mcp_out
         self.assertIn("[OUTLINE: src/service.py", blocks[0].text)
 
-        # 4. Strictly 15 orthogonal core IDE MCP tools with zero legacy alias bloat
+        # 4. Strictly 16 orthogonal core IDE MCP tools with zero legacy alias bloat
         listed_names = {t.name for t in asyncio.run(mcp.list_tools())}
-        self.assertEqual(len(listed_names), 15)
+        self.assertEqual(len(listed_names), 16)
         self.assertIn("code_diagnostics", listed_names)
         self.assertIn("mission_control", listed_names)
+        self.assertIn("context_manage", listed_names)
         self.assertNotIn("switch_mode", listed_names)
         self.assertNotIn("delete_path", listed_names)
         self.assertNotIn("task_tracker", listed_names)
@@ -770,7 +772,7 @@ class WorkspaceFsSearchAndTerminalTests(DualWorkspaceTestCase):
         # 1. Native MCP `isError=True`, 100% parameter descriptions, and typed nested schemas
         mcp = build_mcp_server(self.engine, output_format="compact")
         tools = asyncio.run(mcp.list_tools())
-        self.assertEqual(len(tools), 15)
+        self.assertEqual(len(tools), 16)
         for t in tools:
             mt = t.to_mcp_tool()
             schema = mt.model_dump(exclude_none=True, by_alias=True)["inputSchema"]

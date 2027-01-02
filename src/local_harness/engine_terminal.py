@@ -25,8 +25,9 @@ except ImportError:  # pragma: no cover (Windows)
 
 from .config import LIMITS, NAMING, TIMEOUTS
 from .exceptions import CATASTROPHIC_PATTERNS, CONTROL_SEQUENCES, MAX_SPILL_LOG_FILES, HarnessError, ShellName
-from .fs_utils import atomic_write_json, atomic_write_text, parse_env_entries
+from .fs_utils import atomic_write_json, atomic_write_text, find_enclosing_project_root, parse_env_entries
 from .platform_utils import build_shell_invocation, format_posix_relpath
+from .recovery import diagnose_terminal_failure, extract_middle_error_spotlight
 from .session import WorkspaceSession
 from .ssh_remote import SshEndpoint, join_remote_posix_path, parse_ssh_workspace_uri, validate_ssh_target
 from .terminal import HAS_POSIX_PTY, HAS_WINPTY, BackgroundTask, WinPtyProcess, pty, termios
@@ -576,16 +577,6 @@ class TerminalAndTaskMixin:
             if not run_cwd.is_dir():
                 raise HarnessError(f"Working directory does not exist: {run_cwd}")
             rel_cwd = self._rel(run_cwd, session_id=session_id)
-            argv, shell_label = build_shell_invocation(
-                command=command,
-                shell_choice=shell,
-                available_shells=self.available_shells,
-                default_shell_path=self.default_shell,
-                is_windows_host=self.is_windows,
-                is_wsl_host=self.is_wsl,
-                run_cwd=run_cwd,
-                prefer_default_shell=self._explicit_default_shell,
-            )
 
         proc_env = os.environ.copy()
         proc_env.setdefault("TERM", "xterm-256color")
@@ -596,6 +587,59 @@ class TerminalAndTaskMixin:
         for uk in unset_keys:
             proc_env.pop(uk, None)
         proc_env.update(remote_env_overrides)
+
+        # Auto-discover active project's `.venv`/`venv` & `node_modules/.bin` so `python`, `pytest`,
+        # `ruff`, `tsc`, `vitest`, etc. resolve to the target project's environment on Turn 1.
+        auto_venv_enabled = os.environ.get("HARNESS_AUTO_VENV", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        posix_prepend_for_login_shell: list[str] = []
+        if (
+            not use_remote_ssh
+            and auto_venv_enabled
+            and "PATH" not in unset_keys
+            and "VIRTUAL_ENV" not in remote_env_overrides
+        ):
+            proj_root = find_enclosing_project_root(run_cwd, sess.workspace_root)
+            venv_sub = "Scripts" if self.is_windows else "bin"
+            prepend_bins: list[str] = []
+            chosen_venv: Path | None = None
+            for vname in (".venv", "venv"):
+                vdir = proj_root / vname
+                vbin = vdir / venv_sub
+                if vbin.is_dir():
+                    prepend_bins.append(str(vbin))
+                    chosen_venv = vdir
+                    break
+            node_bin = proj_root / "node_modules" / ".bin"
+            if node_bin.is_dir():
+                prepend_bins.append(str(node_bin))
+            if prepend_bins and "PATH" not in remote_env_overrides:
+                cur_path = proc_env.get("PATH", "")
+                existing_parts = cur_path.split(os.pathsep) if cur_path else []
+                new_front = [b for b in prepend_bins if b not in existing_parts[:2]]
+                if new_front:
+                    proc_env["PATH"] = os.pathsep.join([*new_front, *(p for p in existing_parts if p not in new_front)])
+                if not self.is_windows:
+                    posix_prepend_for_login_shell = list(prepend_bins)
+            if chosen_venv is not None and "VIRTUAL_ENV" not in unset_keys:
+                proc_env["VIRTUAL_ENV"] = str(chosen_venv)
+
+        if not use_remote_ssh:
+            argv, shell_label = build_shell_invocation(
+                command=command,
+                shell_choice=shell,
+                available_shells=self.available_shells,
+                default_shell_path=self.default_shell,
+                is_windows_host=self.is_windows,
+                is_wsl_host=self.is_wsl,
+                run_cwd=run_cwd,
+                prefer_default_shell=self._explicit_default_shell,
+                prepend_path_dirs=posix_prepend_for_login_shell or None,
+            )
 
         task_id = f"task_{uuid.uuid4().hex[:8]}"
         bg_task = self._spawn_backend_task(
@@ -637,12 +681,28 @@ class TerminalAndTaskMixin:
                     strip_ansi=strip_ansi,
                     head_ratio=LIMITS.terminal_head_ratio,
                 )
+                spotlight: str | None = None
+                if bg_task.exit_code != 0 and len(full_text) > cap_chars:
+                    spotlight = extract_middle_error_spotlight(
+                        full_text,
+                        max_chars=cap_chars,
+                        head_ratio=LIMITS.terminal_head_ratio,
+                    )
+                    if spotlight:
+                        output += f"\n\n{spotlight}"
                 if spill_rel:
                     output += (
                         f"\n[Full untruncated output ({len(full_text)} chars) saved to '{spill_rel}' "
                         "— inspect with view_file or grep_search if needed.]"
                     )
 
+                sess.record_command_history(
+                    command,
+                    rel_cwd,
+                    status="completed",
+                    exit_code=bg_task.exit_code,
+                    duration_ms=duration_ms,
+                )
                 self._audit(
                     "execute_bash",
                     {
@@ -667,6 +727,31 @@ class TerminalAndTaskMixin:
                 }
                 if spill_rel:
                     res_dict["full_output_log"] = spill_rel
+                if spotlight:
+                    res_dict["error_spotlight"] = True
+                if bg_task.exit_code != 0:
+                    with self._tasks_lock:
+                        active_task_cnt = sum(
+                            1 for t_item in self._tasks.values() if self._task_leader_running(t_item)
+                        )
+                    proj_for_diag = (
+                        find_enclosing_project_root(run_cwd, sess.workspace_root)
+                        if not use_remote_ssh
+                        else None
+                    )
+                    rec_hint = diagnose_terminal_failure(
+                        command,
+                        bg_task.exit_code,
+                        full_text[-6000:],
+                        shell_label,
+                        is_windows=self.is_windows,
+                        is_macos=self.is_macos,
+                        is_wsl=self.is_wsl,
+                        proj_root=proj_for_diag,
+                        active_task_count=active_task_cnt,
+                    )
+                    if rec_hint:
+                        res_dict["recovery_hint"] = rec_hint
                 if bg_task.cleanup_group_on_exit and self._task_group_alive(bg_task, fresh=True):
                     if self.is_windows:
                         self._terminate_process_tree(bg_task)
@@ -711,6 +796,12 @@ class TerminalAndTaskMixin:
         self._flush_task_registry()
 
         initial_output = bg_task.read_new_output(strip_ansi=strip_ansi)
+        sess.record_command_history(
+            command,
+            rel_cwd,
+            status="running",
+            task_id=task_id,
+        )
         self._audit(
             "execute_bash",
             {
@@ -1317,7 +1408,7 @@ class TerminalAndTaskMixin:
                     break
                 if len(watched_tasks) == 1:
                     watched_tasks[0].wait_output_or_done(min(rem_wait, 0.15))
-                else:
+                elif not any(t.poll() is not None for t in watched_tasks):
                     watched_tasks[0].wait_output_or_done(min(rem_wait, 0.04))
 
             waited_ms = int((time.monotonic() - t_start) * 1000)

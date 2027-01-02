@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from .checkpoints import CheckpointMixin
 from .config import LIMITS, NAMING, SENSITIVE_ENV_KEY_TOKENS, TIMEOUTS
+from .context_memory import ContextMemoryMixin
 from .engine_files import FileOperationsMixin
 from .engine_remote import RemoteIdeAndCheckpointMixin
 from .engine_search_git import SearchAndGitMixin
@@ -32,7 +33,7 @@ from .exceptions import (
     HarnessMode,
     is_ignored_dir_name,
 )
-from .fs_utils import atomic_write_bytes, parse_env_entries
+from .fs_utils import atomic_write_bytes, discover_child_git_repos, find_enclosing_project_root, parse_env_entries
 from .mission import MissionAndTimerMixin
 from .platform_utils import (
     detect_available_shells,
@@ -60,6 +61,7 @@ class CodingHarnessEngine(
     CheckpointMixin,
     RemoteIdeAndCheckpointMixin,
     MissionAndTimerMixin,
+    ContextMemoryMixin,
 ):
     """
     Stateful Local + Remote-SSH (`ssh://`) coding agent IDE harness across Windows, WSL2, Linux,
@@ -836,6 +838,7 @@ class CodingHarnessEngine(
                 "mode": cur_mode,
                 "allowed_write_subpaths": allowed_subs,
                 "active_mission": self.get_mission_brief(session_id=sess.session_id),
+                "active_context": self.get_context_brief(session_id=sess.session_id),
             }
             if is_remote_sess and r_ep is not None:
                 brief_res["ssh_target"] = r_ep.authority
@@ -893,6 +896,7 @@ class CodingHarnessEngine(
                 "workspace_tree_preview": probe.get("workspace_tree_preview") or [],
                 "workspace_tree_truncated": bool(probe.get("workspace_tree_truncated", False)),
                 "active_mission": self.get_mission_brief(session_id=sess.session_id),
+                "active_context": self.get_context_brief(session_id=sess.session_id),
             }
             self._audit(
                 "harness_init",
@@ -950,9 +954,17 @@ class CodingHarnessEngine(
                     truncated = True
                     break
 
-        git_summary = self._quick_git_summary(ws_root)
+        git_target_dir = find_enclosing_project_root(cur_cwd, ws_root) if cur_cwd != ws_root else ws_root
+        git_summary = self._quick_git_summary(git_target_dir)
+        if git_summary.get("is_repo") and git_target_dir != ws_root:
+            git_summary["repo"] = format_posix_relpath(git_target_dir, ws_root)
+        elif not git_summary.get("is_repo"):
+            child_repos = discover_child_git_repos(ws_root)
+            if child_repos:
+                git_summary["sub_repos"] = child_repos
         project_ctx = discover_project_context(
             ws_root,
+            focus_dir=git_target_dir,
             is_wsl=self.is_wsl,
             wsl_mount_root=self.wsl_mount_root,
         )
@@ -998,6 +1010,7 @@ class CodingHarnessEngine(
             "workspace_tree_preview": tree_entries,
             "workspace_tree_truncated": truncated,
             "active_mission": self.get_mission_brief(session_id=sess.session_id),
+            "active_context": self.get_context_brief(session_id=sess.session_id),
         }
         self._audit("harness_init", {"mode": cur_mode, "env": runtime_env}, session_id=sess.session_id)
         return result

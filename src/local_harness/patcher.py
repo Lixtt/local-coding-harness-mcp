@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .exceptions import HarnessError
+from .recovery import diagnose_edit_mismatch
 
 _VIEW_LINE_GUTTER_RE = re.compile(r"^\s*\d+\s*\|\s?(.*)$")
 _UNIFIED_HUNK_HDR_RE = re.compile(r"^-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@\s*(.*)$")
@@ -104,18 +105,30 @@ def closest_line_hint(text: str, old_block: str) -> str:
             best_start_idx = win_start
             best_focus_line = win_start + 1
 
+    diag_notes = diagnose_edit_mismatch(text, old_block)
+    diag_suffix = ("\n  [" + " | ".join(diag_notes) + "]") if diag_notes else ""
+
     if best_ratio >= 0.50:
-        span_after = max(2, min(window_len + 1, 6))
+        span_after = max(2, min(max(window_len + 3, 8), 22))
         w_start = max(1, best_start_idx + 1 - 2)
         w_end = min(len(all_lines), best_start_idx + 1 + span_after)
         snippet = "\n".join(
-            f"  {ln_no:>4} | {all_lines[ln_no - 1][:120]}"
+            f"  {ln_no:>4} | {all_lines[ln_no - 1][:160]}"
             for ln_no in range(w_start, w_end + 1)
+        )
+        old_has_space_indent = any(ln.startswith(" ") for ln in old_block.splitlines() if ln.strip())
+        win_has_tab_indent = any(all_lines[ln_no - 1].startswith("\t") for ln_no in range(w_start, w_end + 1))
+        tab_note = (
+            "\n  [Hint: matched file lines use TAB ('\\t') indentation while old_text used spaces]"
+            if (old_has_space_indent and win_has_tab_indent)
+            else ""
         )
         return (
             f"Closest match is near line {best_focus_line} "
-            f"(similarity {best_ratio:.0%}):\n{snippet}"
+            f"(similarity {best_ratio:.0%}):\n{snippet}{tab_note}{diag_suffix}"
         )
+    if diag_suffix:
+        return f"Call view_file to verify current file lines.{diag_suffix}"
     return "Call view_file to verify current file lines."
 
 
@@ -126,6 +139,19 @@ def _leading_spaces(line: str) -> int | None:
         if ch == " ":
             count += 1
         elif ch == "\t":
+            return None
+        else:
+            break
+    return count
+
+
+def _leading_tabs(line: str) -> int | None:
+    """Return number of leading tabs, or None if leading indentation mixes spaces."""
+    count = 0
+    for ch in line:
+        if ch == "\t":
+            count += 1
+        elif ch == " ":
             return None
         else:
             break
@@ -269,10 +295,12 @@ def apply_adaptive_hunk(
         and (m >= 2 or len(non_empty_o[0].strip()) >= 10)
     )
     if can_try_indent_shift:
-        o_indents = [_leading_spaces(ln) for ln in non_empty_o]
         n_non_empty = [ln for ln in n_lines if ln.strip()]
-        n_indents = [_leading_spaces(ln) for ln in n_non_empty]
-        if all(x is not None for x in o_indents) and all(x is not None for x in n_indents):
+        for indent_char, measure_fn in ((" ", _leading_spaces), ("\t", _leading_tabs)):
+            o_indents = [measure_fn(ln) for ln in non_empty_o]
+            n_indents = [measure_fn(ln) for ln in n_non_empty]
+            if not (all(x is not None for x in o_indents) and all(x is not None for x in n_indents)):
+                continue
             o_min = min(x for x in o_indents if x is not None)
             o_rel = [("" if not ln.strip() else ln[o_min:].rstrip(" \t")) for ln in o_lines]
             o_blank_mask = [not bool(ln.strip()) for ln in o_lines]
@@ -283,7 +311,7 @@ def apply_adaptive_hunk(
                 if [not bool(ln.strip()) for ln in win] != o_blank_mask:
                     continue
                 win_non_empty = [ln for ln in win if ln.strip()]
-                win_indents = [_leading_spaces(ln) for ln in win_non_empty]
+                win_indents = [measure_fn(ln) for ln in win_non_empty]
                 if any(x is None for x in win_indents):
                     continue
                 w_min = min(x for x in win_indents if x is not None)
@@ -304,9 +332,9 @@ def apply_adaptive_hunk(
                     if not ln.strip():
                         shifted_new.append("")
                     else:
-                        cur_sp = _leading_spaces(ln) or 0
-                        target_sp = max(0, cur_sp + delta)
-                        shifted_new.append((" " * target_sp) + ln[cur_sp:])
+                        cur_ind = measure_fn(ln) or 0
+                        target_ind = max(0, cur_ind + delta)
+                        shifted_new.append((indent_char * target_ind) + ln[cur_ind:])
                 updated_lines = w_lines[:hit_idx] + shifted_new + w_lines[hit_idx + m :]
                 return (
                     _join_preserving_eof_newline(updated_lines, had_trailing_nl),
@@ -670,31 +698,56 @@ def parse_structured_operations(operations: list[dict[str, Any]]) -> list[PatchO
             hunks: list[V4AHunk] = []
             if isinstance(raw_edits, list) and raw_edits:
                 for h_item in raw_edits:
-                    if not isinstance(h_item, dict) or "old_text" not in h_item or "new_text" not in h_item:
+                    if not isinstance(h_item, dict):
+                        raise HarnessError(
+                            f"Operation #{idx} ({op} '{p}'): each edit item needs `old_text` and `new_text`."
+                        )
+                    old_v = (
+                        h_item.get("old_text")
+                        if "old_text" in h_item
+                        else (h_item.get("old_string") if "old_string" in h_item else h_item.get("target"))
+                    )
+                    new_v = (
+                        h_item.get("new_text")
+                        if "new_text" in h_item
+                        else (h_item.get("new_string") if "new_string" in h_item else h_item.get("replacement"))
+                    )
+                    if old_v is None or new_v is None:
                         raise HarnessError(
                             f"Operation #{idx} ({op} '{p}'): each edit item needs `old_text` and `new_text`."
                         )
                     hunks.append(
                         V4AHunk(
-                            old_text=str(h_item["old_text"]),
-                            new_text=str(h_item["new_text"]),
+                            old_text=str(old_v),
+                            new_text=str(new_v),
                             anchor=str(h_item["anchor"]) if h_item.get("anchor") else None,
                             replace_all=bool(h_item.get("replace_all", False)),
                         )
                     )
-            elif "old_text" in item and "new_text" in item:
-                hunks.append(
-                    V4AHunk(
-                        old_text=str(item["old_text"]),
-                        new_text=str(item["new_text"]),
-                        anchor=str(item["anchor"]) if item.get("anchor") else None,
-                        replace_all=bool(item.get("replace_all", False)),
-                    )
-                )
             else:
-                raise HarnessError(
-                    f"Operation #{idx} ({op} '{p}'): provide `edits` list or (`old_text`, `new_text`)."
+                old_top = (
+                    item.get("old_text")
+                    if "old_text" in item
+                    else (item.get("old_string") if "old_string" in item else item.get("target"))
                 )
+                new_top = (
+                    item.get("new_text")
+                    if "new_text" in item
+                    else (item.get("new_string") if "new_string" in item else item.get("replacement"))
+                )
+                if old_top is not None and new_top is not None:
+                    hunks.append(
+                        V4AHunk(
+                            old_text=str(old_top),
+                            new_text=str(new_top),
+                            anchor=str(item["anchor"]) if item.get("anchor") else None,
+                            replace_all=bool(item.get("replace_all", False)),
+                        )
+                    )
+                else:
+                    raise HarnessError(
+                        f"Operation #{idx} ({op} '{p}'): provide `edits` list or (`old_text`, `new_text`)."
+                    )
             raw_dst = item.get("move_to") or item.get("dst")
             parsed.append(
                 PatchOperation(

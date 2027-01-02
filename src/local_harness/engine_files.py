@@ -13,7 +13,9 @@ from .engine_read import (
     FileReadAndOutlineMixin,
     _format_numbered_lines_bounded,
     _is_macos_dataless_cloud_file,
+    _resolve_symbol_line_window,
     _split_inline_line_slice,
+    _split_inline_symbol_slice,
     _stream_large_file_or_binary_guard,
 )
 
@@ -38,6 +40,8 @@ __all__ = [
     "MAX_SCAN_SOURCE_FILE_BYTES",
     "_format_numbered_lines_bounded",
     "_is_macos_dataless_cloud_file",
+    "_resolve_symbol_line_window",
     "_split_inline_line_slice",
+    "_split_inline_symbol_slice",
     "_stream_large_file_or_binary_guard",
 ]

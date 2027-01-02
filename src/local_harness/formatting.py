@@ -62,7 +62,10 @@ def _format_tool_result_core(tool_name: str, res: dict[str, Any]) -> str:
         return _fmt_manage_task(res)
     if tool_name == "mission_control":
         return _fmt_mission_control(res)
+    if tool_name == "context_manage":
+        return _fmt_context_manage(res)
     if tool_name == "git_inspect":
+        repo_tag = f" (repo={res['repo']})" if res.get("repo") else ""
         span_tag = ""
         tot_l = res.get("total_lines")
         if tot_l is not None and (
@@ -72,7 +75,7 @@ def _format_tool_result_core(tool_name: str, res: dict[str, Any]) -> str:
                 f" | lines {res.get('shown_start_line')}-{res.get('shown_end_line')} of {tot_l}"
             )
         hdr = (
-            f"[GIT {res.get('subcommand')} | exit_code={res.get('exit_code')}{span_tag} | "
+            f"[GIT {res.get('subcommand')}{repo_tag} | exit_code={res.get('exit_code')}{span_tag} | "
             f"truncated={str(res.get('truncated', False)).lower()}]"
         )
         out = res.get("output") or ""
@@ -107,15 +110,27 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
                 f"mission   : {msn.get('mission_id')} [{str(msn.get('status', 'active')).upper()} | "
                 f"{msn.get('completed_milestones', 0)}/{msn.get('total_milestones', 0)}] {msn.get('goal')}"
             )
+        actx = res.get("active_context")
+        if isinstance(actx, dict):
+            focus_b = actx.get("focus") or "(none)"
+            st_b = f"{actx.get('steps_done', 0)}/{actx.get('steps_total', 0)} steps"
+            lines.append(
+                f"context   : focus={focus_b!r} | {st_b} | decisions={actx.get('decisions_count', 0)} | "
+                f"findings={actx.get('findings_count', 0)} | notes={len(actx.get('notes') or [])}"
+            )
         lines.append("(brief state update; pass brief=False to inspect full workspace tree & project instructions)")
         return "\n".join(lines)
 
     git = res.get("git") or {}
-    git_str = (
-        f"{git.get('branch', 'n/a')} ({git.get('changed_entries', 0)} changed)"
-        if git.get("is_repo")
-        else "not a git repo"
-    )
+    if git.get("is_repo"):
+        repo_sub = f"[{git['repo']}] " if git.get("repo") else ""
+        git_str = f"{repo_sub}{git.get('branch', 'n/a')} ({git.get('changed_entries', 0)} changed)"
+    elif git.get("sub_repos"):
+        subs_preview = ", ".join(git["sub_repos"][:12])
+        more_subs = f" (+{len(git['sub_repos']) - 12} more)" if len(git["sub_repos"]) > 12 else ""
+        git_str = f"multi-repo root (child repos: {subs_preview}{more_subs})"
+    else:
+        git_str = "not a git repo"
     shells = ", ".join(res.get("available_shells") or [])
     pctx = res.get("project_context") or {}
     stack = ", ".join(pctx.get("detected_stack") or []) or "generic"
@@ -164,6 +179,23 @@ def _fmt_harness_init(res: dict[str, Any]) -> str:
             lines.append(f"  * timer {tm.get('id')}: {tm.get('label')}")
         for de in msn.get("dead_ends") or []:
             lines.append(f"  ! dead_end ({de.get('milestone_id') or '*'}): {de.get('note')}")
+
+    actx_full = res.get("active_context")
+    if isinstance(actx_full, dict):
+        lines.append(
+            f"\n=== Active Working Context (rev {actx_full.get('revision', 0)} | "
+            f"{actx_full.get('steps_done', 0)}/{actx_full.get('steps_total', 0)} steps | "
+            f"decisions={actx_full.get('decisions_count', 0)} | findings={actx_full.get('findings_count', 0)}; "
+            "inspect via context_manage(action='status'|'handoff')) ==="
+        )
+        if actx_full.get("focus"):
+            lines.append(f"focus     : {actx_full['focus']}")
+        if actx_full.get("active_step"):
+            lines.append(f"next_step : {actx_full['active_step']}")
+        if actx_full.get("key_files"):
+            lines.append(f"key_files : {', '.join(actx_full['key_files'])}")
+        if actx_full.get("notes"):
+            lines.append(f"notes     : {', '.join(actx_full['notes'])}")
 
     for doc in pctx.get("instruction_files") or []:
         trunc_tag = " (truncated)" if doc.get("truncated") else ""
@@ -260,13 +292,18 @@ def _fmt_view_file(res: dict[str, Any]) -> str:
 
 def _fmt_read_files(res: dict[str, Any]) -> str:
     def_tag = f" | deferred={res['budget_deferred']}" if res.get("budget_deferred") else ""
+    unch_tag = f" | unchanged_skipped={res['unchanged_skipped']}" if res.get("unchanged_skipped") else ""
     parts = [
-        f"[BATCH READ: {res.get('count')} requested | {res.get('succeeded')} ok | {res.get('failed')} failed{def_tag}]"
+        f"[BATCH READ: {res.get('count')} requested | {res.get('succeeded')} ok | {res.get('failed')} failed{def_tag}{unch_tag}]"
     ]
     for item in res.get("files") or []:
         p = item.get("path", "")
         if not item.get("ok"):
             parts.append(f"=== {p} [ERROR: {item.get('error')}] ===")
+        elif item.get("unchanged_since_last_read"):
+            parts.append(
+                f"=== {p} [UNCHANGED: {item.get('size_bytes')} bytes | sha256:{item.get('sha256')} | read lock valid] ==="
+            )
         elif item.get("is_directory"):
             entries = item.get("entries") or []
             tot_e = item.get("total_entries")
@@ -443,11 +480,13 @@ def _fmt_syntax_warnings(diags: list[dict[str, Any]] | None) -> str:
     if not diags:
         return ""
     rows = ["[SYNTAX WARNING — introduced syntax error detected immediately after write:]"]
-    for d in diags[:10]:
+    for idx, d in enumerate(diags[:10]):
         rows.append(
             f"  {d.get('path')}:{d.get('line', 1)}:{d.get('col', 1)} "
             f"[{str(d.get('severity', 'error')).upper()}] ({d.get('source')}) {d.get('message')}"
         )
+        if idx < 3 and d.get("snippet"):
+            rows.append(str(d["snippet"]))
     return "\n".join(rows)
 
 
@@ -478,9 +517,14 @@ def _fmt_edit_file(res: dict[str, Any]) -> str:
     status = "DRY-RUN" if res.get("dry_run") else "OK"
     strats = ",".join(res.get("match_strategies") or ["exact"])
     cp_tag = f" | checkpoint={res['checkpoint_id']}" if res.get("checkpoint_id") else ""
+    lines_tag = ""
+    if res.get("total_lines") is not None:
+        delta = int(res.get("line_delta") or 0)
+        delta_s = f" ({delta:+d})" if delta else ""
+        lines_tag = f" | lines={res['total_lines']}{delta_s}"
     hdr = (
         f"[EDIT {status}: {res.get('path')} | hunks={res.get('hunks_applied')} | "
-        f"replacements={res.get('replacements')} | strategy={strats} | "
+        f"replacements={res.get('replacements')}{lines_tag} | strategy={strats} | "
         f"{res.get('encoding_preserved')} {res.get('line_ending_preserved')} | sha256:{res.get('sha256')}{cp_tag}]"
     )
     diff = res.get("diff") or ""
@@ -531,15 +575,16 @@ def _fmt_execute_bash(res: dict[str, Any]) -> str:
             f"{res.get('duration_ms')}ms{spill}]"
         )
         out = res.get("output") or ""
+        rec_line = f"[RECOVERY HINT] {res['recovery_hint']}" if res.get("recovery_hint") else ""
+        warn = ""
         if res.get("surviving_process_group"):
             grp_lbl = f"Process group pgid={res.get('pgid')}" if res.get("pgid") else "Child process tree"
             warn = (
                 f"[WARN] {grp_lbl} still running under task_id={res.get('task_id')}. "
                 "Use manage_task(action='kill', task_id=...) to stop it."
             )
-            parts = [hdr, out, warn] if out else [hdr, warn]
-            return "\n".join(parts)
-        return f"{hdr}\n{out}" if out else hdr
+        parts = [x for x in (hdr, out, rec_line, warn) if x]
+        return "\n".join(parts)
 
     hdr = (
         f"[EXEC running | task_id={res.get('task_id')} | pid={res.get('pid')} | "
@@ -599,8 +644,9 @@ def _fmt_manage_task(res: dict[str, Any]) -> str:
         )
         new_out = res.get("new_output") or ""
         rec_out = res.get("recent_output") or ""
+        chosen_out = new_out if new_out.strip() else rec_out
         hint = f"[HINT] {res['hint']}" if res.get("hint") else ""
-        body = "\n".join(x for x in ((new_out or rec_out), hint) if x)
+        body = "\n".join(x for x in (chosen_out, hint) if x)
         return f"{hdr}\n{body}" if body else hdr
 
     if act == "list" or ("tasks" in res and isinstance(res["tasks"], list)):
@@ -707,6 +753,13 @@ def _fmt_fs_manage(res: dict[str, Any]) -> str:
             parts.append(f"target={res['symlink_target']}")
         parts.append(f"mode={res.get('mode_octal')} | mtime={res.get('mtime_iso')}]")
         return " | ".join(parts)
+    if act == "tree":
+        entries = res.get("entries") or []
+        hdr = (
+            f"[FS TREE: {res.get('path')} | depth={res.get('max_depth')} | "
+            f"{res.get('count')} entries | truncated={str(res.get('truncated', False)).lower()}]"
+        )
+        return f"{hdr}\n" + "\n".join(entries) if entries else hdr
     if act == "mkdir":
         state = "already_existed" if res.get("already_existed") else "created"
         return f"[FS MKDIR: {res.get('path')} | {state}]"
@@ -745,3 +798,75 @@ def _fmt_fs_manage(res: dict[str, Any]) -> str:
             f"remaining_checkpoints={res.get('remaining_checkpoints', 0)}]"
         )
     return json.dumps(res, ensure_ascii=False)
+
+
+def _fmt_context_manage(res: dict[str, Any]) -> str:
+    act = res.get("action", "status")
+    if act == "write_note":
+        mode_s = "appended" if res.get("appended") else "saved"
+        return (
+            f"[CONTEXT NOTE {mode_s.upper()}: {res.get('note_name')} | "
+            f"{res.get('bytes_written')} bytes | {res.get('total_lines')} lines]"
+        )
+    if act == "read_note":
+        hdr = (
+            f"[CONTEXT NOTE: {res.get('note_name')} | "
+            f"{res.get('size_bytes')} bytes | {res.get('total_lines')} lines]"
+        )
+        body = (res.get("content") or "").rstrip("\n")
+        return f"{hdr}\n{body}" if body else hdr
+    if act == "list_notes":
+        notes = res.get("notes") or []
+        hdr = f"[CONTEXT NOTES: {len(notes)} saved in session={res.get('session_id')}]"
+        if not notes:
+            return hdr
+        rows = [hdr]
+        for n in notes:
+            rows.append(f"  - {n['name']} ({n.get('size_bytes', 0)}B, updated={n.get('updated_at')})")
+        return "\n".join(rows)
+    if act == "delete_note":
+        return f"[CONTEXT NOTE DELETED: {res.get('note_name')} | deleted={str(res.get('deleted', False)).lower()}]"
+    if act == "prune_cache":
+        return (
+            f"[CONTEXT CACHE PRUNED: evicted_read_locks={res.get('evicted_read_locks', 0)} | "
+            f"session={res.get('session_id')}]"
+        )
+    if act == "clear":
+        return f"[CONTEXT CLEARED: archived={str(res.get('cleared', False)).lower()}]"
+    if act == "handoff":
+        return f"[CONTEXT HANDOFF PACK | session={res.get('session_id')}]\n" + str(
+            res.get("handoff_markdown") or ""
+        ).rstrip("\n")
+
+    ctx = res.get("context") or {}
+    wset = res.get("working_set") or {}
+    steps = ctx.get("steps") or []
+    done_n = sum(1 for s in steps if s.get("status") == "done")
+    hdr = (
+        f"[CONTEXT {act.upper()} | rev={ctx.get('revision', 0)} | "
+        f"steps={done_n}/{len(steps)} | read={wset.get('files_read_in_session', 0)} | "
+        f"modified={wset.get('modified_files_count', 0)}]"
+    )
+    lines = [hdr]
+    if ctx.get("focus"):
+        lines.append(f"Focus: {ctx['focus']}")
+    if ctx.get("summary"):
+        lines.append(f"Summary: {ctx['summary']}")
+    for s in steps:
+        lines.append(f"  - [{s.get('status')}] {s.get('title')}")
+    for label, key in (
+        ("Decision", "decisions"),
+        ("Finding", "findings"),
+        ("Key File", "key_files"),
+        ("Open Question", "open_questions"),
+    ):
+        for it in ctx.get(key) or []:
+            lines.append(f"  * {label}: {it}")
+    ext_chg = wset.get("externally_changed_since_read") or []
+    if ext_chg:
+        lines.append(f"  ! Externally changed since read: {', '.join(ext_chg[:10])}")
+    mods = wset.get("modified_files") or []
+    if mods:
+        mod_s = ", ".join(f"{m['path']}({m.get('last_op')})" for m in mods[:10])
+        lines.append(f"  Modified in session: {mod_s}")
+    return "\n".join(lines)

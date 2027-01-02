@@ -118,6 +118,11 @@ class FileEditAndPatchMixin:
                 )
             ],
         )
+        sess.record_file_modification(
+            rel,
+            "append" if append else ("overwrite" if existed_before else "create"),
+            cp_id,
+        )
         syn_diags = check_buffer_syntax(rel, new_bytes)
 
         self._audit(
@@ -151,13 +156,24 @@ class FileEditAndPatchMixin:
         replace_all: bool = False,
         edits: list[dict[str, Any]] | None = None,
         cell_index: int | None = None,
+        cell_action: Literal["replace", "insert_after", "insert_before", "append", "delete"] = "replace",
+        cell_type: Literal["code", "markdown"] = "code",
         dry_run: bool = False,
         session_id: str = "default",
     ) -> dict[str, Any]:
         sess = self._get_session(session_id)
         if sess.is_remote:
             return self._remote_edit_file(
-                sess, path, old_text, new_text, replace_all, edits, cell_index, dry_run
+                sess,
+                path,
+                old_text,
+                new_text,
+                replace_all,
+                edits,
+                cell_index,
+                dry_run,
+                cell_action=cell_action,
+                cell_type=cell_type,
             )
         target = self.resolve_path(path, for_write=True, session_id=session_id)
         rel = self._rel(target, session_id=session_id)
@@ -171,13 +187,20 @@ class FileEditAndPatchMixin:
 
         original_bytes = self._verify_safe_to_modify(target, session_id=session_id)
 
-        # Native Jupyter Notebook (`.ipynb`) cell-aware editing
+        # Native Jupyter Notebook (`.ipynb`) cell-aware editing & cell insert/append/delete
         if ext_low == ".ipynb":
             nb = parse_ipynb_bytes(original_bytes)
             wants_raw_json = old_text is not None and '"nbformat"' in old_text
             if nb is not None and not wants_raw_json:
+                act_nb = str(cell_action or "replace").strip().lower()
                 nb_hunks: list[dict[str, Any]] = []
-                if edits:
+                if act_nb == "delete":
+                    nb_hunks.append({"new_text": "", "cell_index": cell_index})
+                elif act_nb in ("append", "insert_after", "insert_before"):
+                    if new_text is None:
+                        raise HarnessError(f"For `.ipynb` `cell_action={act_nb!r}`, provide `new_text`.")
+                    nb_hunks.append({"new_text": new_text, "cell_index": cell_index})
+                elif edits:
                     nb_hunks.extend(edits)
                 elif new_text is not None and (old_text is not None or cell_index is not None):
                     nb_hunks.append(
@@ -190,12 +213,14 @@ class FileEditAndPatchMixin:
                     )
                 else:
                     raise HarnessError(
-                        "For `.ipynb` edits, provide (old_text, new_text), (cell_index, new_text), or `edits`."
+                        "For `.ipynb` edits, provide (old_text, new_text), (cell_index, new_text), `cell_action` ('append'|'insert_after'|'insert_before'|'delete'), or `edits`."
                     )
                 new_nb_bytes, rep_cnt, strats, nb_diff = edit_ipynb_cells(
                     nb,
                     nb_hunks,
                     cell_index=cell_index,
+                    cell_action=act_nb,
+                    cell_type=cell_type,
                     rel_path=rel,
                 )
                 new_sha = self._sha256_bytes(new_nb_bytes)[:16]
@@ -216,6 +241,7 @@ class FileEditAndPatchMixin:
                             )
                         ],
                     )
+                    sess.record_file_modification(rel, f"ipynb:{act_nb}", nb_cp_id)
                 nb_syn = check_buffer_syntax(rel, new_nb_bytes)
                 self._audit(
                     "edit_file",
@@ -269,14 +295,24 @@ class FileEditAndPatchMixin:
         total_replacements = 0
         strategies_used: list[str] = []
         for idx, hunk in enumerate(hunk_list, start=1):
-            if "old_text" not in hunk or "new_text" not in hunk:
+            old_val = (
+                hunk.get("old_text")
+                if "old_text" in hunk
+                else (hunk.get("old_string") if "old_string" in hunk else hunk.get("target"))
+            )
+            new_val = (
+                hunk.get("new_text")
+                if "new_text" in hunk
+                else (hunk.get("new_string") if "new_string" in hunk else hunk.get("replacement"))
+            )
+            if old_val is None or new_val is None:
                 raise HarnessError(f"Edit #{idx}: missing `old_text` or `new_text`.")
             rep_all = bool(hunk.get("replace_all", False))
             anchor = str(hunk["anchor"]) if hunk.get("anchor") else None
             working, count, strat = apply_adaptive_hunk(
                 working,
-                str(hunk["old_text"]),
-                str(hunk["new_text"]),
+                str(old_val),
+                str(new_val),
                 replace_all=rep_all,
                 anchor=anchor,
                 hunk_index=idx,
@@ -310,13 +346,16 @@ class FileEditAndPatchMixin:
                     )
                 ],
             )
+            sess.record_file_modification(rel, "edit", cp_id)
         syn_diags = check_buffer_syntax(rel, new_bytes)
 
+        orig_lines_list = original_lf.splitlines()
+        new_lines_list = working.splitlines()
         diff_cap = LIMITS.max_diff_preview_lines
         diff_lines = list(
             difflib.unified_diff(
-                original_lf.splitlines(),
-                working.splitlines(),
+                orig_lines_list,
+                new_lines_list,
                 fromfile=f"a/{rel}",
                 tofile=f"b/{rel}",
                 lineterm="",
@@ -343,6 +382,8 @@ class FileEditAndPatchMixin:
             "dry_run": dry_run,
             "hunks_applied": len(hunk_list),
             "replacements": total_replacements,
+            "total_lines": len(new_lines_list),
+            "line_delta": len(new_lines_list) - len(orig_lines_list),
             "match_strategies": strategies_used,
             "encoding_preserved": f"{decoded.encoding}{'+bom' if decoded.has_utf8_bom else ''}",
             "line_ending_preserved": "CRLF" if decoded.uses_crlf else "LF",
@@ -704,6 +745,12 @@ class FileEditAndPatchMixin:
         cp_id = self._record_session_checkpoint(
             sess, f"apply_patch ({len(parsed_ops)} ops)", cp_entries
         )
+        for p_cr in created_list:
+            sess.record_file_modification(p_cr, "patch:create", cp_id)
+        for p_ed in edited_list:
+            sess.record_file_modification(p_ed, "patch:edit", cp_id)
+        for p_del in deleted_list:
+            sess.record_file_modification(p_del, "patch:delete", cp_id)
 
         self._audit(
             "apply_patch",

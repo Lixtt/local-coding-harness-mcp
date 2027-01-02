@@ -1372,7 +1372,7 @@ class TunnelAndDeploymentHardeningTests(unittest.TestCase):
                 mcp = build_mcp_server(eng, output_format="json")
                 async with Client(mcp) as client:
                     tools = await client.list_tools()
-                    self.assertEqual(len(tools), 15)
+                    self.assertEqual(len(tools), 16)
                     r_ok = await client.call_tool("grep_search", {"pattern": "MAGIC_ALIAS_TOKEN"}, raise_on_error=False)
                     self.assertFalse(r_ok.is_error, r_ok.content)
                     secret_kw = "SENTINEL_SECRET_VALUE_778899"

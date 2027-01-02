@@ -1,6 +1,6 @@
 # Local Coding Harness MCP
 
-> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Web-First Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP — built specifically for **Web, Mobile, and Desktop chat clients** (Gemini Web, Claude Web, ChatGPT Web, Gemini for macOS `Task` mode, WorkBuddy, Claude Desktop) that cannot directly operate your local machine or SSH servers, with **zero dependency on local coding CLIs**. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, Claude Code, and Anthropic Long-Running Agent Harnesses** in **15 orthogonal IDE tools**: persistent long-horizon Mission Contracts, unattended pure-Python multi-stage pipeline execution (`mission_control(action="run_pipeline")`), and executable Definition-of-Done gates (`verify_cmd`), MCP-safe bounded task waits (`manage_task(action="wait")`, `<=12s`) + zero-roundtrip `[MISSION HUD]` watchdog timers, agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax guard), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` local Agent Skill discovery, symbol definition + call-site reference jump, sub-3s `SIGKILL`-sandboxed `.pdf`/`.pptx`/`.docx`/`.xlsx` & `.ipynb` + `ImageContent` vision, 4-tier adaptive `edit_file`, dual-grammar atomic `apply_patch`, and tail-priority PTY terminals. Licensed under [MIT](LICENSE).
+> **English Summary**: A cross-platform (**Windows / WSL2 / Linux / macOS**) **Web-First Local & Remote-SSH (`ssh://`) Coding Agent IDE** over **Streamable HTTP** or **stdio** MCP — built specifically for **Web, Mobile, and Desktop chat clients** (Gemini Web, Claude Web, ChatGPT Web, Gemini for macOS `Task` mode, WorkBuddy, Claude Desktop) that cannot directly operate your local machine or SSH servers, with **zero dependency on local coding CLIs**. Combines core engineering ideas from **VS Code Remote-SSH, Cursor, Antigravity, OpenAI Codex, Claude Code, and Anthropic Long-Running Agent Harnesses** in **16 orthogonal IDE tools**: first-class Context Management & Compaction Handoff (`context_manage`: live `focus` & `steps` checklists, durable `decisions`/`findings`/`key_files`, `.harness/notes/` scratchpad artifacts, external-change detection, and `HANDOFF.md`), persistent long-horizon Mission Contracts, unattended pure-Python multi-stage pipeline execution (`mission_control(action="run_pipeline")`), and executable Definition-of-Done gates (`verify_cmd`), MCP-safe bounded task waits (`manage_task(action="wait")`, `<=12s`) + zero-roundtrip `[MISSION HUD]` & `[CONTEXT HUD]`, agentless OpenSSH-multiplexed Remote-SSH workspaces (`harness_init(workspace="ssh://<host>/<path>")`), IDE static diagnostics (`code_diagnostics` + sub-2ms post-edit syntax snippets), Session Checkpoints & one-click Undo (`fs_manage(action="checkpoints"|"undo")`), cross-host `upload`/`download`/remote-to-remote file sync, `@skill:<name>` local Agent Skill discovery, 1-roundtrip `path@Symbol` & centered `path:~line` slices, multi-symbol `code_outline`, sub-3s `SIGKILL`-sandboxed `.pdf`/`.pptx`/`.docx`/`.xlsx`, read-only `.sqlite`/`.db` & `.zip`/`.tar.*` viewers, full `.ipynb` cell lifecycle + `ImageContent` vision, 4-tier space/tab adaptive `edit_file`, dual-grammar atomic `apply_patch`, and cross-OS self-healing PTY terminals. Licensed under [MIT](LICENSE).
 
 跨平台（**Windows / WSL2 / Linux / macOS**）**面向网页端 / 移动端 / 沙盒桌面客户端**的本机与 Remote-SSH 编码 IDE MCP 服务基座。专为本身无法直接操作本地机器或本机 Coding CLI 额度耗尽/不可用时的 **Gemini Web、Claude Web、ChatGPT Web、Gemini for macOS、WorkBuddy、Claude Desktop** 等客户端打造——**100% 由网页端大模型担任推理大脑，本机纯 Python 运行时负责确定性执行、长周期流水线推进与验收门禁，完全不依赖本机任何 Coding CLI**。
 
@@ -142,26 +142,27 @@ uv sync --no-install-project --python 3.12
 
 > **说明**：本机原生终端 Coding CLI 自带本地文件系统与 Shell 能力，**无需挂载本 MCP 或安装配套 Skill**；本项目的核心定位是赋予无法直接触达本机的 **网页端 / 手机端 / 沙盒桌面聊天应用** 完整的本机与 Remote-SSH IDE 能力。
 
-## 正交 MCP 工具集（15 核心 IDE 工具 + `ToolAnnotations`）
+## 正交 MCP 工具集（16 核心 IDE 工具 + `ToolAnnotations`）
 
-所有工具均透明支持**本机工作区与 `ssh://<host>/<path>` 远程 SSH 工作区**、可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 8 个只读工具标记 `readOnlyHint=true`、7 个修改/状态控制工具按风险分级标注）：
+所有工具均透明支持**本机工作区、多仓库父目录工作区与 `ssh://<host>/<path>` 远程 SSH 工作区**、可选 `session_id` 会话隔离与标准 MCP `ToolAnnotations`（默认 `HARNESS_ANNOTATION_PROFILE=standard` 下 9 个只读/会话元数据工具标记 `readOnlyHint=true`、7 个修改/命令控制工具按风险分级标注）：
 
 | 工具名 | 功能说明 | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 | --- | --- | :---: | :---: | :---: | :---: |
-| `harness_init` | 查看或切换本机 / `ssh://host/path` 远程工作区、权限档位、会话持久 `cwd`/`env`、写白名单与 `session_id`；自动恢复进行中的 Mission 并发现 `AGENTS.md`、`@skill:<name>`、SSH 主机别名与目录树 | `true` | `false` | `true` | `false` |
-| `view_file` | `≤2.8s` 子进程硬超时沙箱读取文件切片、`.pdf`（`#page=1-5`）/`.pptx`（`#slide=1-10`）/`.docx`（`#para=1-60`）/`.xlsx`（`#sheet=1`）、`.ipynb` 单元格、图片视觉（`ImageContent`）、目录或 `stat_only=True` | `true` | `false` | `true` | `false` |
-| `read_files` | 单次批量读取最多 64 个文件、内联行区间（`path:10-80`）或文档分页选择器（`#page`/`#slide`/`#sheet`）并登记编辑安全锁 | `true` | `false` | `true` | `false` |
-| `code_outline` | 提取文件/目录 AST 符号大纲（RepoMap，含 `.ipynb`），或传 `symbol` + `include_references=True` 跨全库直达定义行与调用引用点 | `true` | `false` | `true` | `false` |
-| `code_diagnostics` | IDE 静态诊断面板：聚合零依赖语法检查（`.py`/`.ipynb`/`.json`/`.toml`/`.sh`）与 `ruff`/`pyright`/`mypy`/`tsc`/`cargo`/`go` 诊断 | `true` | `false` | `true` | `false` |
-| `grep_search` | `ripgrep` / Python 回退代码检索，支持 `context_lines` 上下文行、`files_only` 文件命中统计与 `exclude_glob` | `true` | `false` | `true` | `false` |
-| `find_files` | 智能通配符检索（支持递归 `**/`、`{a,b}` 花括号、`.gitignore` 过滤、`exclude_pattern` 与 `sort_by="mtime"`） | `true` | `false` | `true` | `false` |
-| `git_inspect` | 只读深度 Git 审查（`status` / `diff` / `staged_diff` / `log` / `show` / `branches` / `blame` / `stash`） | `true` | `false` | `true` | `false` |
-| `edit_file` | 四级自适应匹配修改单文件或 `.ipynb` 单元格，内置 `<2ms` 语法校验与自动 Checkpoint 快照（支持 `dry_run`） | `false` | `false` | `false` | `false` |
-| `apply_patch` | 多文件原子事务补丁（Codex V4A `*** Begin Patch` + Git Unified Diff），内置实时语法告警、失败回滚与自动 Checkpoint | `false` | `false` | `false` | `false` |
-| `write_file` | 创建新文件或原子覆盖/追加已有文件，内置实时语法校验与自动 Checkpoint | `false` | `true` | `false` | `false` |
-| `fs_manage` | 安全文件结构操作（`stat`/`mkdir`/`copy`/`move`/`delete`）、跨机 SSH 同步（`upload`/`download`/双远端 `copy`）及 IDE 快照撤销（`checkpoints`/`undo`） | `false` | `true` | `false` | `false` |
-| `execute_bash` | 在本机 PTY/ConPTY 或远程 SSH 主机（`ssh_target`）执行命令，尾优先 20/80 截断 + `.harness/tmp/cmd_*.log` 完整落盘 | `false` | `true` | `false` | `true` |
-| `manage_task` | 管理后台终端任务：`list`、`status`、防 20s 超时的有界挂起 **`wait`（`≤12s` + `until_regex`）**、`send_input`、`kill` 及 `prune` | `false` | `false` | `false` | `false` |
+| `harness_init` | 查看或切换本机 / `ssh://host/path` 远程工作区、权限档位、会话持久 `cwd`/`env`、写白名单与 `session_id`；自动发现多仓库子项目、恢复进行中的 Context & Mission 并发现 `AGENTS.md`、`@skill:<name>`、SSH 主机别名与目录树 | `true` | `false` | `true` | `false` |
+| `context_manage` | 一等上下文管理与跨对话记忆：维护实时 `focus` 与 `steps` 清单、持久化架构 `decisions`/`findings`/`key_files`、读写 `.harness/notes/` 草稿工件、追踪已修改/外部变更文件，并一键生成抗压缩交接快照（`action="handoff"`） | `true` | `false` | `true` | `false` |
+| `view_file` | 支持 1 次往返 `path@Symbol` 符号切片与 `path:~120` 居中上下文切片、`≤2.8s` 沙箱读取 `.pdf`/`.pptx`/`.docx`/`.xlsx`、零命令行只读解析 `.sqlite`/`.db` 表结构与 `.zip`/`.tar.*` 目录、`.ipynb` 单元格、图片视觉（`ImageContent`） | `true` | `false` | `true` | `false` |
+| `read_files` | 单次批量读取最多 64 个文件（支持 `path@Symbol`、`path:~120`、`path:-80`、`skip_unchanged=True` 跳过未变文件节省 Token）并登记编辑安全锁 | `true` | `false` | `true` | `false` |
+| `code_outline` | 提取文件/目录 AST 符号大纲（RepoMap，含 `.ipynb`），或传单/多符号 `symbol="SymA, ClassB.fn"` + `include_references=True` 跨全库直达定义行与调用引用点 | `true` | `false` | `true` | `false` |
+| `code_diagnostics` | IDE 静态诊断面板：自动识别子项目 `.venv`/`node_modules`，聚合零依赖语法检查与 `ruff`/`pyright`/`mypy`/`tsc`/`cargo`/`go` 诊断 | `true` | `false` | `true` | `false` |
+| `grep_search` | `ripgrep` / Python 回退代码检索，支持逗号分隔多 Glob（`*.py, *.ts`）、`word_match`、`offset` 分页与 `context_lines` | `true` | `false` | `true` | `false` |
+| `find_files` | 智能多通配符检索（支持 `*.py, *.ts`、`**/ `、`{a, b}`、`.gitignore` 过滤、`exclude_pattern` 与 `sort_by="mtime"`） | `true` | `false` | `true` | `false` |
+| `git_inspect` | 多仓库/子项目感知的只读 Git 审查（`status` / `diff` / `staged_diff` / `log` / `show` / `branches` / `blame` / `stash` / `tags` / `remotes` / `worktrees`） | `true` | `false` | `true` | `false` |
+| `edit_file` | 空格/Tab 四级自适应匹配修改文件及 `.ipynb` 单元格增删插改（`cell_action`），内置智能引号/转义纠错提示、5 行语法错误切片与 Checkpoint 快照 | `false` | `false` | `false` | `false` |
+| `apply_patch` | 多文件原子事务补丁（Codex V4A `*** Begin Patch` + Git Unified Diff + 结构化 `operations`），内置 5 行实时语法切片、失败回滚与自动 Checkpoint | `false` | `false` | `false` | `false` |
+| `write_file` | 创建新文件或原子覆盖/追加已有文件，内置实时语法错误代码切片与自动 Checkpoint | `false` | `true` | `false` | `false` |
+| `fs_manage` | 安全文件结构操作（`stat`/`tree`/`mkdir`/`copy`/`move`/`delete`）、跨机 SSH 同步（`upload`/`download`/双远端 `copy`）及 IDE 快照撤销（`checkpoints`/`undo`） | `false` | `true` | `false` | `false` |
+| `execute_bash` | 自动注入项目 `.venv`/`node_modules/.bin`（防 macOS `path_helper` 覆盖），长日志截断自动聚光中间段报错，非零退出附带跨系统 `[RECOVERY HINT]` 自纠错指引 | `false` | `true` | `false` | `true` |
+| `manage_task` | 管理后台终端任务：`list`、`status`、防 20s 超时的有界挂起 **`wait`（`≤12s` + `until_regex`）**、`send_input`、`kill`（整进程组/Windows Job）及 `prune` | `false` | `false` | `false` | `false` |
 | `mission_control` | 长周期目标契约、纯 Python 无人值守多阶段流水线（**`run_pipeline` / `stop_pipeline`**）、`verify_cmd` 硬验收门禁、`add_dead_end` 账本与 `[MISSION HUD]` 看门狗定时器 | `false` | `false` | `true` | `false` |
 
 ## 三平台后台常驻自启与远程 HTTPS 接入

@@ -57,13 +57,83 @@ def _semver_sort_key(version_dir_name: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
+def _enrich_windows_service_path() -> None:
+    """Discover common Windows user/system CLI directories missing in non-interactive Scheduled Tasks."""
+    home_path = Path.home()
+    appdata = os.environ.get("APPDATA", "")
+    localappdata = os.environ.get("LOCALAPPDATA", "")
+    progfiles = os.environ.get("ProgramFiles", r"C:\Program Files")
+    nvm_symlink = os.environ.get("NVM_SYMLINK", "")
+
+    extra_user_dirs = [
+        str(Path(p.strip()).expanduser())
+        for p in os.environ.get("HARNESS_EXTRA_PATH_DIRS", "").split(os.pathsep)
+        if p.strip()
+    ]
+    win_py_bins: list[str] = []
+    for py_parent in (
+        Path(localappdata) / "Programs" / "Python" if localappdata else None,
+        Path(appdata) / "Python" if appdata else None,
+    ):
+        if py_parent is not None and py_parent.is_dir():
+            try:
+                vers = sorted(
+                    (p for p in py_parent.iterdir() if p.is_dir() and p.name.lower().startswith("python")),
+                    key=lambda p: _semver_sort_key(p.name),
+                    reverse=True,
+                )
+                for vp in vers[:3]:
+                    for candidate_d in (vp / "Scripts", vp):
+                        if candidate_d.is_dir():
+                            win_py_bins.append(str(candidate_d))
+            except OSError:
+                pass
+
+    prepend_candidates = [
+        *extra_user_dirs,
+        str(home_path / ".local" / "bin"),
+        str(home_path / ".cargo" / "bin"),
+        str(home_path / "go" / "bin"),
+        str(home_path / "scoop" / "shims"),
+        str(home_path / ".bun" / "bin"),
+        *([nvm_symlink] if nvm_symlink else []),
+        *([str(Path(localappdata) / "pnpm")] if localappdata else []),
+        *([str(Path(appdata) / "npm")] if appdata else []),
+        *win_py_bins,
+    ]
+    append_candidates = [
+        str(Path(progfiles) / "Git" / "cmd"),
+        str(Path(progfiles) / "Git" / "usr" / "bin"),
+        str(Path(progfiles) / "GitHub CLI"),
+        str(Path(progfiles) / "PowerShell" / "7"),
+    ]
+
+    current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen_low = {os.path.normcase(os.path.normpath(p)) for p in current}
+    prepend: list[str] = []
+    for cand in prepend_candidates:
+        norm_c = os.path.normcase(os.path.normpath(cand))
+        if norm_c not in seen_low and os.path.isdir(cand):
+            prepend.append(cand)
+            seen_low.add(norm_c)
+    append: list[str] = []
+    for cand in append_candidates:
+        norm_c = os.path.normcase(os.path.normpath(cand))
+        if norm_c not in seen_low and os.path.isdir(cand):
+            append.append(cand)
+            seen_low.add(norm_c)
+    if prepend or append:
+        os.environ["PATH"] = os.pathsep.join(prepend + current + append)
+
+
 def enrich_service_path() -> None:
     """
     Ensure user CLI toolchains (nvm, fnm, volta, mise, asdf, pnpm, bun, npm-global, cargo, go,
-    uv/pipx ~/.local/bin, conda, Homebrew/Linuxbrew) and WSL2 Windows system interop are on PATH
-    even when running inside a non-login background daemon (`systemd --user`, `launchd`, `stdio`).
+    uv/pipx ~/.local/bin, scoop, conda, Homebrew/Linuxbrew) and WSL2 Windows system interop are on PATH
+    even when running inside a non-login background daemon (`systemd --user`, `launchd`, Windows Task, `stdio`).
     """
     if IS_WINDOWS:
+        _enrich_windows_service_path()
         return
     home_path = Path.home()
     home = str(home_path)
@@ -107,11 +177,20 @@ def enrich_service_path() -> None:
         for p in os.environ.get("HARNESS_EXTRA_PATH_DIRS", "").split(os.pathsep)
         if p.strip()
     ]
+    macos_extra_bins = (
+        [
+            "/Applications/Docker.app/Contents/Resources/bin",
+            f"{home}/Library/Application Support/JetBrains/Toolbox/scripts",
+        ]
+        if IS_MACOS
+        else []
+    )
     prepend_candidates = [
         *extra_user_dirs,
         *macos_user_py_bins,
         *nvm_bins,
         *(f"{home}/{sub}" for sub in USER_HOME_PATH_SUBDIRS),
+        *macos_extra_bins,
         *SYSTEM_PATH_DIRS,
     ]
     current = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
@@ -255,6 +334,17 @@ def translate_cross_platform_path(
     if not s:
         return s
 
+    # Safely expand cross-OS home variables (`$HOME/...`, `${HOME}/...`, `%USERPROFILE%\...`) emitted by cloud LLMs
+    for home_prefix in ("$HOME/", "${HOME}/", "$HOME\\", "${HOME}\\"):
+        if s.startswith(home_prefix):
+            s = str(Path.home()) + "/" + s[len(home_prefix) :]
+            break
+    else:
+        if s in ("$HOME", "${HOME}") or s.upper() == "%USERPROFILE%":
+            s = str(Path.home())
+        elif s[:14].upper() in ("%USERPROFILE%/", "%USERPROFILE%\\"):
+            s = str(Path.home()) + ("\\" if target_is_windows else "/") + s[14:]
+
     mount_prefix = wsl_mount_root.rstrip("/") + "/"
 
     if target_is_windows:
@@ -393,6 +483,7 @@ def build_shell_invocation(
     is_wsl_host: bool = False,
     run_cwd: Path | str | None = None,
     prefer_default_shell: bool = False,
+    prepend_path_dirs: list[str] | None = None,
 ) -> tuple[list[str], str]:
     """
     Build deterministic `[executable, ...args]` invocation for any target shell
@@ -481,11 +572,17 @@ def build_shell_invocation(
         if not exe:
             raise HarnessError(f"POSIX shell '{chosen}' is not installed on this machine.")
         flag = "-lc" if chosen in ("bash", "zsh") else "-c"
-        effective_cmd = (
-            f"cd -- {shlex.quote(str(run_cwd))} || exit 1\n{command}"
-            if (flag == "-lc" and run_cwd is not None)
-            else command
-        )
+        if flag == "-lc" and (run_cwd is not None or prepend_path_dirs):
+            prelude_lines: list[str] = []
+            # Re-assert project `.venv/bin` & `node_modules/.bin` after `/etc/zprofile` (`path_helper` on macOS)
+            if prepend_path_dirs:
+                joined_prep = ":".join(prepend_path_dirs)
+                prelude_lines.append(f'export PATH={shlex.quote(joined_prep)}:"$PATH"')
+            if run_cwd is not None:
+                prelude_lines.append(f"cd -- {shlex.quote(str(run_cwd))} || exit 1")
+            effective_cmd = "\n".join([*prelude_lines, command])
+        else:
+            effective_cmd = command
         return ([exe, flag, effective_cmd], chosen)
 
     raise HarnessError(f"Unsupported shell '{shell_choice}'.")

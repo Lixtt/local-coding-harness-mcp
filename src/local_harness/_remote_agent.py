@@ -91,12 +91,61 @@ def is_ignored_dir(name: str) -> bool:
     )
 
 
-def compile_smart_glob(pat: str, case_insensitive: bool = False):
+def split_top_level_globs(raw_glob: str, strip_negation: bool = False) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    brace_depth = 0
+    in_brackets = False
+    i = 0
+    n = len(raw_glob)
+    while i < n:
+        ch = raw_glob[i]
+        if ch == "[" and not in_brackets:
+            in_brackets = True
+            buf.append(ch)
+        elif ch == "]" and in_brackets:
+            in_brackets = False
+            buf.append(ch)
+        elif ch == "{" and not in_brackets:
+            close = raw_glob.find("}", i + 1)
+            if close != -1 and "," in raw_glob[i + 1 : close]:
+                brace_depth += 1
+            buf.append(ch)
+        elif ch == "}" and not in_brackets and brace_depth > 0:
+            brace_depth -= 1
+            buf.append(ch)
+        elif ch == "," and not in_brackets:
+            if brace_depth == 0:
+                tok = "".join(buf).strip()
+                if strip_negation:
+                    tok = tok.lstrip("!").strip()
+                if tok:
+                    parts.append(tok)
+                buf = []
+                i += 1
+                continue
+            while buf and buf[-1] == " ":
+                buf.pop()
+            buf.append(",")
+            while i + 1 < n and raw_glob[i + 1] == " ":
+                i += 1
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if strip_negation:
+        tail = tail.lstrip("!").strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _compile_single_glob_body(pat: str) -> tuple[str, bool]:
     norm = pat.strip().replace("\\", "/")
     if norm.startswith("./"):
         norm = norm[2:]
     has_slash = "/" in norm
-    out = ["^"]
+    out = []
     i = 0
     n = len(norm)
     in_braces = 0
@@ -153,9 +202,21 @@ def compile_smart_glob(pat: str, case_insensitive: bool = False):
     while in_braces > 0:
         out.append(")")
         in_braces -= 1
-    out.append("$")
+    return "".join(out), has_slash
+
+
+def compile_smart_glob(pat: str, case_insensitive: bool = False, strip_negation: bool = False):
+    sub_pats = split_top_level_globs(pat, strip_negation=strip_negation)
     flags = re.IGNORECASE if case_insensitive else 0
-    return re.compile("".join(out), flags), has_slash
+    if len(sub_pats) <= 1:
+        single = sub_pats[0] if sub_pats else pat
+        body, has_slash = _compile_single_glob_body(single)
+        return re.compile(f"^{body}$", flags), has_slash
+    alts = []
+    for sp in sub_pats:
+        body, hs = _compile_single_glob_body(sp)
+        alts.append(body if hs else f"(?:.+/)?{body}")
+    return re.compile(f"^(?:{'|'.join(alts)})$", flags), True
 
 
 def match_smart_glob(rp: str, compiled) -> bool:
@@ -179,18 +240,22 @@ def expand_remote(p_str: str, base: str | None = None) -> str:
     return os.path.abspath(s)
 
 
-def check_within(real_cand: str, real_ws: str, allow_outside: bool = False) -> None:
-    if allow_outside:
-        return
+def is_within(real_cand: str, real_ws: str) -> bool:
     c_norm = os.path.normcase(os.path.normpath(real_cand))
     w_norm = os.path.normcase(os.path.normpath(real_ws))
     try:
-        if os.path.commonpath([c_norm, w_norm]) != w_norm:
-            raise ValueError(
-                f"Remote path '{real_cand}' is outside remote workspace '{real_ws}'."
-            )
-    except ValueError as e:
-        raise ValueError(str(e))
+        return os.path.commonpath([c_norm, w_norm]) == w_norm
+    except ValueError:
+        return False
+
+
+def check_within(real_cand: str, real_ws: str, allow_outside: bool = False) -> None:
+    if allow_outside:
+        return
+    if not is_within(real_cand, real_ws):
+        raise ValueError(
+            f"Remote path '{real_cand}' is outside remote workspace '{real_ws}'."
+        )
 
 
 def rel_to_ws(target_path: str, ws_root: str) -> str:
@@ -589,6 +654,21 @@ def handle_req(req: dict) -> dict:
 
         shells = [sh for sh in ("bash", "zsh", "sh") if shutil.which(sh)]
         def_sh = os.environ.get("SHELL") or (shutil.which("bash") or "/bin/sh")
+        git_info = quick_git(real_ws)
+        if not git_info.get("is_repo"):
+            child_repos: list[str] = []
+            try:
+                for ent in sorted(os.scandir(real_ws), key=lambda e: e.name):
+                    if ent.name.startswith(".") or is_ignored_dir(ent.name):
+                        continue
+                    if ent.is_dir(follow_symlinks=False) and os.path.exists(os.path.join(ent.path, ".git")):
+                        child_repos.append(ent.name)
+                        if len(child_repos) >= 32:
+                            break
+            except OSError:
+                pass
+            if child_repos:
+                git_info["sub_repos"] = child_repos
         return {
             "workspace_root": real_ws,
             "hostname": platform.node() or socket.gethostname() or "remote",
@@ -597,7 +677,7 @@ def handle_req(req: dict) -> dict:
             "available_shells": shells or ["sh"],
             "default_shell": def_sh,
             "ripgrep_available": shutil.which("rg") is not None,
-            "git": quick_git(real_ws),
+            "git": git_info,
             "detected_stack": stack,
             "instruction_files": docs,
             "workspace_tree_preview": tree,
@@ -1044,9 +1124,11 @@ def handle_req(req: dict) -> dict:
             if ctx > 0 and not files_only:
                 cmd.extend(["-C", str(ctx)])
             if inc_glob:
-                cmd.extend(["--glob", inc_glob])
+                for g_inc in split_top_level_globs(inc_glob):
+                    cmd.extend(["--glob", g_inc])
             if exc_glob:
-                cmd.extend(["--glob", "!" + exc_glob.lstrip("!")])
+                for g_exc in split_top_level_globs(exc_glob, strip_negation=True):
+                    cmd.extend(["--glob", "!" + g_exc])
             cmd.extend(["--", query, s_root])
             proc = subprocess.Popen(
                 cmd,
@@ -1179,7 +1261,7 @@ def handle_req(req: dict) -> dict:
         except re.error as exc:
             raise ValueError(f"Invalid regular expression {query!r}: {exc}") from exc
         inc_c = compile_smart_glob(inc_glob) if (inc_glob and inc_glob.strip() != "*") else None
-        exc_c = compile_smart_glob(exc_glob.lstrip("!")) if exc_glob else None
+        exc_c = compile_smart_glob(exc_glob, strip_negation=True) if exc_glob else None
         walked = handle_req(
             {
                 "op": "walk_files",
@@ -1287,6 +1369,28 @@ def handle_req(req: dict) -> dict:
         end_line = req.get("end_line")
         gargs = ["git", "-c", "core.quotepath=false"]
 
+        def _find_remote_git_root(start_p: str) -> str | None:
+            cur_p = os.path.realpath(start_p if os.path.isdir(start_p) else os.path.dirname(start_p))
+            seen_p: set[str] = set()
+            while cur_p and cur_p not in seen_p:
+                seen_p.add(cur_p)
+                if os.path.exists(os.path.join(cur_p, ".git")):
+                    return cur_p
+                parent_p = os.path.dirname(cur_p)
+                if parent_p == cur_p:
+                    break
+                cur_p = parent_p
+            return None
+
+        active_git_dir = _find_remote_git_root(cwd) or _find_remote_git_root(ws_root) or cwd
+        targeted_repo_root = False
+
+        def _adopt_rgit(cand_path: str) -> None:
+            nonlocal active_git_dir
+            found_g = _find_remote_git_root(cand_path)
+            if found_g is not None:
+                active_git_dir = found_g
+
         def _is_remote_git_rev(tok: str) -> bool:
             s_t = tok.strip()
             if not s_t or s_t.startswith("-") or not _SAFE_GIT_REV_RE.match(s_t):
@@ -1295,7 +1399,7 @@ def handle_req(req: dict) -> dict:
                 return True
             chk = subprocess.run(
                 ["git", "rev-parse", "--verify", "--quiet", f"{s_t}^{{commit}}"],
-                cwd=ws_root,
+                cwd=active_git_dir,
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -1304,6 +1408,16 @@ def handle_req(req: dict) -> dict:
 
         if sub == "status":
             gargs.extend(["status", "-sb"])
+            if target:
+                t_clean = str(target).strip()
+                if t_clean.startswith("-"):
+                    raise ValueError("Invalid git target.")
+                cand_p = resolve_checked(t_clean, ws_root, cwd, allow_outside=allow_outside)
+                _adopt_rgit(cand_p)
+                if os.path.exists(cand_p) and os.path.realpath(cand_p) == os.path.realpath(active_git_dir):
+                    targeted_repo_root = True
+                else:
+                    gargs.extend(["--", cand_p])
         elif sub in ("diff", "staged_diff"):
             gargs.append("diff")
             if sub == "staged_diff":
@@ -1318,7 +1432,11 @@ def handle_req(req: dict) -> dict:
                 if not os.path.exists(cand_p) and _is_remote_git_rev(t_clean):
                     gargs.append(t_clean)
                 else:
-                    gargs.extend(["--", cand_p])
+                    _adopt_rgit(cand_p)
+                    if os.path.exists(cand_p) and os.path.realpath(cand_p) == os.path.realpath(active_git_dir):
+                        targeted_repo_root = True
+                    else:
+                        gargs.extend(["--", cand_p])
         elif sub == "log":
             gargs.extend(["log", "-n", "25", "--oneline", "--decorate"])
             if stat_only:
@@ -1331,7 +1449,11 @@ def handle_req(req: dict) -> dict:
                 if not os.path.exists(cand_p) and _is_remote_git_rev(t_clean):
                     gargs.append(t_clean)
                 else:
-                    gargs.extend(["--", cand_p])
+                    _adopt_rgit(cand_p)
+                    if os.path.exists(cand_p) and os.path.realpath(cand_p) == os.path.realpath(active_git_dir):
+                        targeted_repo_root = True
+                    else:
+                        gargs.extend(["--", cand_p])
         elif sub == "show":
             ref = target or "HEAD"
             if ref.startswith("-"):
@@ -1343,15 +1465,44 @@ def handle_req(req: dict) -> dict:
             else:
                 gargs.extend(["show", "--stat", "--patch", ref])
         elif sub == "branches":
+            if target and not str(target).strip().startswith("-"):
+                try:
+                    cb = resolve_checked(str(target).strip(), ws_root, cwd, allow_outside=allow_outside)
+                    if os.path.isdir(cb):
+                        _adopt_rgit(cb)
+                except Exception:
+                    pass
             gargs.extend(["branch", "-vv", "--all"])
         elif sub == "stash":
+            if target and not str(target).strip().startswith("-"):
+                try:
+                    cs = resolve_checked(str(target).strip(), ws_root, cwd, allow_outside=allow_outside)
+                    if os.path.isdir(cs):
+                        _adopt_rgit(cs)
+                except Exception:
+                    pass
             gargs.extend(["stash", "list"])
+        elif sub in ("tags", "remotes", "worktrees"):
+            if target and not str(target).strip().startswith("-"):
+                try:
+                    ct = resolve_checked(str(target).strip(), ws_root, cwd, allow_outside=allow_outside)
+                    if os.path.isdir(ct):
+                        _adopt_rgit(ct)
+                except Exception:
+                    pass
+            if sub == "tags":
+                gargs.extend(["tag", "-l", "--sort=-creatordate", "-n1"])
+            elif sub == "remotes":
+                gargs.extend(["remote", "-v"])
+            else:
+                gargs.extend(["worktree", "list"])
         elif sub == "blame":
             if not target:
                 raise ValueError("Provide `target` file path when subcommand='blame'.")
             res_t = resolve_checked(target, ws_root, cwd, allow_outside=allow_outside)
             if not os.path.isfile(res_t):
                 raise ValueError(f"Blame target does not exist: {rel_to_ws(res_t, ws_root)}")
+            _adopt_rgit(res_t)
             s_ln = max(1, int(start_line or 1))
             e_ln = max(s_ln, int(end_line or (s_ln + 199)))
             gargs.extend(["blame", "--date=short", "-L", f"{s_ln},{e_ln}", "--", res_t])
@@ -1359,14 +1510,14 @@ def handle_req(req: dict) -> dict:
             raise ValueError(f"Unsupported git subcommand: {sub}")
 
         p = subprocess.run(
-            gargs, cwd=ws_root, capture_output=True, text=True, errors="replace", timeout=12
+            gargs, cwd=active_git_dir, capture_output=True, text=True, errors="replace", timeout=12
         )
         lines = (p.stdout or p.stderr).splitlines()
-        if sub == "diff" and not target and p.returncode == 0:
+        if sub == "diff" and (not target or targeted_repo_root) and p.returncode == 0:
             try:
                 up = subprocess.run(
                     ["git", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
-                    cwd=ws_root,
+                    cwd=active_git_dir,
                     capture_output=True,
                     text=True,
                     errors="replace",
@@ -1383,6 +1534,12 @@ def handle_req(req: dict) -> dict:
             except Exception:
                 pass
 
+        repo_rel = (
+            rel_to_ws(active_git_dir, ws_root)
+            if os.path.realpath(active_git_dir) != os.path.realpath(ws_root)
+            and is_within(active_git_dir, ws_root)
+            else None
+        )
         total_lns = len(lines)
         if sub != "blame" and (start_line is not None or end_line is not None):
             if total_lns == 0:
@@ -1396,7 +1553,7 @@ def handle_req(req: dict) -> dict:
                     e_out = min(total_lns, s_out + max_lines - 1)
                 sliced = lines[s_out - 1 : e_out]
                 has_more = e_out < total_lns
-            return {
+            res_g: dict = {
                 "subcommand": sub,
                 "exit_code": p.returncode,
                 "total_lines": total_lns,
@@ -1406,9 +1563,12 @@ def handle_req(req: dict) -> dict:
                 "truncated": has_more,
                 "output": "\n".join(sliced),
             }
+            if repo_rel and repo_rel != ".":
+                res_g["repo"] = repo_rel
+            return res_g
 
         truncated = total_lns > max_lines
-        return {
+        res_g2: dict = {
             "subcommand": sub,
             "exit_code": p.returncode,
             "total_lines": total_lns,
@@ -1418,6 +1578,9 @@ def handle_req(req: dict) -> dict:
             "truncated": truncated,
             "output": "\n".join(lines[:max_lines]),
         }
+        if repo_rel and repo_rel != ".":
+            res_g2["repo"] = repo_rel
+        return res_g2
 
     if op == "diagnostics":
         try:
@@ -1435,13 +1598,34 @@ def handle_req(req: dict) -> dict:
         def _rem_timeout(cap_s: float) -> float:
             return max(0.5, min(cap_s, diag_deadline - time.monotonic()))
 
+        def _find_remote_proj_root(start_p: str) -> str:
+            cur_p = os.path.realpath(start_p if os.path.isdir(start_p) else os.path.dirname(start_p))
+            ws_real = os.path.realpath(ws_root)
+            markers = ("pyproject.toml", "tsconfig.json", "Cargo.toml", "go.mod", "package.json", "requirements.txt", ".venv", "venv", ".git")
+            while is_within(cur_p, ws_real):
+                if any(os.path.exists(os.path.join(cur_p, mk)) for mk in markers):
+                    return cur_p
+                if cur_p == ws_real or os.path.dirname(cur_p) == cur_p:
+                    break
+                cur_p = os.path.dirname(cur_p)
+            return ws_real
+
+        proj_root = _find_remote_proj_root(t_p)
+
+        def _find_rtool(name: str) -> str | None:
+            if proj_root != ws_root:
+                hit = _find_remote_tool(proj_root, name)
+                if hit is not None:
+                    return hit
+            return _find_remote_tool(ws_root, name)
+
         diags: list[dict] = []
         seen_keys: set[tuple[str, int, str]] = set()
         checkers: list[str] = []
         checker_warnings: list[str] = []
         avail = ["syntax"]
         for _tn in ("ruff", "pyright", "mypy", "tsc", "cargo", "go"):
-            if _find_remote_tool(ws_root, _tn) is not None:
+            if _find_rtool(_tn) is not None:
                 avail.append(_tn)
 
         def _add_d(item: dict) -> None:
@@ -1619,18 +1803,21 @@ def handle_req(req: dict) -> dict:
         has_py = (
             ext_target in (".py", ".pyi")
             if is_single
-            else any(os.path.exists(os.path.join(ws_root, m)) for m in ("pyproject.toml", "requirements.txt", "setup.py"))
+            else any(
+                os.path.exists(os.path.join(proj_root, m)) or os.path.exists(os.path.join(ws_root, m))
+                for m in ("pyproject.toml", "requirements.txt", "setup.py")
+            )
         )
 
         # Ruff
         if choice == "ruff" or (choice == "auto" and has_py):
-            ruff_bin = _find_remote_tool(ws_root, "ruff")
+            ruff_bin = _find_rtool("ruff")
             if ruff_bin and time.monotonic() < diag_deadline:
                 checkers.append("remote-ruff")
                 try:
                     p = subprocess.run(
                         [ruff_bin, "check", "--output-format", "json", "--no-cache", t_p],
-                        cwd=ws_root,
+                        cwd=proj_root,
                         capture_output=True,
                         text=True,
                         errors="replace",

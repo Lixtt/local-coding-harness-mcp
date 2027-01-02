@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from .checkpoints import CheckpointMixin
 from .config import LIMITS, NAMING, TIMEOUTS, default_session_store_path
+from .context_memory import (
+    CONTEXT_MD_FILENAME,
+    CONTEXT_STATE_FILENAME,
+    HANDOFF_MD_FILENAME,
+    ContextMemoryMixin,
+    load_context_file,
+    render_context_markdown,
+)
 from .diagnostics import SUPPORTED_LINTERS, check_buffer_syntax, run_local_diagnostics
 from .documents import (
     ALL_DOCUMENT_EXTENSIONS,
@@ -38,6 +46,14 @@ from .exceptions import (
     is_ignored_dir_name,
 )
 from .formatting import format_tool_result
+from .inspectors import (
+    ARCHIVE_EXTENSIONS,
+    SQLITE_EXTENSIONS,
+    is_archive_filename,
+    is_sqlite_header,
+    render_archive_toc,
+    render_sqlite_summary,
+)
 from .mcp_server import (
     MCP_SERVER_DESCRIPTION,
     MCP_SERVER_INSTRUCTIONS,
@@ -70,6 +86,11 @@ from .patcher import (
     apply_adaptive_hunk,
     parse_structured_operations,
     parse_v4a_patch,
+)
+from .recovery import (
+    diagnose_edit_mismatch,
+    diagnose_terminal_failure,
+    extract_middle_error_spotlight,
 )
 from .platform_utils import (
     build_shell_invocation,
@@ -126,6 +147,21 @@ __all__ = [
     "TIMEOUTS",
     "default_session_store_path",
     "CheckpointMixin",
+    "ContextMemoryMixin",
+    "CONTEXT_STATE_FILENAME",
+    "CONTEXT_MD_FILENAME",
+    "HANDOFF_MD_FILENAME",
+    "load_context_file",
+    "render_context_markdown",
+    "ARCHIVE_EXTENSIONS",
+    "SQLITE_EXTENSIONS",
+    "is_archive_filename",
+    "is_sqlite_header",
+    "render_archive_toc",
+    "render_sqlite_summary",
+    "diagnose_edit_mismatch",
+    "diagnose_terminal_failure",
+    "extract_middle_error_spotlight",
     "SessionStore",
     "ANNOTATION_PROFILES",
     "IS_WINDOWS",

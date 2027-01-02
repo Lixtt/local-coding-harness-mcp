@@ -252,28 +252,95 @@ def render_ipynb_view(nb: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _make_notebook_cell(cell_type: str, source_text: str) -> dict[str, Any]:
+    ctype = "markdown" if str(cell_type or "code").strip().lower() == "markdown" else "code"
+    cell: dict[str, Any] = {
+        "cell_type": ctype,
+        "metadata": {},
+        "source": _str_to_cell_source_list(source_text.replace("\r\n", "\n")),
+    }
+    if ctype == "code":
+        cell["execution_count"] = None
+        cell["outputs"] = []
+    return cell
+
+
 def edit_ipynb_cells(
     nb: dict[str, Any],
     hunk_list: list[dict[str, Any]],
     *,
     cell_index: int | None = None,
+    cell_action: str = "replace",
+    cell_type: str = "code",
     rel_path: str = "",
 ) -> tuple[bytes, int, list[str], str]:
     """
-    Surgically edit Jupyter Notebook cells in-place using 4-tier adaptive matching
+    Surgically edit, insert, append, or delete Jupyter Notebook cells in-place
     while preserving cell outputs, execution counts, IDs, and notebook metadata.
     Returns `(new_utf8_bytes, total_replacements, strategies_used, human_readable_diff)`.
     """
     cells = nb.get("cells")
-    if not isinstance(cells, list) or not cells:
-        raise HarnessError(f"Notebook '{rel_path}' contains no cells to edit.")
+    if not isinstance(cells, list):
+        raise HarnessError(f"Notebook '{rel_path}' has an invalid `cells` array.")
+    act_norm = str(cell_action or "replace").strip().lower()
+    if act_norm not in ("replace", "insert_after", "insert_before", "append", "delete"):
+        raise HarnessError(
+            f"Invalid `cell_action={cell_action!r}`; expected 'replace', 'insert_after', 'insert_before', 'append', or 'delete'."
+        )
+
+    before_render = render_ipynb_view(nb)["rendered_text"]
+
+    if act_norm in ("append", "insert_after", "insert_before", "delete"):
+        if act_norm == "append":
+            src_new = str((hunk_list[0].get("new_text") if hunk_list else "") or "")
+            cells.append(_make_notebook_cell(cell_type, src_new))
+            strats_struct = ["cell_append"]
+        elif act_norm == "delete":
+            if cell_index is None:
+                raise HarnessError("`cell_index` is required when `cell_action='delete'`.")
+            if cell_index < 0 or cell_index >= len(cells):
+                raise HarnessError(
+                    f"cell_index={cell_index} out of range for '{rel_path}' (0..{max(0, len(cells) - 1)})."
+                )
+            cells.pop(cell_index)
+            strats_struct = ["cell_delete"]
+        else:
+            if cell_index is None:
+                raise HarnessError(f"`cell_index` is required when `cell_action={act_norm!r}`.")
+            if cell_index < 0 or cell_index >= max(1, len(cells)):
+                raise HarnessError(
+                    f"cell_index={cell_index} out of range for '{rel_path}' (0..{max(0, len(cells) - 1)})."
+                )
+            src_new = str((hunk_list[0].get("new_text") if hunk_list else "") or "")
+            ins_pos = (cell_index + 1) if (act_norm == "insert_after" and cells) else max(0, cell_index)
+            cells.insert(ins_pos, _make_notebook_cell(cell_type, src_new))
+            strats_struct = [f"cell_{act_norm}"]
+
+        after_struct = render_ipynb_view(nb)["rendered_text"]
+        diff_struct = list(
+            difflib.unified_diff(
+                before_render.splitlines(),
+                after_struct.splitlines(),
+                fromfile=f"a/{rel_path}",
+                tofile=f"b/{rel_path}",
+                lineterm="",
+                n=3,
+            )
+        )
+        preview_struct = "\n".join(diff_struct[:180])
+        if len(diff_struct) > 180:
+            preview_struct += f"\n... ({len(diff_struct) - 180} more diff lines)"
+        new_struct_bytes = (json.dumps(nb, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+        return new_struct_bytes, 1, strats_struct, preview_struct
+
+    if not cells:
+        raise HarnessError(f"Notebook '{rel_path}' contains no cells to edit (use cell_action='append' to add one).")
 
     if cell_index is not None and (cell_index < 0 or cell_index >= len(cells)):
         raise HarnessError(
             f"cell_index={cell_index} out of range for '{rel_path}' (notebook has {len(cells)} cells: 0..{len(cells) - 1})."
         )
 
-    before_render = render_ipynb_view(nb)["rendered_text"]
     cell_sources = [_cell_source_to_str(c.get("source", "")) if isinstance(c, dict) else "" for c in cells]
 
     total_replacements = 0

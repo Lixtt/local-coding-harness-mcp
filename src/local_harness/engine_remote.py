@@ -21,10 +21,17 @@ from .config import LIMITS, TIMEOUTS
 from .diagnostics import SUPPORTED_LINTERS, check_buffer_syntax, run_local_diagnostics
 from .documents import ALL_DOCUMENT_EXTENSIONS, render_document_view, split_doc_unit_selector
 from .encoding import decode_text_bytes, encode_text_bytes
-from .engine_files import _split_inline_line_slice
+from .engine_files import _resolve_symbol_line_window, _split_inline_line_slice, _split_inline_symbol_slice
 from .engine_search_git import _compile_smart_glob
 from .exceptions import HarnessError
 from .fs_utils import slice_numbered_lines
+from .inspectors import (
+    SQLITE_EXTENSIONS,
+    is_archive_filename,
+    is_sqlite_header,
+    render_archive_toc,
+    render_sqlite_summary,
+)
 from .notebook import (
     IMAGE_MIME_BY_EXT,
     MAX_INLINE_IMAGE_BYTES,
@@ -592,6 +599,46 @@ class RemoteIdeAndCheckpointMixin:
                     "content": numbered,
                 }
 
+        if is_archive_filename(rel):
+            arc_view = render_archive_toc(raw, rel)
+            if arc_view is not None:
+                numbered, total, s, e, more = _slice_lines(arc_view["lines"])
+                return {
+                    "path": rel,
+                    "is_document": True,
+                    "doc_format": arc_view["doc_format"],
+                    "unit_label": arc_view["unit_label"],
+                    "unit_count": arc_view["unit_count"],
+                    "total_lines": total,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": more,
+                    "encoding": f"{arc_view['doc_format']} ({arc_view['unit_label']})",
+                    "line_ending": "LF",
+                    "sha256": sha16,
+                    "content": numbered,
+                }
+
+        if ext_low in SQLITE_EXTENSIONS or is_sqlite_header(raw[:16]):
+            sql_view = render_sqlite_summary(raw)
+            if sql_view is not None:
+                numbered, total, s, e, more = _slice_lines(sql_view["lines"])
+                return {
+                    "path": rel,
+                    "is_document": True,
+                    "doc_format": "sqlite3",
+                    "unit_label": sql_view["unit_label"],
+                    "unit_count": sql_view["unit_count"],
+                    "total_lines": total,
+                    "shown_start_line": s,
+                    "shown_end_line": e,
+                    "has_more_after": more,
+                    "encoding": f"sqlite3 ({sql_view['unit_label']})",
+                    "line_ending": "LF",
+                    "sha256": sha16,
+                    "content": numbered,
+                }
+
         if ext_low in ALL_DOCUMENT_EXTENSIONS:
             eff_start = start_line if start_line is not None else 1
             target_end_hint = (
@@ -659,6 +706,7 @@ class RemoteIdeAndCheckpointMixin:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
         unit_spec: dict[str, Any] | None = None
+        sym_query: str | None = None
         doc_base, parsed_unit, doc_ls, doc_le = split_doc_unit_selector(path)
         if parsed_unit is not None and not stat_only:
             inline_base, inline_s, inline_e = doc_base, doc_ls, doc_le
@@ -666,7 +714,15 @@ class RemoteIdeAndCheckpointMixin:
             query_paths = [path, doc_base]
         else:
             inline_base, inline_s, inline_e = _split_inline_line_slice(path)
-            query_paths = [path] if (inline_s is None or stat_only) else [path, inline_base]
+            if inline_s is not None and not stat_only:
+                query_paths = [path, inline_base]
+            else:
+                sym_base, parsed_sym = _split_inline_symbol_slice(path)
+                if parsed_sym is not None and not stat_only:
+                    sym_query = parsed_sym
+                    query_paths = [path, sym_base]
+                else:
+                    query_paths = [path]
 
         items = self.ssh_client.rpc(
             ep,
@@ -689,12 +745,13 @@ class RemoteIdeAndCheckpointMixin:
         chosen = items[0]
         if not chosen.get("exists") and len(items) > 1 and items[1].get("exists"):
             chosen = items[1]
-            if start_line is None:
+            if start_line is None and inline_s is not None:
                 start_line = inline_s
             if end_line is None and inline_e is not None:
                 end_line = inline_e
         else:
             unit_spec = None
+            sym_query = None
 
         if chosen.get("ok") is False:
             raise HarnessError(str(chosen.get("error")))
@@ -731,6 +788,9 @@ class RemoteIdeAndCheckpointMixin:
         raw = base64.b64decode(chosen["raw_b64"])
         sha_full = chosen["sha256"]
         self._record_remote_read(sess, chosen["resolved"], sha_full, int(chosen.get("mtime_ns", 0)), len(raw))
+        sym_note: str | None = None
+        if sym_query is not None:
+            start_line, end_line, sym_note = _resolve_symbol_line_window(rel, raw, sym_query, max_lines)
         res = self._render_raw_file_projection(
             rel=rel,
             raw=raw,
@@ -741,6 +801,8 @@ class RemoteIdeAndCheckpointMixin:
             allow_image_b64=True,
             unit_spec=unit_spec,
         )
+        if sym_note:
+            res["note"] = sym_note
         self._audit("view_file", {"path": rel, "remote": ep.authority}, session_id=sess.session_id)
         return res
 
@@ -750,6 +812,8 @@ class RemoteIdeAndCheckpointMixin:
         paths: list[str],
         max_lines_per_file: int,
         start_line: int,
+        *,
+        skip_unchanged: bool = False,
     ) -> dict[str, Any]:
         ep = sess.ssh_endpoint
         assert ep is not None and sess.remote_workspace_root is not None
@@ -757,19 +821,24 @@ class RemoteIdeAndCheckpointMixin:
         s_raw = int(start_line) if start_line is not None else 1
         s_base = s_raw if s_raw < 0 else max(1, s_raw)
 
-        parsed_specs: list[tuple[str, str, int | None, int | None, dict[str, Any] | None]] = []
+        parsed_specs: list[tuple[str, str, int | None, int | None, dict[str, Any] | None, str | None]] = []
         rpc_paths: list[str] = []
         path_slices: list[dict[str, Any]] = []
         for raw_p in paths:
             s_p = str(raw_p).strip()
             doc_base, parsed_unit, doc_ls, doc_le = split_doc_unit_selector(s_p)
+            sym_q: str | None = None
             if parsed_unit is not None:
                 base_p, in_s, in_e, u_spec = doc_base, doc_ls, doc_le, parsed_unit
             else:
                 base_p, in_s, in_e = _split_inline_line_slice(s_p)
                 u_spec = None
-            parsed_specs.append((s_p, base_p, in_s, in_e, u_spec))
-            rpc_paths.append(base_p if (in_s is not None or u_spec is not None) else s_p)
+                if in_s is None:
+                    sym_base, parsed_sym = _split_inline_symbol_slice(s_p)
+                    if parsed_sym is not None:
+                        base_p, sym_q = sym_base, parsed_sym
+            parsed_specs.append((s_p, base_p, in_s, in_e, u_spec, sym_q))
+            rpc_paths.append(base_p if (in_s is not None or u_spec is not None or sym_q is not None) else s_p)
             path_slices.append(
                 {
                     "start_line": in_s if in_s is not None else s_base,
@@ -796,7 +865,7 @@ class RemoteIdeAndCheckpointMixin:
         results: list[dict[str, Any]] = []
         succeeded = 0
         failed = 0
-        for (orig_p, _, in_s, in_e, u_spec), item in zip(parsed_specs, items):
+        for (orig_p, _, in_s, in_e, u_spec, sym_q), item in zip(parsed_specs, items):
             if not orig_p:
                 failed += 1
                 results.append({"path": orig_p, "ok": False, "error": "Empty path."})
@@ -823,17 +892,51 @@ class RemoteIdeAndCheckpointMixin:
 
             raw = base64.b64decode(item["raw_b64"])
             sha_full = item["sha256"]
+            if (
+                skip_unchanged
+                and in_s is None
+                and in_e is None
+                and u_spec is None
+                and sym_q is None
+            ):
+                prev_r = sess.read_records.get(self._remote_record_key(sess, item["resolved"]))
+                if prev_r is not None and prev_r.sha256 == sha_full:
+                    succeeded += 1
+                    results.append(
+                        {
+                            "path": rel,
+                            "ok": True,
+                            "unchanged_since_last_read": True,
+                            "size_bytes": len(raw),
+                            "sha256": sha_full[:16],
+                            "note": "Unchanged since earlier read in this session (read lock valid).",
+                        }
+                    )
+                    continue
             self._record_remote_read(sess, item["resolved"], sha_full, int(item.get("mtime_ns", 0)), len(raw))
+            sym_note_b: str | None = None
+            eff_s_b = in_s if in_s is not None else s_base
+            eff_e_b = in_e
+            eff_cap_b = LIMITS.max_view_lines_cap if (in_e is not None or sym_q is not None) else cap_lines
+            if sym_q is not None:
+                try:
+                    eff_s_b, eff_e_b, sym_note_b = _resolve_symbol_line_window(rel, raw, sym_q, eff_cap_b)
+                except HarnessError as exc:
+                    failed += 1
+                    results.append({"path": rel, "ok": False, "error": str(exc)})
+                    continue
             proj = self._render_raw_file_projection(
                 rel=rel,
                 raw=raw,
                 sha256_full=sha_full,
-                start_line=in_s if in_s is not None else s_base,
-                end_line=in_e,
-                max_lines=cap_lines,
+                start_line=eff_s_b,
+                end_line=eff_e_b,
+                max_lines=eff_cap_b,
                 allow_image_b64=False,
                 unit_spec=u_spec,
             )
+            if sym_note_b:
+                proj["note"] = sym_note_b
             proj["ok"] = True
             succeeded += 1
             results.append(proj)
@@ -904,14 +1007,28 @@ class RemoteIdeAndCheckpointMixin:
             return out
 
         if symbol and symbol.strip():
-            sym_q = symbol.strip()
-            leaf_str = sym_q.split(".")[-1].strip()
-            leaf_low = leaf_str.lower().encode("utf-8")
+            sym_queries: list[str] = []
+            for raw_tok in re.split(r"[,|]", symbol):
+                cleaned_tok = raw_tok.strip()
+                if cleaned_tok.endswith("()"):
+                    cleaned_tok = cleaned_tok[:-2].strip()
+                if cleaned_tok and cleaned_tok not in sym_queries:
+                    sym_queries.append(cleaned_tok)
+            if not sym_queries:
+                sym_queries = [symbol.strip()]
+            sym_display = ", ".join(sym_queries)
+            leaves: list[str] = []
+            for sq in sym_queries:
+                lf = sq.split(".")[-1].strip() or sq.rstrip(".")
+                if lf and lf not in leaves:
+                    leaves.append(lf)
+            leaves_low_bytes = [lf.lower().encode("utf-8") for lf in leaves]
             # Server-side pre-filter via remote `grep(files_only=True)` across up to 3,000+ files
             # so large remote repositories are searched completely with minimal SSH bandwidth!
             if is_single_file:
                 sym_cand_rels = [rel]
-            elif leaf_str:
+            elif leaves:
+                rg_q = leaves[0] if len(leaves) == 1 else "|".join(re.escape(lf) for lf in leaves)
                 grep_pre = self.ssh_client.rpc(
                     ep,
                     {
@@ -919,9 +1036,9 @@ class RemoteIdeAndCheckpointMixin:
                         "workspace_root": sess.remote_workspace_root,
                         "cwd": sess.remote_cwd or sess.remote_workspace_root,
                         "allow_outside": self.allow_outside_workspace,
-                        "query": leaf_str,
+                        "query": rg_q,
                         "path": path,
-                        "is_regex": False,
+                        "is_regex": (len(leaves) > 1),
                         "case_sensitive": False,
                         "include_glob": include_glob,
                         "files_only": True,
@@ -952,12 +1069,13 @@ class RemoteIdeAndCheckpointMixin:
                 if sym_cand_rels
                 else []
             )
-            hits: list[dict[str, Any]] = []
+            best_hits_r: dict[tuple[str, int, str], dict[str, Any]] = {}
             for it in sym_batch:
                 if not it.get("exists") or it.get("kind") != "file":
                     continue
                 raw = base64.b64decode(it["raw_b64"])
-                if leaf_low and leaf_low not in raw.lower():
+                raw_low = raw.lower()
+                if leaves_low_bytes and not any(lb in raw_low for lb in leaves_low_bytes):
                     continue
                 fo = extract_file_outline(
                     Path(it["rel_path"]),
@@ -967,24 +1085,35 @@ class RemoteIdeAndCheckpointMixin:
                     raw_bytes=raw,
                 )
                 t_lines = fo.pop("_text_lines", [])
-                hits.extend(
-                    flatten_matching_symbols(fo["symbols"], sym_q, rel_path=it["rel_path"], text_lines=t_lines)
-                )
+                for sq in sym_queries:
+                    for h in flatten_matching_symbols(
+                        fo["symbols"], sq, rel_path=it["rel_path"], text_lines=t_lines
+                    ):
+                        hk = (str(h["path"]), int(h["line"]), str(h.get("qualified_name") or h["name"]))
+                        prev_h = best_hits_r.get(hk)
+                        if prev_h is None or int(h["score"]) < int(prev_h["score"]):
+                            best_hits_r[hk] = h
+            hits = list(best_hits_r.values())
             hits.sort(key=lambda h: (h["score"], h["path"], h["line"]))
             chosen_hits = [{k: v for k, v in h.items() if k != "score"} for h in hits[:max_files]]
             out_sym: dict[str, Any] = {
                 "mode": "symbol_search",
                 "path": rel,
-                "symbol_query": sym_q,
+                "symbol_query": sym_display,
                 "files_scanned": len(sym_batch),
                 "count": len(chosen_hits),
                 "truncated": len(hits) > max_files,
                 "matches": chosen_hits,
             }
             if include_references:
-                leaf_ident = leaf_str
-                if re.match(r"^[A-Za-z_]\w*$", leaf_ident):
+                ident_leaves = [lf for lf in leaves if re.match(r"^[A-Za-z_]\w*$", lf)]
+                if ident_leaves:
                     def_locs = {(m["path"], int(m["line"])) for m in chosen_hits}
+                    ref_pat_r = (
+                        rf"\b{re.escape(ident_leaves[0])}\b"
+                        if len(ident_leaves) == 1
+                        else rf"\b(?:{'|'.join(re.escape(lf) for lf in ident_leaves)})\b"
+                    )
                     grep_refs = self.ssh_client.rpc(
                         ep,
                         {
@@ -992,19 +1121,19 @@ class RemoteIdeAndCheckpointMixin:
                             "workspace_root": sess.remote_workspace_root,
                             "cwd": sess.remote_cwd or sess.remote_workspace_root,
                             "allow_outside": self.allow_outside_workspace,
-                            "query": rf"\b{re.escape(leaf_ident)}\b",
+                            "query": ref_pat_r,
                             "path": path,
                             "is_regex": True,
                             "case_sensitive": True,
                             "include_glob": include_glob,
-                            "max_results": 50,
+                            "max_results": max(50, 25 * len(ident_leaves)),
                         },
                     )
                     refs = [
                         {"path": m["path"], "line": m["line"], "text": m["text"]}
                         for m in (grep_refs.get("matches") or [])
                         if (m["path"], int(m["line"])) not in def_locs
-                    ][:40]
+                    ][: max(40, 20 * len(ident_leaves))]
                     out_sym["reference_count"] = len(refs)
                     out_sym["references"] = refs
             return out_sym
@@ -1175,6 +1304,7 @@ class RemoteIdeAndCheckpointMixin:
                 )
             ],
         )
+        sess.record_file_modification(rel, "remote:write", cp_id)
         syn_diags = check_buffer_syntax(rel, new_bytes)
         out: dict[str, Any] = {
             "path": rel,
@@ -1199,6 +1329,9 @@ class RemoteIdeAndCheckpointMixin:
         edits: list[dict[str, Any]] | None,
         cell_index: int | None,
         dry_run: bool,
+        *,
+        cell_action: str = "replace",
+        cell_type: str = "code",
     ) -> dict[str, Any]:
         if sess.mode == "architect":
             raise HarnessError("Write denied: harness is currently in 'architect' (read-only) mode.")
@@ -1233,11 +1366,24 @@ class RemoteIdeAndCheckpointMixin:
             raise HarnessError(f"Cannot text-edit binary document '{rel}' ({ext_low}) with edit_file.")
 
         wants_raw_json = old_text is not None and '"nbformat"' in old_text
+        total_lines_out: int | None = None
+        line_delta_out: int | None = None
         if ext_low == ".ipynb" and not wants_raw_json:
             nb = parse_ipynb_bytes(original_bytes)
             if nb is not None:
-                nb_hunks = list(edits) if edits else [{"old_text": old_text, "new_text": new_text, "replace_all": replace_all, "cell_index": cell_index}]
-                new_bytes, rep_cnt, strats, diff_preview = edit_ipynb_cells(nb, nb_hunks, cell_index=cell_index, rel_path=rel)
+                act_nb_r = str(cell_action or "replace").strip().lower()
+                if act_nb_r in ("append", "insert_after", "insert_before", "delete"):
+                    nb_hunks = [{"new_text": new_text or "", "cell_index": cell_index}]
+                else:
+                    nb_hunks = list(edits) if edits else [{"old_text": old_text, "new_text": new_text, "replace_all": replace_all, "cell_index": cell_index}]
+                new_bytes, rep_cnt, strats, diff_preview = edit_ipynb_cells(
+                    nb,
+                    nb_hunks,
+                    cell_index=cell_index,
+                    cell_action=act_nb_r,
+                    cell_type=cell_type,
+                    rel_path=rel,
+                )
                 enc_label, le_label, hunks_cnt, is_nb = "ipynb-json", "LF", len(nb_hunks), True
             else:
                 raise HarnessError(f"Invalid `.ipynb` JSON structure in remote file: {rel}")
@@ -1253,10 +1399,14 @@ class RemoteIdeAndCheckpointMixin:
             rep_cnt = 0
             strats = []
             for idx, h in enumerate(hunk_list, start=1):
+                old_v = h.get("old_text") if "old_text" in h else (h.get("old_string") if "old_string" in h else h.get("target"))
+                new_v = h.get("new_text") if "new_text" in h else (h.get("new_string") if "new_string" in h else h.get("replacement"))
+                if old_v is None or new_v is None:
+                    raise HarnessError(f"Edit #{idx}: missing `old_text` or `new_text`.")
                 working, cnt, st_used = apply_adaptive_hunk(
                     working,
-                    str(h["old_text"]),
-                    str(h["new_text"]),
+                    str(old_v),
+                    str(new_v),
                     replace_all=bool(h.get("replace_all", False)),
                     anchor=str(h["anchor"]) if h.get("anchor") else None,
                     hunk_index=idx,
@@ -1266,7 +1416,11 @@ class RemoteIdeAndCheckpointMixin:
                 if st_used not in strats:
                     strats.append(st_used)
             new_bytes = encode_text_bytes(working, encoding=dec.encoding, has_utf8_bom=dec.has_utf8_bom, uses_crlf=dec.uses_crlf)
-            diff_lines = list(difflib.unified_diff(orig_lf.splitlines(), working.splitlines(), fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="", n=3))
+            orig_l_list = orig_lf.splitlines()
+            new_l_list = working.splitlines()
+            total_lines_out = len(new_l_list)
+            line_delta_out = len(new_l_list) - len(orig_l_list)
+            diff_lines = list(difflib.unified_diff(orig_l_list, new_l_list, fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="", n=3))
             diff_preview = "\n".join(diff_lines[:180])
             enc_label = f"{dec.encoding}{'+bom' if dec.has_utf8_bom else ''}"
             le_label = "CRLF" if dec.uses_crlf else "LF"
@@ -1304,6 +1458,7 @@ class RemoteIdeAndCheckpointMixin:
                     )
                 ],
             )
+            sess.record_file_modification(rel, "remote:edit", cp_id)
 
         syn_diags = check_buffer_syntax(rel, new_bytes)
         out: dict[str, Any] = {
@@ -1317,6 +1472,9 @@ class RemoteIdeAndCheckpointMixin:
             "sha256": sha_new[:16],
             "diff": diff_preview,
         }
+        if total_lines_out is not None:
+            out["total_lines"] = total_lines_out
+            out["line_delta"] = line_delta_out
         if is_nb:
             out["is_notebook"] = True
         if cp_id:
@@ -1562,9 +1720,58 @@ class RemoteIdeAndCheckpointMixin:
         dst: str | None,
         recursive: bool,
         overwrite: bool,
+        *,
+        max_depth: int = 3,
     ) -> dict[str, Any]:
         if action == "stat":
             return self._remote_view_file(sess, path, None, None, 1, stat_only=True)
+        if action == "tree":
+            ep_t = sess.ssh_endpoint
+            assert ep_t is not None and sess.remote_workspace_root is not None
+            eff_d = max(1, min(int(max_depth or 3), 6))
+            walked = self.ssh_client.rpc(
+                ep_t,
+                {
+                    "op": "walk_files",
+                    "workspace_root": sess.remote_workspace_root,
+                    "cwd": sess.remote_cwd or sess.remote_workspace_root,
+                    "allow_outside": self.allow_outside_workspace,
+                    "path": path,
+                    "respect_gitignore": False,
+                    "with_stat": True,
+                    "limit": 400,
+                },
+            )
+            entries_t: list[str] = []
+            seen_dirs: set[str] = set()
+            for rec in walked.get("files") or []:
+                rel_rt = str(rec.get("rel_to_root") or "")
+                parts = [p for p in rel_rt.split("/") if p and p != "."]
+                if not parts:
+                    continue
+                for d_i in range(min(len(parts) - 1, eff_d)):
+                    d_key = "/".join(parts[: d_i + 1])
+                    if d_key not in seen_dirs:
+                        seen_dirs.add(d_key)
+                        entries_t.append(f"{'  ' * d_i}{parts[d_i]}/")
+                        if len(entries_t) >= 250:
+                            break
+                if len(entries_t) >= 250:
+                    break
+                if len(parts) <= eff_d:
+                    sz = int(rec.get("size") or 0)
+                    sz_s = f" ({sz}B)" if sz < 1024 else f" ({sz / 1024:.1f}KB)"
+                    entries_t.append(f"{'  ' * (len(parts) - 1)}{parts[-1]}{sz_s}")
+                    if len(entries_t) >= 250:
+                        break
+            return {
+                "action": "tree",
+                "path": path,
+                "max_depth": eff_d,
+                "count": len(entries_t),
+                "truncated": len(entries_t) >= 250,
+                "entries": entries_t,
+            }
         if sess.mode == "architect":
             raise HarnessError(f"fs_manage('{action}') denied in 'architect' (read-only) mode.")
 
@@ -1758,7 +1965,7 @@ class RemoteIdeAndCheckpointMixin:
             },
         )
         inc_c = _compile_smart_glob(pattern) if (pattern and pattern.strip() != "*") else None
-        exc_c = _compile_smart_glob(exclude_pattern.lstrip("!")) if exclude_pattern else None
+        exc_c = _compile_smart_glob(exclude_pattern, strip_negation=True) if exclude_pattern else None
 
         matched_recs: list[dict[str, Any]] = []
         for rec in walked["files"]:

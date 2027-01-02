@@ -11,7 +11,7 @@ from typing import Any, Literal
 
 from .config import LIMITS
 from .encoding import decode_text_bytes
-from .exceptions import IS_WINDOWS, HarnessError
+from .exceptions import IGNORED_METADATA_FILES, IS_WINDOWS, HarnessError, is_ignored_dir_name
 from .platform_utils import is_path_within
 from .session import CheckpointFileEntry
 
@@ -58,13 +58,14 @@ class FilesystemManageMixin:
     def fs_manage(
         self,
         action: Literal[
-            "stat", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"
+            "stat", "tree", "mkdir", "copy", "move", "delete", "upload", "download", "checkpoints", "undo"
         ],
         path: str = ".",
         dst: str | None = None,
         recursive: bool = False,
         overwrite: bool = False,
         checkpoint_id: str | None = None,
+        max_depth: int = 3,
         session_id: str = "default",
     ) -> dict[str, Any]:
         if action == "checkpoints":
@@ -115,10 +116,12 @@ class FilesystemManageMixin:
 
         sess = self._get_session(session_id)
         if sess.is_remote and not path.strip().startswith("@skill:"):
-            return self._remote_fs_manage(sess, action, path, dst, recursive, overwrite)
+            return self._remote_fs_manage(sess, action, path, dst, recursive, overwrite, max_depth=max_depth)
 
         if action == "stat":
             return self.stat_path(path, session_id=session_id)
+        if action == "tree":
+            return self.tree_path(path, max_depth=max_depth, session_id=session_id)
         if action == "mkdir":
             return self.mkdir_path(path, session_id=session_id)
         if action == "copy":
@@ -138,8 +141,67 @@ class FilesystemManageMixin:
         if action == "delete":
             return self.delete_path(path=path, recursive=recursive, session_id=session_id)
         raise HarnessError(
-            f"Unsupported fs_manage action '{action}'. Expected 'stat', 'mkdir', 'copy', 'move', 'delete', 'upload', 'download', 'checkpoints', or 'undo'."
+            f"Unsupported fs_manage action '{action}'. Expected 'stat', 'tree', 'mkdir', 'copy', 'move', 'delete', 'upload', 'download', 'checkpoints', or 'undo'."
         )
+
+    def tree_path(self, path: str = ".", *, max_depth: int = 3, session_id: str = "default") -> dict[str, Any]:
+        target = self.resolve_path(path, for_write=False, session_id=session_id)
+        rel = self._rel(target, session_id=session_id)
+        if not target.exists():
+            raise HarnessError(self._format_not_found_error("Directory does not exist", rel, session_id=session_id))
+        if not target.is_dir():
+            return self.stat_path(path, session_id=session_id)
+
+        eff_depth = max(1, min(int(max_depth or 3), 6))
+        max_entries = 250
+        lines: list[str] = []
+        truncated = False
+
+        def _walk_tree(cur: Path, depth: int) -> None:
+            nonlocal truncated
+            if depth > eff_depth or truncated:
+                return
+            try:
+                entries = list(os.scandir(cur))
+            except OSError:
+                return
+            dirs = sorted(
+                (e for e in entries if e.is_dir(follow_symlinks=False) and not is_ignored_dir_name(e.name)),
+                key=lambda e: e.name,
+            )
+            files = sorted(
+                (e for e in entries if not e.is_dir(follow_symlinks=False) and e.name not in IGNORED_METADATA_FILES),
+                key=lambda e: e.name,
+            )
+            pad = "  " * (depth - 1)
+            for d_ent in dirs:
+                if len(lines) >= max_entries:
+                    truncated = True
+                    return
+                lines.append(f"{pad}{d_ent.name}/")
+                _walk_tree(Path(d_ent.path), depth + 1)
+                if truncated:
+                    return
+            for f_ent in files:
+                if len(lines) >= max_entries:
+                    truncated = True
+                    return
+                try:
+                    sz = f_ent.stat(follow_symlinks=False).st_size
+                    sz_str = f" ({sz}B)" if sz < 1024 else f" ({sz / 1024:.1f}KB)"
+                except OSError:
+                    sz_str = ""
+                lines.append(f"{pad}{f_ent.name}{sz_str}")
+
+        _walk_tree(target, 1)
+        return {
+            "action": "tree",
+            "path": rel,
+            "max_depth": eff_depth,
+            "count": len(lines),
+            "truncated": truncated,
+            "entries": lines,
+        }
 
     def stat_path(self, path: str, session_id: str = "default") -> dict[str, Any]:
         if not path or not path.strip():
@@ -222,7 +284,7 @@ class FilesystemManageMixin:
 
         src_is_link = self._is_link_or_junction(src_path)
         if not os.path.lexists(src_path) and not src_is_link:
-            raise HarnessError(f"Source path does not exist: {rel_src}")
+            raise HarnessError(self._format_not_found_error("Source path does not exist", rel_src, session_id=session_id))
         if self._path_key(src_path, sess) == self._path_key(dst_path, sess):
             raise HarnessError("Source and destination paths are identical.")
 
@@ -277,6 +339,7 @@ class FilesystemManageMixin:
                     ],
                 )
 
+        sess.record_file_modification(rel_dst, "copy", cp_id)
         self._audit(
             "copy_path",
             {"src": rel_src, "dst": rel_dst, "kind": kind, "overwritten": dst_exists},
@@ -317,7 +380,13 @@ class FilesystemManageMixin:
             raise HarnessError("Refusing to delete workspace root or its ancestor directory.")
 
         if not os.path.lexists(target) and not self._is_link_or_junction(target):
-            raise HarnessError(f"Path does not exist: {self._rel(target, session_id=session_id)}")
+            raise HarnessError(
+                self._format_not_found_error(
+                    "Path does not exist",
+                    self._rel(target, session_id=session_id),
+                    session_id=session_id,
+                )
+            )
 
         rel = self._rel(target, session_id=session_id)
         is_link = self._is_link_or_junction(target)
@@ -393,6 +462,8 @@ class FilesystemManageMixin:
             if not sess.current_cwd.exists():
                 sess.current_cwd = sess.workspace_root
 
+        if _record_checkpoint:
+            sess.record_file_modification(rel, "delete", cp_id)
         self._audit(
             "delete_path",
             {"path": rel, "kind": kind, "recursive": recursive},
@@ -436,7 +507,13 @@ class FilesystemManageMixin:
             raise HarnessError("Refusing to overwrite workspace root directory itself.")
 
         if not os.path.lexists(src_path) and not self._is_link_or_junction(src_path):
-            raise HarnessError(f"Source path does not exist: {self._rel(src_path, session_id=session_id)}")
+            raise HarnessError(
+                self._format_not_found_error(
+                    "Source path does not exist",
+                    self._rel(src_path, session_id=session_id),
+                    session_id=session_id,
+                )
+            )
 
         if str(src_path) == str(dst_path):
             raise HarnessError("Source and destination paths are identical.")
@@ -537,6 +614,8 @@ class FilesystemManageMixin:
             if not sess.current_cwd.exists():
                 sess.current_cwd = sess.workspace_root
 
+        if _record_checkpoint:
+            sess.record_file_modification(rel_dst, f"move_from:{rel_src}", cp_id)
         self._audit(
             "move_path",
             {"src": rel_src, "dst": rel_dst, "overwritten": dst_existed},
